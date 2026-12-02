@@ -149,7 +149,9 @@ class TestPermissions(unittest.TestCase):
         self.assertEqual(
             permissions.suggest("bash", "cd x && npm test"), "bash(cd x && npm test)"
         )
-        with self.assertRaisesRegex(ValueError, "bash, edit, write, mcp or fetch"):
+        with self.assertRaisesRegex(
+            ValueError, "bash, edit, write, mcp, fetch or memory"
+        ):
             permissions.parse("read(x)")
 
     def test_rules_for_one_project_live_in_the_user_file(self):

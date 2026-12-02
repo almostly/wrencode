@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import http.client
 import io
 import ipaddress
 import json
@@ -81,6 +82,7 @@ class _Text(HTMLParser):
     """Collect a page's readable text in reading order."""
 
     def __init__(self, base: str) -> None:
+        """Initialize the text buffer and resolve links relative to the source URL."""
         super().__init__(convert_charrefs=True)
         self.base = base
         self.out: list[str] = []
@@ -91,6 +93,7 @@ class _Text(HTMLParser):
         self.in_title = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Track skipped elements and emit Markdown block and link markers."""
         if tag in _SKIP:
             self.skip += 1
             return
@@ -113,6 +116,7 @@ class _Text(HTMLParser):
                 self.out.append(f"[image: {alt}]")
 
     def handle_endtag(self, tag: str) -> None:
+        """Close Markdown blocks and append resolved link destinations."""
         if tag in _SKIP:
             self.skip = max(self.skip - 1, 0)
             return
@@ -132,6 +136,7 @@ class _Text(HTMLParser):
             self.out.append("\n")
 
     def handle_data(self, data: str) -> None:
+        """Collect the page title and visible text, preserving preformatted whitespace."""
         if self.in_title:
             self.title += data
             return
@@ -157,9 +162,12 @@ def html_to_text(html: str, base: str = "") -> tuple[str, str]:
 
 
 def subject(url: str) -> str:
-    """What a permission rule is matched against and what the prompt shows: the
-    host in lower case (the port only when it isn't the scheme's), the path and
-    the query; no scheme, no user name."""
+    """Build the permission subject from the normalized host, path and query.
+
+    What a permission rule is matched against and what the prompt shows: the host in
+    lower case (the port only when it isn't the scheme's), the path and the query; no
+    scheme, no user name.
+    """
     parts = urllib.parse.urlsplit(url.strip())
     host = (parts.hostname or "").lower()
     with contextlib.suppress(ValueError):
@@ -203,6 +211,7 @@ class _Redirect(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
+        """Follow redirects only to public HTTP addresses on the original host."""
         new = urllib.parse.urlsplit(newurl)
         old = urllib.parse.urlsplit(req.full_url)
         if (
@@ -218,7 +227,79 @@ class _ElsewhereError(Exception):
     """A redirect to another host: a new fetch, to be approved on its own."""
 
 
-_OPENER = urllib.request.build_opener(_Redirect)
+def _connect_public(
+    address: tuple[str, int],
+    timeout: Any = None,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """Connect only to checked resolved addresses, without a second DNS lookup.
+
+    Checking the hostname before urllib connects leaves a DNS-rebinding gap.
+    Validate every result again here and connect directly to those socket
+    addresses. HTTPS still uses the original hostname for certificate checks.
+    """
+    host, port = address
+    addresses = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not addresses:
+        raise OSError("host resolved to no addresses")
+    if not ALLOW_LOCAL:
+        for _, _, _, _, endpoint in addresses:
+            ip = ipaddress.ip_address(endpoint[0])
+            if not ip.is_global or ip.is_multicast:
+                raise OSError(f"{host} resolved to a non-public address")
+    last_error: OSError | None = None
+    for family, kind, protocol, _, endpoint in addresses:
+        sock = socket.socket(family, kind, protocol)
+        try:
+            if timeout is None or isinstance(timeout, (int, float)):
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(endpoint)
+            return sock
+        except OSError as err:
+            last_error = err
+            sock.close()
+    assert last_error is not None
+    raise last_error
+
+
+def _http_connection(host: str, **kwargs: Any) -> http.client.HTTPConnection:
+    """Build an HTTP connection that checks the addresses it actually connects to."""
+    connection: Any = http.client.HTTPConnection(host, **kwargs)
+    connection._create_connection = _connect_public
+    return connection
+
+
+def _https_connection(host: str, **kwargs: Any) -> http.client.HTTPSConnection:
+    """Build a checked HTTPS connection while preserving hostname verification."""
+    connection: Any = http.client.HTTPSConnection(host, **kwargs)
+    connection._create_connection = _connect_public
+    return connection
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    """Open HTTP URLs through the address-checked connection factory."""
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        """Send the request through the checked HTTP connection."""
+        return self.do_open(_http_connection, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    """Open HTTPS URLs through the address-checked connection factory."""
+
+    _context: Any  # urllib owns this TLS context; its stubs omit the attribute.
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        """Send the request through the checked HTTPS connection and TLS context."""
+        return self.do_open(_https_connection, req, context=self._context)
+
+
+# An ambient proxy would resolve the URL elsewhere and defeat these checks.
+_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _HTTPHandler, _HTTPSHandler, _Redirect
+)
 
 
 def fetch(url: str, offset: int = 0) -> str:

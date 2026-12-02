@@ -1,5 +1,7 @@
-"""`wrencode synthesize`: fuse agent chat transcripts into one synthesis
-(normalize -> extract -> reconcile), with model-agnostic transcript adapters.
+"""Normalize, extract and reconcile agent chat transcripts into one synthesis.
+
+`wrencode synthesize`: fuse agent chat transcripts into one synthesis (normalize ->
+extract -> reconcile), with model-agnostic transcript adapters.
 """
 
 from __future__ import annotations
@@ -276,8 +278,11 @@ def _synth_normalize(path: str, cid: str | None = None) -> dict[str, Any]:
 
 
 def _transcript_budget() -> int:
-    """Characters of transcript to send for extraction: most of the context window
-    (about 4 characters per token), leaving room for the instructions and the answer."""
+    """Reserve transcript space while leaving context for instructions and the reply.
+
+    Characters of transcript to send for extraction: most of the context window (about 4
+    characters per token), leaving room for the instructions and the answer.
+    """
     return int(backends.CONTEXT_TOKENS * 4 * 0.6)
 
 
@@ -457,6 +462,7 @@ def _synth_pick_tty(candidates: list[str]) -> list[str]:
     )
 
     def render(first: bool) -> None:
+        """Redraw the transcript checkboxes and highlight the current row."""
         if not first:
             sys.stdout.write(f"\033[{n + 2}A")  # back to the top of the block
         sys.stdout.write("\r\033[J" + header + "\r\n\r\n")

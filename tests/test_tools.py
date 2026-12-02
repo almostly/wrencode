@@ -22,6 +22,15 @@ from wrencode import (
 
 
 class TestToolArgs(unittest.TestCase):
+    def test_optional_null_uses_default_but_required_null_is_preserved(self):
+        self.assertEqual(
+            app.normalize_tool_args("read", {"path": None, "offset": 0, "limit": None}),
+            {"path": None, "offset": 0},
+        )
+        self.assertEqual(
+            app.normalize_tool_args("respond", {"value": None}), {"value": None}
+        )
+
     def test_bash_accepts_command_alias(self):
         args = app.normalize_tool_args("bash", {"command": "echo hi"})
         self.assertEqual(args["cmd"], "echo hi")
@@ -298,7 +307,7 @@ class TestFileTools(unittest.TestCase):
         ):
             self.assertEqual(app.grep({"pat": "x", "path": "."}), "none")
         cmd = seen[0]
-        self.assertEqual(cmd[:4], ["/usr/bin/grep", "-R", "-n", "-I"])
+        self.assertEqual(cmd[:4], ["/usr/bin/grep", "-r", "-n", "-I"])
         for d in (".git", ".venv", "node_modules", "__pycache__", ".mypy_cache"):
             self.assertIn(f"--exclude-dir={d}", cmd)
         self.assertEqual(cmd[-3:], ["--", "x", "."])
@@ -513,7 +522,7 @@ class TestRepeatedFailingCalls(unittest.TestCase):
                 os.environ,
                 {"WRENCODE_WORKSPACE": str(self._tmp), "WRENCODE_AUTO_APPROVE": "1"},
             ),
-            mock.patch.object(backends, "BACKEND", "ollama"),
+            mock.patch.object(backends, "BACKEND", "local"),
             mock.patch("sys.stdout", io.StringIO()),
         ]
         for p in self._patches:
@@ -643,7 +652,7 @@ class TestGarbledToolCalls(unittest.TestCase):
     def test_xml_garbled_call_is_resent(self):
         bad = '<tool_call>{"tool": "read", "args": {"path": "a" + ".txt"}}</tool_call>'
         good = '<tool_call>{"tool": "read", "args": {"path": "a.txt"}}</tool_call>'
-        reason, msgs = self.loop("ollama", [bad, good, "It says hello."])
+        reason, msgs = self.loop("local", [bad, good, "It says hello."])
         self.assertEqual(reason, "done")
         results = [
             b["content"]

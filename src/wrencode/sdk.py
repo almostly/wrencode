@@ -1,5 +1,7 @@
-"""The claude-agent-sdk backend: Claude Code's own agent loop driven through the
-Claude Agent SDK, with wrencode's approvals, Escape-to-interrupt and cost display.
+"""Run the Claude Agent SDK with wrencode approvals, cancellation and cost display.
+
+The claude-agent-sdk backend: Claude Code's own agent loop driven through the Claude
+Agent SDK, with wrencode's approvals, Escape-to-interrupt and cost display.
 """
 
 from __future__ import annotations
@@ -14,16 +16,17 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from . import backends, ui
+from . import backends, processes, ui
 from .ui import DIM, GREEN, RED, RESET, YELLOW
 
 
 def _agent_sdk_sessions_file() -> pathlib.Path:
+    """Return the file that maps workspaces to saved SDK session IDs."""
     return backends.CONFIG_DIR / "agent_sdk_sessions.json"
 
 
 def _load_agent_sdk_session_id(cwd: pathlib.Path) -> str:
-    """The last SDK session id saved for the workspace `cwd`, or ''."""
+    """Return the workspace's saved SDK session ID, or an empty string."""
     with contextlib.suppress(Exception):
         data = json.loads(_agent_sdk_sessions_file().read_text())
         return str(data.get(str(cwd), ""))
@@ -31,6 +34,7 @@ def _load_agent_sdk_session_id(cwd: pathlib.Path) -> str:
 
 
 def _save_agent_sdk_session_id(cwd: pathlib.Path, session_id: str) -> None:
+    """Save or remove a workspace's SDK session ID in an owner-only file."""
     path = _agent_sdk_sessions_file()
     data: dict[str, str] = {}
     with contextlib.suppress(Exception):
@@ -47,13 +51,20 @@ def _save_agent_sdk_session_id(cwd: pathlib.Path, session_id: str) -> None:
 
 
 def _agent_sdk_env() -> dict[str, str]:
-    """Environment for the SDK's Claude Code process: API key auth only."""
-    env = {
-        "ANTHROPIC_API_KEY": backends.API_KEY,
-        # Blank the subscription credentials so they can't take over billing.
-        "CLAUDE_CODE_OAUTH_TOKEN": "",
-        "ANTHROPIC_AUTH_TOKEN": "",
-    }
+    """Blank inherited secrets before selecting the SDK's dedicated API key.
+
+    The SDK merges overrides into its parent's environment. Its dedicated
+    Anthropic key remains accessible to Claude Code and any tools it spawns.
+    """
+    allowed = processes.child_environment()
+    env = {name: "" for name in os.environ if name not in allowed}
+    env.update(
+        {
+            "ANTHROPIC_API_KEY": backends.API_KEY,
+            "CLAUDE_CODE_OAUTH_TOKEN": "",
+            "ANTHROPIC_AUTH_TOKEN": "",
+        }
+    )
     if backends.ANTHROPIC_WORKSPACE_ID:
         header = f"anthropic-workspace-id: {backends.ANTHROPIC_WORKSPACE_ID}"
         extra = os.environ.get("ANTHROPIC_CUSTOM_HEADERS", "").strip()
@@ -62,6 +73,7 @@ def _agent_sdk_env() -> dict[str, str]:
 
 
 def _short(text: Any, limit: int = 80) -> str:
+    """Flatten newlines and truncate text for a compact tool description."""
     flat = str(text).replace("\n", "\\n")
     return flat[:limit] + ("..." if len(flat) > limit else "")
 
@@ -89,6 +101,7 @@ def format_sdk_tool_action(name: str, inp: dict[str, Any]) -> str:
 
 
 def _sdk_result_text(content: Any) -> str:
+    """Extract text from an SDK tool result or return an empty string."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -100,16 +113,19 @@ class _Spinner:
     """The thinking loader, startable and stoppable between streamed messages."""
 
     def __init__(self) -> None:
+        """Initialize the SDK spinner's stop signal and worker handle."""
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
+        """Start the spinner when interactive output can display it."""
         if self._thread is not None or not sys.stdout.isatty() or ui.HEADLESS:
             return
         self._stop.clear()
         context = ui.loader_context(backends.BACKEND, backends.MODEL)
 
         def animate() -> None:
+            """Draw loader frames until the stop signal is set."""
             step = 0
             while not self._stop.is_set():
                 sys.stdout.write(f"\r{ui.loader_display(step, context)}")
@@ -121,6 +137,7 @@ class _Spinner:
         self._thread.start()
 
     def stop(self) -> None:
+        """Stop the spinner and erase its terminal row."""
         if self._thread is None:
             return
         self._stop.set()
@@ -152,8 +169,11 @@ class AgentSDKSession:
         persist: bool = True,
         max_turns: int = 0,
     ) -> None:
-        """`cwd` is the workspace; `instructions` (AGENTS.md text) extend Claude Code's
-        system prompt. With `persist`, the session resumes per workspace across runs."""
+        """Initialize an SDK session for the workspace and its project instructions.
+
+        `cwd` is the workspace; `instructions` (AGENTS.md text) extend Claude Code's
+        system prompt. With `persist`, the session resumes per workspace across runs.
+        """
         import asyncio
 
         self._loop = asyncio.new_event_loop()
@@ -169,6 +189,7 @@ class AgentSDKSession:
         self._esc = ui._EscWatch()
 
     def _options(self, resume: str) -> Any:
+        """Build isolated SDK options with project instructions and approval handling."""
         from claude_agent_sdk import ClaudeAgentOptions
         from claude_agent_sdk.types import SystemPromptPreset
 
@@ -193,10 +214,12 @@ class AgentSDKSession:
 
     @staticmethod
     def _on_stderr(line: str) -> None:
+        """Forward SDK diagnostics to stderr when debug output is enabled."""
         if os.environ.get("WRENCODE_DEBUG"):
             print(f"{DIM}[claude] {line.rstrip()}{RESET}", file=sys.stderr)
 
     async def _ensure_client(self) -> None:
+        """Connect or update the client, retrying without an expired session ID."""
         from claude_agent_sdk import ClaudeSDKClient
 
         if self._client is not None:
@@ -219,6 +242,7 @@ class AgentSDKSession:
         self._reported_cost = 0.0
 
     async def _disconnect(self) -> None:
+        """Disconnect the SDK client without discarding the saved session ID."""
         if self._client is not None:
             with contextlib.suppress(Exception):
                 await self._client.disconnect()
@@ -232,11 +256,13 @@ class AgentSDKSession:
             _save_agent_sdk_session_id(self._cwd, "")
 
     def close(self) -> None:
+        """Disconnect the client and close its event loop."""
         with contextlib.suppress(Exception):
             self._loop.run_until_complete(self._disconnect())
         self._loop.close()
 
     async def _can_use_tool(self, name: str, inp: dict[str, Any], context: Any) -> Any:
+        """Pause terminal listeners while the user approves an SDK tool call."""
         import asyncio
 
         from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
@@ -258,6 +284,7 @@ class AgentSDKSession:
         return PermissionResultDeny(message=verdict)
 
     def run(self, prompt: str) -> AgentSDKTurn:
+        """Run one prompt and clean up pending tasks if the user interrupts it."""
         import asyncio
 
         ui._CANCEL_REQUESTED.clear()
@@ -282,6 +309,7 @@ class AgentSDKSession:
             self._esc.stop()
 
     async def _watch_cancel(self) -> None:
+        """Forward the terminal cancellation signal to the SDK client."""
         import asyncio
 
         while not ui._CANCEL_REQUESTED.is_set():
@@ -292,6 +320,7 @@ class AgentSDKSession:
             await self._client.interrupt()
 
     async def _run(self, prompt: str) -> AgentSDKTurn:
+        """Submit a prompt and consume SDK messages while watching for cancellation."""
         import asyncio
 
         await self._ensure_client()
@@ -391,6 +420,7 @@ class AgentSDKSession:
         return False
 
     def _remember_session(self, session_id: str) -> None:
+        """Remember the latest SDK session ID and persist it when enabled."""
         if session_id and session_id != self.session_id:
             self.session_id = session_id
             if self._persist:

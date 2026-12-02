@@ -44,6 +44,8 @@ class TestHistoryStore(unittest.TestCase):
         except RuntimeError as err:
             cls.server.stop()
             cls._tmp.cleanup()
+            if os.environ.get("WRENCODE_REQUIRE_EXTRAS") == "1":
+                raise
             raise unittest.SkipTest(f"embedded PGlite unavailable: {err}") from err
         except BaseException:
             cls.server.stop()
@@ -54,6 +56,63 @@ class TestHistoryStore(unittest.TestCase):
     def tearDownClass(cls):
         cls.store.close()
         cls._tmp.cleanup()
+
+    def test_encrypted_messages_titles_mirror_and_failed_overwrites(self):
+        from wrencode import storage
+
+        try:
+            cipher = storage.Cipher(os.urandom(32))
+        except storage.StorageError:
+            self.skipTest("encryption extra not installed")
+        workspace = "/work/encrypted"
+        messages = [{"role": "user", "content": "postgres-payload-canary"}]
+        with mock.patch.object(self.store, "cipher", cipher):
+            sid = self.store.new_session(workspace, "openai", "fixture")
+            self.store.save(sid, messages)
+            self.assertEqual(self.store.load(sid), messages)
+            self.assertEqual(
+                self.store.sessions(workspace)[0]["title"], "postgres-payload-canary"
+            )
+            with self.store._conn() as conn:
+                raw = conn.execute(
+                    "SELECT message,text FROM messages WHERE session_id=%s", (sid,)
+                ).fetchall()
+                title = conn.execute(
+                    "SELECT title FROM sessions WHERE id=%s", (sid,)
+                ).fetchone()[0]
+                row = self.store._session_row(conn, sid)
+            self.assertTrue(title.startswith(storage.PREFIX))
+            self.assertTrue(raw[0][0].startswith(storage.PREFIX))
+            self.assertEqual(raw[0][1], "")
+            self.assertNotIn("postgres-payload-canary", repr(raw))
+            mirror_row = dict(row, uid=row["uid"] + "-mirror")
+            self.store.upsert(mirror_row, messages)
+            with self.store._conn() as conn:
+                mirror_sid = conn.execute(
+                    "SELECT id FROM sessions WHERE uid=%s", (mirror_row["uid"],)
+                ).fetchone()[0]
+            self.assertEqual(self.store.load(mirror_sid), messages)
+            with mock.patch.object(
+                self.store, "cipher", storage.Cipher(os.urandom(32))
+            ):
+                with self.assertRaises(storage.StorageError):
+                    self.store.save(sid, [])
+                with self.assertRaises(storage.StorageError):
+                    self.store.upsert(mirror_row, [])
+            self.assertEqual(self.store.load(sid), messages)
+            self.assertEqual(self.store.load(mirror_sid), messages)
+            with self.assertRaises(storage.StorageError):
+                self.store.search(workspace, "canary")
+
+    def test_plaintext_title_with_storage_marker_roundtrips(self):
+        workspace = "/work/marker-title"
+        messages = [{"role": "user", "content": "wrencode:encrypted:v1:example"}]
+        sid = self.store.new_session(workspace, "openai", "fixture")
+        self.store.save(sid, messages)
+        self.assertEqual(self.store.load(sid), messages)
+        self.assertEqual(
+            self.store.sessions(workspace)[0]["title"], messages[0]["content"]
+        )
 
     def test_sessions_and_messages_roundtrip(self):
         ws = "/work/roundtrip"

@@ -55,6 +55,23 @@ class TestAgentSDKBackend(unittest.TestCase):
             p.stop()
         shutil.rmtree(self._tmp, ignore_errors=True)
 
+    def test_env_blanks_unrelated_secrets_when_sdk_merges_parent_environment(self):
+        backends.apply_backend("claude-agent-sdk", api_key="dedicated-fixture")
+        ambient = {
+            "PATH": "/usr/bin",
+            "AWS_SECRET_ACCESS_KEY": "cloud-fixture",
+            "OPENAI_API_KEY": "other-provider-fixture",
+            "WRENCODE_STORAGE_KEY_FILE": "/private/key",
+            "NODE_OPTIONS": "--require=/private/hook.js",
+            "CLAUDE_CODE_OAUTH_TOKEN": "oauth-fixture",
+        }
+        with mock.patch.dict(os.environ, ambient, clear=True):
+            merged = {**os.environ, **agent_sdk._agent_sdk_env()}
+        self.assertEqual(merged["PATH"], "/usr/bin")
+        self.assertEqual(merged["ANTHROPIC_API_KEY"], "dedicated-fixture")
+        for name in ambient.keys() - {"PATH"}:
+            self.assertEqual(merged[name], "")
+
     def test_apply_backend_uses_anthropic_key_and_workspace(self):
         backends.apply_backend(
             "claude-agent-sdk", api_key="sk-t", anthropic_workspace_id="wrkspc_1"

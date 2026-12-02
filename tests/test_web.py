@@ -24,7 +24,9 @@ class TestWeb(unittest.TestCase):
     def _serve(self, routes):
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        self.enterContext(mock.patch.object(web, "ALLOW_LOCAL", True))
+        patch = mock.patch.object(web, "ALLOW_LOCAL", True)
+        patch.start()
+        self.addCleanup(patch.stop)
 
         class H(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -123,8 +125,10 @@ class TestWeb(unittest.TestCase):
             "redirects to https://other.example/x; fetch that URL",
             web.fetch(base + "/away"),
         )
+        # Permit the loopback fixture at connect time; the mocked host policy
+        # still rejects the metadata redirect before a connection is attempted.
         with (
-            mock.patch.object(web, "ALLOW_LOCAL", False),
+            mock.patch.object(web, "ALLOW_LOCAL", True),
             mock.patch.object(web, "_public", lambda h: h.startswith("127.")),
         ):
             self.assertIn(

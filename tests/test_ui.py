@@ -357,7 +357,7 @@ class TestApprovalAndResults(unittest.TestCase):
         self.assertLessEqual(len(out.splitlines()), 11)
 
     def test_edit_shows_the_diff_and_asks_one_question(self):
-        tmp = pathlib.Path(tempfile.mkdtemp())
+        tmp = pathlib.Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         (tmp / "app.py").write_text("x = 1\ny = 2\n")
         with (
@@ -501,7 +501,9 @@ class TestIntuitiveUI(unittest.TestCase):
         self.assertEqual(lines[2], "Error: something odd")
 
     def test_baseline_is_the_default_and_zed_files_load(self):
-        self.enterContext(mock.patch.object(ui, "TRUECOLOR", True))
+        patch = mock.patch.object(ui, "TRUECOLOR", True)
+        patch.start()
+        self.addCleanup(patch.stop)
         dark = ui.baseline_palette("dark")
         self.assertEqual(dark.text, "\x1b[38;2;171;178;191m")  # #abb2bf
         self.assertEqual(dark.code, "\x1b[38;2;98;175;239m")  # #62afef: identifiers
@@ -525,7 +527,7 @@ class TestIntuitiveUI(unittest.TestCase):
         self.assertEqual(ui.resolve_palette("light", "dark"), (light, ""))  # forced
         ansi, err = ui.resolve_palette("ansi", "")
         self.assertEqual((ansi.text, ansi.red, err), ("\x1b[39m", ui._ANSI_RED, ""))
-        tmp = pathlib.Path(tempfile.mkdtemp())
+        tmp = pathlib.Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         theme = tmp / "mine.json"
         theme.write_text(
@@ -631,7 +633,7 @@ class TestIntuitiveUI(unittest.TestCase):
             out = strip_ansi(sys.stdout.getvalue())
         self.assertEqual(saved[-1], {})  # auto: nothing kept
         self.assertIn("Baseline light (read from the terminal)", out)
-        tmp = pathlib.Path(tempfile.mkdtemp())
+        tmp = pathlib.Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         (tmp / "config.json").write_text(json.dumps({"theme": "light"}))
         with mock.patch.dict(

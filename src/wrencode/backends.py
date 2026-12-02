@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from . import ui
+from .transport import open_url
 from .ui import DIM, RED, RESET, YELLOW
 
 # Per-backend defaults. "kind" controls how a backend is treated:
@@ -63,6 +64,13 @@ BACKEND_SPECS: dict[str, dict[str, str]] = {
         "key_env": "OPENROUTER_API_KEY",
         "api_base": "https://openrouter.ai/api/v1/chat/completions",
         "label": "OpenRouter — any model (API key)",
+    },
+    "tinker": {
+        "kind": "api",
+        "model": "thinkingmachines/Inkling-2-Mini",
+        "key_env": "TINKER_API_KEY",
+        "api_base": "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1/chat/completions",
+        "label": "Tinker — direct model and checkpoint inference (API key)",
     },
     "nanogpt": {
         "kind": "api",
@@ -132,6 +140,10 @@ BACKEND_MODELS: dict[str, list[str]] = {
         "google/gemini-flash-1.5",
         "meta-llama/llama-3.1-8b-instruct",
     ],
+    "tinker": [
+        "thinkingmachines/Inkling-2-Mini",
+        "thinkingmachines/Inkling-2-Small",
+    ],
     "nanogpt": [
         "z-ai/glm-5.3-flash",
         "z-ai/glm-5.3",
@@ -174,22 +186,35 @@ AGENT_SDK_BACKEND = "claude-agent-sdk"
 ANTHROPIC_KEY_BACKENDS: frozenset[str] = frozenset({"anthropic", AGENT_SDK_BACKEND})
 # Backend kinds that need an API key prompted, saved, and verified.
 KEYED_KINDS: frozenset[str] = frozenset({"api", "agent-sdk"})
-# Backends that return JSON with native tool calls (vs. XML-in-text), parsed by
-# _parse_native_response. Bedrock/Converse is native too.
-NATIVE_TOOL_BACKENDS: frozenset[str] = frozenset(
-    {"anthropic", "openai", "nanogpt", "openai-compatible", "bedrock"}
+# Prefer native schemas on OpenRouter and Ollama; text-only models can explicitly
+# opt into the older XML-in-text protocol without changing the other providers.
+_COMPAT_NATIVE_BACKENDS: frozenset[str] = (
+    frozenset({"openrouter", "ollama"})
+    if os.environ.get("WRENCODE_NATIVE_TOOLS", "1").lower() not in {"0", "false", "no"}
+    else frozenset()
 )
 # Native-tool backends speaking OpenAI chat completions (tool_calls / role "tool").
-# NanoGPT must use this path: its GLM models reserve <tool_call> as a template
-# token, so the XML-in-text tool prompt makes the upstream request fail (503).
-OPENAI_FORMAT_BACKENDS: frozenset[str] = frozenset(
-    {"openai", "nanogpt", "openai-compatible"}
+OPENAI_FORMAT_BACKENDS: frozenset[str] = (
+    frozenset({"openai", "nanogpt", "openai-compatible", "tinker"})
+    | _COMPAT_NATIVE_BACKENDS
+)
+# Parsed by _parse_native_response, with Anthropic and Bedrock's native formats.
+NATIVE_TOOL_BACKENDS: frozenset[str] = (
+    frozenset({"anthropic", "bedrock"}) | OPENAI_FORMAT_BACKENDS
 )
 # Backends whose replies can be streamed over server-sent events: the Anthropic
 # Messages API and OpenAI-style chat completions. Bedrock's Converse stream is
 # a binary event stream and the local proxy is left whole.
 STREAMING_BACKENDS: frozenset[str] = frozenset(
-    {"anthropic", "openai", "nanogpt", "openai-compatible", "openrouter", "ollama"}
+    {
+        "anthropic",
+        "openai",
+        "nanogpt",
+        "openai-compatible",
+        "openrouter",
+        "ollama",
+        "tinker",
+    }
 )
 # Hosted backends reached over HTTP (vs. in-process local-ml weights). Bedrock
 # is kind "aws" so it isn't in API_BACKENDS, but it's still a network call, and
@@ -236,8 +261,11 @@ def _openai_compatible_base() -> str:
 
 
 def _env_api_key(backend: str) -> str:
-    """The backend's key from the environment (or .env), unless /configure saved
-    a key that should override it (config "api_key_overrides_env")."""
+    """Resolve the backend key, honoring a saved override before environment keys.
+
+    The backend's key from the environment (or .env), unless /configure saved a key that
+    should override it (config "api_key_overrides_env").
+    """
     key_env = BACKEND_SPECS[backend].get("key_env", "")
     if not key_env:
         return ""
@@ -277,6 +305,13 @@ def apply_backend(
     if spec["kind"] in KEYED_KINDS:
         API_KEY = _env_api_key(backend) or api_key or ""
         API_BASE = spec["api_base"]
+        if backend == "tinker" and os.environ.get("TINKER_BASE_URL"):
+            base = (
+                os.environ["TINKER_BASE_URL"]
+                .rstrip("/")
+                .removesuffix("/chat/completions")
+            )
+            API_BASE = f"{base}/chat/completions"
     elif spec["kind"] == "aws":
         # Bedrock: creds + region come from the AWS environment at request
         # time (SigV4), so nothing is stored in API_KEY. API_BASE is built
@@ -351,7 +386,7 @@ _WEB_SEARCH_CURRENT = (
 
 
 def web_search_tool(model: str) -> dict[str, Any]:
-    """The server-side web search tool definition `model` accepts."""
+    """Return the server-side web search tool definition accepted by the model."""
     m = model.lower().replace(".", "-")
     if any(tag in m for tag in _WEB_SEARCH_CURRENT):
         return dict(WEB_SEARCH_TOOL)
@@ -507,6 +542,7 @@ def _anthropic_headers(*, api_key: str = "", workspace_id: str = "") -> dict[str
 
 
 def _openai_headers() -> dict[str, str]:
+    """Build JSON and bearer-token headers for OpenAI-compatible requests."""
     return {"Content-Type": "application/json", "Authorization": f"Bearer {API_KEY}"}
 
 
@@ -559,7 +595,7 @@ class Price:
     long: tuple[float, float] | None = None
 
     def at(self, prompt: int) -> tuple[float, float, float, float]:
-        """The four rates that apply to a request with `prompt` input tokens."""
+        """Return the four rates applicable to the request's input token count."""
         if self.long and prompt > 100_000:
             inp, out = self.long
             scale = inp / self.input if self.input else 1.0
@@ -572,7 +608,7 @@ class Price:
 
 
 def _rate(usd: float) -> str:
-    """A per-million rate: 2, 0.10, 0.075."""
+    """Format a per-million token rate compactly, such as 2, 0.10 or 0.075."""
     if usd == int(usd):
         return str(int(usd))
     text = f"{usd:.4f}".rstrip("0")
@@ -585,7 +621,7 @@ def _p(
     read: float | None = None,
     long: tuple[float, float] | None = None,
 ) -> Price:
-    """A Claude-style price: cache reads 0.1x input unless given, writes 1.25x."""
+    """Build a price with default cache read and write rates of 0.1x and 1.25x input."""
     return Price(inp, out, inp * 0.1 if read is None else read, inp * 1.25, long=long)
 
 
@@ -637,7 +673,7 @@ _PRICES_FILE_CACHE: tuple[float, dict[str, Any]] = (-1.0, {})
 
 
 def _catalog_prices() -> dict[str, Any]:
-    """The saved catalog prices, re-read when the file changes."""
+    """Return saved catalog prices, reloading them when the file changes."""
     global _PRICES_FILE_CACHE
     try:
         mtime = PRICES_FILE.stat().st_mtime
@@ -667,11 +703,13 @@ def _price_from_rates(rates: Any, source: str) -> Price | None:
 
 
 def price_for(model: str = "", backend: str = "") -> Price | None:
-    """The price of `model` (default: the active one), or None when it isn't known.
+    """Resolve a model's price from overrides, saved catalogs or built-in rates.
 
-    WRENCODE_PRICE="input,output[,cache_read[,cache_write]]" (USD per million
-    tokens) wins, then the catalog prices /configure saved, then the built-in
-    table. Local models and proxies have no price unless WRENCODE_PRICE says so.
+    The price of `model` (default: the active one), or None when it isn't known.
+
+    WRENCODE_PRICE="input,output[,cache_read[,cache_write]]" (USD per million tokens)
+    wins, then the catalog prices /configure saved, then the built-in table. Local
+    models and proxies have no price unless WRENCODE_PRICE says so.
     """
     model = model or MODEL
     backend = backend or BACKEND
@@ -692,7 +730,7 @@ def price_for(model: str = "", backend: str = "") -> Price | None:
 def call_cost(
     price: Price | None, uncached: int, cache_read: int, cache_write: int, out: int
 ) -> float | None:
-    """What one model call cost in USD, or None without a price."""
+    """Return a model call's cost in USD, or None when no price is known."""
     if price is None:
         return None
     inp, outp, read, write = price.at(uncached + cache_read + cache_write)
@@ -739,6 +777,7 @@ class Usage:
     last_out: int = 0
 
     def begin_turn(self) -> None:
+        """Reset turn counters while retaining the previous turn's output rate."""
         if self.turn_seconds:
             self.prev_rate = self.turn_rate()
         self.turn_uncached = self.turn_cache_read = self.turn_cache_write = 0
@@ -746,6 +785,7 @@ class Usage:
         self.turn_cost = self.turn_seconds = 0.0
 
     def begin_call(self) -> None:
+        """Record the start time of the next model request."""
         self.call_started = time.monotonic()
 
     def turn_rate(self) -> float:
@@ -753,6 +793,7 @@ class Usage:
         return self.turn_out / self.turn_seconds if self.turn_seconds else 0.0
 
     def session_rate(self) -> float:
+        """Return the session's average output tokens per second."""
         return self.session_out / self.session_seconds if self.session_seconds else 0.0
 
     def trend(self) -> str:
@@ -777,6 +818,7 @@ class Usage:
         seconds: float = 0.0,
         searches: int = 0,
     ) -> None:
+        """Accumulate request usage, timing and cost into turn and session totals."""
         self.turn_searches += searches
         self.session_searches += searches
         self.turn_uncached += uncached
@@ -865,6 +907,7 @@ def _record_usage(data: dict[str, Any]) -> None:
 
 
 def _count(n: int) -> str:
+    """Format a token count compactly, using thousands for large values."""
     if n < 1000:
         return str(n)
     return f"{n // 1000}k" if n % 1000 == 0 else f"{n / 1000:.1f}k"
@@ -896,7 +939,7 @@ def _speed(rate: float) -> str:
 
 
 def _pace() -> str:
-    """This turn's output rate with the trend arrow, or '' when no request was timed."""
+    """Format the turn's output rate and trend, or return empty without timing data."""
     u = USAGE
     if not u.turn_seconds:
         return ""
@@ -905,7 +948,7 @@ def _pace() -> str:
 
 
 def _spend() -> str:
-    """The turn's cost with the session total, or '' once a call had no price."""
+    """Format turn and session costs, or return empty if any call was unpriced."""
     u = USAGE
     if u.unpriced_calls:
         return ""
@@ -915,7 +958,10 @@ def _spend() -> str:
 
 
 def usage_line(warn_at: float = 0.0) -> str:
-    """The compact line after a turn: tokens up and down, cache hit rate, context meter, cost.
+    """Summarize turn tokens, cache hits, context usage and cost in one line.
+
+    The compact line after a turn: tokens up and down, cache hit rate, context meter,
+    cost.
 
     `warn_at` colors the meter once the context fill reaches it (the auto-compaction
     threshold), when colors are on.
@@ -954,7 +1000,7 @@ def price_note() -> str:
 
 
 def usage_report() -> list[str]:
-    """The full numbers for /usage: this turn and the session, then the context and price."""
+    """Report turn and session usage followed by context and pricing details."""
     u = USAGE
     rows = [
         (
@@ -1005,7 +1051,7 @@ def usage_report() -> list[str]:
 
 
 def usage_title() -> str:
-    """The terminal title: the context fill, the session's tokens and spend at a glance."""
+    """Summarize context fill, session tokens and spend for the terminal title."""
     u = USAGE
     session_in = u.session_uncached + u.session_cache_read + u.session_cache_write
     title = f"wrencode · ctx {100 * context_fill():.0f}% · ↑{_count(session_in)} ↓{_count(u.session_out)}"
@@ -1099,14 +1145,23 @@ def _parse_native_response(data: dict[str, Any]) -> tuple[str, list[ToolCall]]:
     text = (msg.get("content") or "").strip()
     calls = []
     for tc in msg.get("tool_calls") or []:
-        with contextlib.suppress(Exception):
-            calls.append(
-                ToolCall(
-                    tc["id"],
-                    tc["function"]["name"],
-                    json.loads(tc["function"]["arguments"]),
-                )
-            )
+        try:
+            call_id = tc["id"]
+            name = tc["function"]["name"]
+            arguments = json.loads(tc["function"]["arguments"])
+            if (
+                not isinstance(arguments, dict)
+                or not isinstance(call_id, str)
+                or not call_id
+                or not isinstance(name, str)
+                or not name
+            ):
+                raise ValueError("invalid tool call")
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(
+                "Provider returned malformed native tool arguments; no tools from this response were executed"
+            ) from None
+        calls.append(ToolCall(call_id, name, arguments))
     return text, calls
 
 
@@ -1297,7 +1352,7 @@ def _http_post_raw(url: str, data: bytes, headers: dict[str, str]) -> Any:
     for attempt in range(HTTP_RETRIES + 1):
         wait = 2 ** (attempt + 1)
         try:
-            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            with open_url(req, timeout=HTTP_TIMEOUT) as resp:
                 return json.load(resp)
         except urllib.error.HTTPError as e:
             body = ui.visible(e.read().decode(errors="replace"))
@@ -1349,7 +1404,7 @@ def _http_stream(
     for attempt in range(HTTP_RETRIES + 1):
         wait = 2 ** (attempt + 1)
         try:
-            resp = urllib.request.urlopen(req, timeout=HTTP_TIMEOUT)
+            resp = open_url(req, timeout=HTTP_TIMEOUT)
         except urllib.error.HTTPError as e:
             body = ui.visible(e.read().decode(errors="replace"))
             if e.code in {429, 500, 502, 503, 504} and attempt < HTTP_RETRIES:
@@ -1480,8 +1535,11 @@ SERVER_BLOCKS: frozenset[str] = frozenset({"server_tool_use", "web_search_tool_r
 
 
 def describe_server_block(block: dict[str, Any]) -> str:
-    """One line for a server-side tool block: the search, or how many results;
-    '' for the code the search runs to filter its results, which is noise."""
+    """Describe server-side search activity, omitting internal filtering code.
+
+    One line for a server-side tool block: the search, or how many results; '' for the
+    code the search runs to filter its results, which is noise.
+    """
     kind = block.get("type")
     if kind == "server_tool_use":
         if block.get("name") != "web_search":
@@ -1502,6 +1560,7 @@ def _stream_openai(
 ) -> dict[str, Any]:
     """Assemble streamed chat-completion chunks into one choice with its usage."""
     text = ""
+    reasoning = ""
     calls: dict[int, dict[str, Any]] = {}
     finish = None
     usage: dict[str, Any] = {}
@@ -1515,6 +1574,8 @@ def _stream_openai(
             usage = chunk["usage"]
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
+            if BACKEND == "tinker" and isinstance(delta.get("reasoning_content"), str):
+                reasoning += delta["reasoning_content"]
             piece = delta.get("content")
             if piece:
                 text += piece
@@ -1544,6 +1605,8 @@ def _stream_openai(
             if choice.get("finish_reason"):
                 finish = choice["finish_reason"]
     message: dict[str, Any] = {"role": "assistant", "content": text or None}
+    if reasoning:
+        message["reasoning_content"] = reasoning
     if calls:
         message["tool_calls"] = [calls[i] for i in sorted(calls)]
     return {
@@ -1628,6 +1691,7 @@ def _sigv4_authorization(
     )
 
     def _hmac(key: bytes, msg: str) -> bytes:
+        """Sign a UTF-8 message with HMAC-SHA256 for AWS request authentication."""
         return hmac.new(key, msg.encode(), hashlib.sha256).digest()
 
     k_date = _hmac(("AWS4" + secret_key).encode(), datestamp)
@@ -1709,6 +1773,7 @@ def _to_converse_message(m: dict[str, Any]) -> dict[str, Any]:
 
 
 def _defang_tool_tags(text: str) -> str:
+    """Escape literal tool-call tags so quoted text cannot become a tool request."""
     return text.replace("<tool_call>", "<tool-call>").replace(
         "</tool_call>", "</tool-call>"
     )
@@ -1818,10 +1883,23 @@ def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # -----------------------------------------------------------------------------------------------
 # Inference
 # -----------------------------------------------------------------------------------------------
+def _openai_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Apply provider-specific fields without silently losing output-token limits."""
+    if BACKEND != "tinker":
+        return payload
+    result = dict(payload)
+    if "max_tokens" in result:
+        result["max_completion_tokens"] = result.pop("max_tokens")
+    if effort := os.environ.get("TINKER_REASONING_EFFORT", "").strip():
+        result["reasoning_effort"] = effort
+    return result
+
+
 def _openai_request(
     payload: dict[str, Any], on_text: Callable[[str], None] | None
 ) -> dict[str, Any]:
-    """A chat-completion request, streamed when a text callback is given."""
+    """Send a chat completion request, streaming when a text callback is supplied."""
+    payload = _openai_payload(payload)
     if on_text is None or not STREAM:
         return _http_post(API_BASE, payload, _openai_headers())
     streamed = {**payload, "stream": True, "stream_options": {"include_usage": True}}
@@ -1867,7 +1945,7 @@ def get_response(
         )
         return json.dumps(data)  # return raw for agent loop to parse natively
 
-    # OpenRouter / Ollama - OpenAI-compatible chat completions (no native tools)
+    # Explicit legacy mode for text-only OpenRouter / Ollama models.
     if BACKEND in {"openrouter", "ollama"}:
         data = _openai_request(
             {
@@ -2026,13 +2104,14 @@ def complete(
     prefill: str = "",
     mlx_state: tuple[Any, Any] | None = None,
 ) -> str:
-    """A one-shot completion on the configured backend, with no tools: the reply's text.
+    """Return a one-shot text completion without tools on the configured backend.
 
-    Used for compaction summaries and by `synthesize`. `prefill` is text the reply
-    must continue from (it forces JSON, for instance): the Anthropic and Bedrock
-    APIs honor it and it is returned as part of the result; other backends ignore
-    it. `temperature` applies where the API takes one. `max_tokens` defaults to
-    the backend's usual cap.
+    A one-shot completion on the configured backend, with no tools: the reply's text.
+
+    Used for compaction summaries and by `synthesize`. `prefill` is text the reply must
+    continue from (it forces JSON, for instance): the Anthropic and Bedrock APIs honor
+    it and it is returned as part of the result; other backends ignore it. `temperature`
+    applies where the API takes one. `max_tokens` defaults to the backend's usual cap.
     """
     if max_tokens is None:
         max_tokens = (
@@ -2078,8 +2157,7 @@ def complete(
         text, _ = _parse_native_response(data)
         return (prefill + text).strip()
     if BACKEND in OPENAI_FORMAT_BACKENDS or BACKEND in {"openrouter", "ollama"}:
-        data = _http_post(
-            API_BASE,
+        data = _openai_request(
             {
                 "model": MODEL,
                 "messages": [
@@ -2089,7 +2167,7 @@ def complete(
                 "max_tokens": max_tokens,
                 "temperature": temperature,
             },
-            _openai_headers(),
+            None,
         )
         text, _ = _parse_native_response(data)
         return text.strip()
@@ -2135,7 +2213,7 @@ def _list_openai_compatible_models() -> tuple[list[str], str]:
             f"{_openai_compatible_base()}/models", headers=headers
         )
         # Generous timeout: serverless hosts (Modal, etc.) may cold-start here.
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with open_url(req, timeout=30) as resp:
             data = json.load(resp)
         return sorted(m["id"] for m in data.get("data", []) if m.get("id")), ""
     except urllib.error.HTTPError as err:
@@ -2218,7 +2296,7 @@ def load_model() -> tuple[Any, Any] | None:
     if BACKEND == "ollama":
         base = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
         try:
-            with urllib.request.urlopen(f"{base}/api/tags", timeout=3) as r:
+            with open_url(f"{base}/api/tags", timeout=3) as r:
                 installed = {m.get("name", "") for m in json.load(r).get("models", [])}
             want = MODEL if ":" in MODEL else f"{MODEL}:latest"
             if not (

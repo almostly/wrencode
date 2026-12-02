@@ -28,7 +28,7 @@ import urllib.parse
 from collections.abc import Generator
 from typing import Any
 
-from . import backends, ui
+from . import backends, processes, storage, transport, ui
 
 # The Postgres client, or None when the [history] extra isn't installed.
 psycopg: Any = None
@@ -107,7 +107,7 @@ main().catch((err) => { console.error(err); process.exit(1); });
 
 
 def available() -> bool:
-    """True when psycopg is installed, so Postgres history can be attempted."""
+    """Return whether psycopg is installed and Postgres history can be attempted."""
     return psycopg is not None
 
 
@@ -119,8 +119,11 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def _socket_dir(root: pathlib.Path) -> pathlib.Path:
-    """Where the socket lives: under `root`, or a short per-root directory in the
-    system temp dir when `root` is too long for a Unix socket path."""
+    """Choose a private socket directory short enough for Unix socket path limits.
+
+    Where the socket lives: under `root`, or a short per-root directory in the system
+    temp dir when `root` is too long for a Unix socket path.
+    """
     run = root / "run"
     if len(str(run).encode()) <= MAX_SOCKET_DIR:
         return run
@@ -129,8 +132,11 @@ def _socket_dir(root: pathlib.Path) -> pathlib.Path:
 
 
 def _private_dir(d: pathlib.Path) -> None:
-    """Make `d` owner-only, or make sure it already is: in a shared temp
-    directory someone else could have created the name first."""
+    """Create an owner-only directory or verify that an existing directory is safe.
+
+    Make `d` owner-only, or make sure it already is: in a shared temp directory someone
+    else could have created the name first.
+    """
     try:
         d.mkdir(mode=0o700, parents=True)
         return
@@ -150,6 +156,7 @@ def _private_dir(d: pathlib.Path) -> None:
 
 
 def _connectable(path: pathlib.Path) -> bool:
+    """Probe whether the embedded database's Unix socket accepts connections."""
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(0.5)
     try:
@@ -172,6 +179,7 @@ class EmbeddedPGlite:
     """
 
     def __init__(self, root: pathlib.Path | None = None) -> None:
+        """Set up persistent data and private socket paths without starting a server."""
         self.root = root if root is not None else backends.CONFIG_DIR / "pglite"
         self.data = self.root / "data"
         self.run = _socket_dir(self.root)
@@ -179,6 +187,7 @@ class EmbeddedPGlite:
         self.proc: subprocess.Popen[bytes] | None = None
 
     def dsn(self) -> str:
+        """Return the connection string for the embedded server's Unix socket."""
         return f"host={self.run} dbname=postgres user=postgres password=postgres"
 
     def start(self) -> str:
@@ -205,6 +214,7 @@ class EmbeddedPGlite:
                 str(self.socket),
             ],
             cwd=self.root,
+            env=processes.child_environment(),
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -250,6 +260,7 @@ class EmbeddedPGlite:
         result = subprocess.run(
             [npm, "install", "--no-audit", "--no-fund", "--loglevel=error"],
             cwd=self.root,
+            env=processes.child_environment(),
             capture_output=True,
             text=True,
             timeout=300,
@@ -259,6 +270,7 @@ class EmbeddedPGlite:
             raise RuntimeError(f"npm install failed: {result.stderr.strip()[-400:]}")
 
     def stop(self) -> None:
+        """Stop the embedded server, terminating it if closing stdin is insufficient."""
         proc, self.proc = self.proc, None
         if proc is None or proc.poll() is not None:
             return
@@ -285,22 +297,28 @@ class Store:
     """
 
     def __init__(self, dsn: str, server: EmbeddedPGlite | None = None) -> None:
+        """Initialize a lazy database connection and optional embedded server owner."""
+        self.cipher = storage.from_environment()
         self.dsn = dsn
         self.server = server
         self.mirror: Mirror | None = None
         self._connection: Any = None
 
     def _connect(self) -> Any:
+        """Open or reuse a connection with prepared statements disabled for PGlite."""
         if self._connection is None or self._connection.closed:
             # No server-side prepared statements: PGlite keeps them across connections,
             # so one prepared before a reconnect would collide afterwards.
             self._connection = psycopg.connect(
-                self.dsn, prepare_threshold=None, connect_timeout=5
+                transport.validate_postgres_dsn(self.dsn),
+                prepare_threshold=None,
+                connect_timeout=5,
             )
         return self._connection
 
     @contextlib.contextmanager
     def _conn(self) -> Generator[Any, None, None]:
+        """Commit successful work, roll back failures and discard lost connections."""
         conn = self._connect()
         try:
             yield conn
@@ -316,15 +334,18 @@ class Store:
 
     @staticmethod
     def _run(conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        """Execute one SQL statement with bound parameters on the supplied connection."""
         return conn.execute(sql, params)
 
     def init_schema(self) -> None:
+        """Create the history schema if it does not exist."""
         with self._conn() as conn:
             for statement in SCHEMA.split(";"):  # one at a time: see _run
                 if statement.strip():
                     self._run(conn, statement)
 
     def latest_session(self, workspace: str) -> int | None:
+        """Return the most recently updated session ID for a workspace."""
         with self._conn() as conn:
             row = self._run(
                 conn,
@@ -334,6 +355,7 @@ class Store:
         return int(row[0]) if row else None
 
     def new_session(self, workspace: str, backend: str, model: str) -> int:
+        """Create an empty session and return its database ID."""
         with self._conn() as conn:
             row = self._run(
                 conn,
@@ -342,14 +364,37 @@ class Store:
             ).fetchone()
         return int(row[0])
 
+    def _message(self, value: Any, uid: str, seq: int) -> dict[str, Any]:
+        """Authenticate a stored message bound to its session and sequence number."""
+        raw = value if isinstance(value, str) else json.dumps(value)
+        decoded = json.loads(
+            storage.decode(raw, storage.context("history", uid, seq), self.cipher)
+        )
+        if not isinstance(decoded, dict):
+            raise storage.StorageError("saved conversation has invalid message data")
+        return decoded
+
+    def _message_fields(
+        self, message: dict[str, Any], uid: str, seq: int
+    ) -> tuple[str, str]:
+        """Encode a message and omit its plaintext search copy when encryption is active."""
+        raw = json.dumps(message)
+        if self.cipher is not None:
+            encrypted = storage.encode(
+                raw, storage.context("history", uid, seq), self.cipher
+            )
+            return json.dumps(encrypted), ""
+        return raw, backends.flatten_content(message.get("content") or "")
+
     def load(self, session_id: int) -> list[dict[str, Any]]:
+        """Load a session's authenticated messages in their original order."""
         with self._conn() as conn:
             rows = self._run(
                 conn,
-                "SELECT message FROM messages WHERE session_id = %s ORDER BY seq",
+                "SELECT m.message, s.uid, m.seq FROM messages m JOIN sessions s ON s.id=m.session_id WHERE m.session_id = %s ORDER BY m.seq",
                 (session_id,),
             ).fetchall()
-        return [dict(r[0]) for r in rows]
+        return [self._message(r[0], r[1], r[2]) for r in rows]
 
     def save(self, session_id: int, messages: list[dict[str, Any]]) -> None:
         """Replace the session's messages with `messages` (the loop's whole list).
@@ -363,37 +408,48 @@ class Store:
     def _save(
         self, session_id: int, messages: list[dict[str, Any]]
     ) -> dict[str, Any] | None:
-        rows = [
-            (
-                session_id,
-                i,
-                str(m.get("role", "")),
-                json.dumps(m),
-                backends.flatten_content(m.get("content") or ""),
-            )
-            for i, m in enumerate(messages)
-        ]
-        title = next(
-            (text for _, _, role, _, text in rows if role == "user" and text.strip()),
-            "",
-        )
+        """Replace session messages and update metadata in one transaction."""
         with self._conn() as conn:
+            session = self._session_row(conn, session_id)
+            if session is None:
+                return None
+            uid = session["uid"]
+            previous = self._run(
+                conn,
+                "SELECT message, seq FROM messages WHERE session_id=%s",
+                (session_id,),
+            ).fetchall()
+            for old in previous:
+                self._message(old[0], uid, old[1])
+            title = session["title"] or next(
+                (
+                    backends.flatten_content(m.get("content") or "")
+                    for m in messages
+                    if m.get("role") == "user"
+                ),
+                "",
+            )
+            title = " ".join(title.split())[:80]
             self._run(conn, "DELETE FROM messages WHERE session_id = %s", (session_id,))
-            for row in rows:
+            for i, message in enumerate(messages):
+                payload, text = self._message_fields(message, uid, i)
                 self._run(
                     conn,
-                    "INSERT INTO messages (session_id, seq, role, message, text) "
-                    "VALUES (%s, %s, %s, %s::jsonb, %s)",
-                    row,
+                    "INSERT INTO messages (session_id, seq, role, message, text) VALUES (%s, %s, %s, %s::jsonb, %s)",
+                    (session_id, i, str(message.get("role", "")), payload, text),
                 )
+            saved_title = storage.encode(
+                title, storage.context("history-title", uid), self.cipher
+            )
             self._run(
                 conn,
-                "UPDATE sessions SET updated_at = now(), title = COALESCE(title, NULLIF(%s, '')) WHERE id = %s",
-                (" ".join(title.split())[:80], session_id),
+                "UPDATE sessions SET updated_at=now(), title=%s WHERE id=%s",
+                (saved_title or None, session_id),
             )
             return self._session_row(conn, session_id)
 
     def _session_row(self, conn: Any, session_id: int) -> dict[str, Any] | None:
+        """Read the session metadata needed to mirror it to another database."""
         r = self._run(
             conn,
             "SELECT uid, workspace, backend, model, title, created_at, updated_at "
@@ -411,11 +467,35 @@ class Store:
             "created_at",
             "updated_at",
         )
-        return dict(zip(keys, r))
+        result = dict(zip(keys, r))
+        if result["title"] is not None:
+            result["title"] = storage.decode(
+                result["title"],
+                storage.context("history-title", result["uid"]),
+                self.cipher,
+            )
+        return result
 
     def upsert(self, row: dict[str, Any], messages: list[dict[str, Any]]) -> None:
         """Apply a session snapshot from another store, matched by its uid (the mirror side)."""
+        row = dict(row)
+        if row.get("title") is not None:
+            row["title"] = storage.encode(
+                row["title"], storage.context("history-title", row["uid"]), self.cipher
+            )
         with self._conn() as conn:
+            existing = self._run(
+                conn, "SELECT id FROM sessions WHERE uid=%s", (row["uid"],)
+            ).fetchone()
+            if existing is not None:
+                self._session_row(conn, existing[0])
+                previous = self._run(
+                    conn,
+                    "SELECT message, seq FROM messages WHERE session_id=%s",
+                    (existing[0],),
+                ).fetchall()
+                for old in previous:
+                    self._message(old[0], row["uid"], old[1])
             sid = self._run(
                 conn,
                 """
@@ -441,6 +521,7 @@ class Store:
             ).fetchone()[0]
             self._run(conn, "DELETE FROM messages WHERE session_id = %s", (sid,))
             for i, m in enumerate(messages):
+                payload, text = self._message_fields(m, row["uid"], i)
                 self._run(
                     conn,
                     "INSERT INTO messages (session_id, seq, role, message, text) "
@@ -449,8 +530,8 @@ class Store:
                         sid,
                         i,
                         str(m.get("role", "")),
-                        json.dumps(m),
-                        backends.flatten_content(m.get("content") or ""),
+                        payload,
+                        text,
                     ),
                 )
 
@@ -477,12 +558,13 @@ class Store:
         return len(ids), self.mirror.pending()
 
     def sessions(self, workspace: str, limit: int = 10) -> list[dict[str, Any]]:
+        """List recent workspace sessions with their user-message counts."""
         with self._conn() as conn:
             rows = self._run(
                 conn,
                 """
                 SELECT s.id, s.title, s.model, s.updated_at,
-                       (SELECT count(*) FROM messages m WHERE m.session_id = s.id AND m.role = 'user')
+                       (SELECT count(*) FROM messages m WHERE m.session_id = s.id AND m.role = 'user'), s.uid
                 FROM sessions s WHERE s.workspace = %s ORDER BY s.updated_at DESC LIMIT %s
                 """,
                 (workspace, limit),
@@ -490,7 +572,11 @@ class Store:
         return [
             {
                 "id": int(r[0]),
-                "title": r[1] or "",
+                "title": storage.decode(
+                    r[1], storage.context("history-title", r[5]), self.cipher
+                )
+                if r[1] is not None
+                else "",
                 "model": r[2],
                 "updated_at": r[3],
                 "chats": int(r[4]),
@@ -501,7 +587,11 @@ class Store:
     def search(
         self, workspace: str, query: str, limit: int = 10
     ) -> list[dict[str, Any]]:
-        """Messages in this workspace's sessions matching `query` (full-text, newest first)."""
+        """Search plaintext history; encrypted history intentionally has no plaintext index."""
+        if self.cipher is not None:
+            raise storage.StorageError(
+                "full-text history search is unavailable with storage encryption"
+            )
         with self._conn() as conn:
             rows = self._run(
                 conn,
@@ -517,6 +607,7 @@ class Store:
         return [{"session_id": int(r[0]), "role": r[1], "text": r[2]} for r in rows]
 
     def close(self) -> None:
+        """Stop mirroring, close the connection and stop any owned embedded server."""
         if self.mirror is not None:
             self.mirror.close()
         if self._connection is not None:
@@ -528,7 +619,7 @@ class Store:
 
 
 def redact(url: str) -> str:
-    """A connection URL shown without its credentials: host, port and database only."""
+    """Show a connection URL's host, port and database without its credentials."""
     try:
         u = urllib.parse.urlsplit(url)
     except ValueError:
@@ -552,6 +643,7 @@ class Mirror:
     """
 
     def __init__(self, remote: Store, label: str = "mirror") -> None:
+        """Initialize a lazy mirror worker and its synchronized retry queue."""
         self.remote = remote
         self.label = label
         self.failing = False
@@ -565,6 +657,7 @@ class Mirror:
         self._ready = False
 
     def enqueue(self, row: dict[str, Any], messages: list[dict[str, Any]]) -> None:
+        """Queue the latest session snapshot and wake or start the mirror worker."""
         with self._lock:
             self._pending[row["uid"]] = (row, list(messages))
             self._idle.clear()
@@ -574,6 +667,7 @@ class Mirror:
         self._wake.set()
 
     def pending(self) -> int:
+        """Return the number of sessions waiting to be mirrored."""
         with self._lock:
             return len(self._pending)
 
@@ -583,6 +677,7 @@ class Mirror:
         return self._idle.wait(timeout)
 
     def _run(self) -> None:
+        """Copy queued snapshots to the remote store, retrying failures with backoff."""
         backoff = 1.0
         while not self._stop.is_set():
             with self._lock:
@@ -630,13 +725,16 @@ class Mirror:
 
 
 def open_store() -> Store | None:
-    """The history store, or None when history.json should be used instead.
+    """Open the history store or return None to use JSON history instead.
 
-    None without psycopg (the default install). With psycopg but no reachable
-    database, UNAVAILABLE_REASON says why, for a note at startup.
+    The history store, or None when history.json should be used instead.
+
+    None without psycopg (the default install). With psycopg but no reachable database,
+    UNAVAILABLE_REASON says why, for a note at startup.
     """
     global UNAVAILABLE_REASON
     UNAVAILABLE_REASON = ""
+    storage.from_environment()  # Invalid key configuration must never trigger fallback.
     if psycopg is None:
         return None
     server: EmbeddedPGlite | None = None
@@ -647,6 +745,10 @@ def open_store() -> Store | None:
             server = EmbeddedPGlite()
             store = Store(server.start(), server)
         store.init_schema()
+    except storage.StorageError:
+        if server is not None:
+            server.stop()
+        raise
     except Exception as err:  # fall back to the JSON file, but say why
         if server is not None:
             server.stop()

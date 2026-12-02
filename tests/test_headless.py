@@ -30,7 +30,7 @@ class TestHeadless(unittest.TestCase):
             mock.patch.object(configure, "resolve_configuration", lambda: None),
             mock.patch.object(backends, "load_model", lambda: None),
             mock.patch.object(ui, "HEADLESS", False),
-            mock.patch.object(backends, "BACKEND", "ollama"),
+            mock.patch.object(backends, "BACKEND", "local"),
             mock.patch.object(backends, "MODEL", "llama3.2"),
         ]
         for p in self._patches:
@@ -72,7 +72,7 @@ class TestHeadless(unittest.TestCase):
         self.assertEqual(data["result"], "All good.")
         self.assertFalse(data["is_error"])
         self.assertEqual(data["stop_reason"], "done")
-        self.assertEqual((data["backend"], data["num_turns"]), ("ollama", 1))
+        self.assertEqual((data["backend"], data["num_turns"]), ("local", 1))
 
     def test_writes_declined_without_yes(self):
         code, _, _ = self.run_headless(
@@ -246,7 +246,7 @@ class TestStructuredOutput(unittest.TestCase):
             mock.patch.object(backends, "load_model", lambda: None),
             mock.patch.object(ui, "HEADLESS", False),
             mock.patch.object(app, "_OUTPUT_SCHEMA", None),
-            mock.patch.object(backends, "BACKEND", "ollama"),
+            mock.patch.object(backends, "BACKEND", "local"),
         ]
         for p in self._patches:
             p.start()
@@ -292,6 +292,18 @@ class TestStructuredOutput(unittest.TestCase):
         self.assertEqual(data["structured_output"], {"bugs": 2, "files": ["a.py"]})
         self.assertEqual(len(prompts), 1)
         self.assertIn('"bugs"', prompts[0])  # schema shown in the prompt
+
+    def test_final_answer_waits_for_observations_from_the_previous_batch(self):
+        (self._tmp / "a.py").write_text("bugs = 2\n")
+        read_call = '<tool_call>{"tool":"read","args":{"path":"a.py"}}</tool_call>'
+        guessed = self.call({"bugs": 999, "files": ["a.py"]})
+        corrected = self.call({"bugs": 2, "files": ["a.py"]})
+        for batch in (read_call + guessed, guessed + read_call):
+            with self.subTest(batch=batch):
+                code, out, prompts = self.run_headless([batch, corrected], self.SCHEMA)
+                self.assertEqual(code, 0)
+                self.assertEqual(len(prompts), 2)
+                self.assertEqual(json.loads(out)["structured_output"]["bugs"], 2)
 
     def test_invalid_answer_gets_errors_then_retries(self):
         code, out, _ = self.run_headless(
@@ -383,7 +395,7 @@ class TestVerify(unittest.TestCase):
             mock.patch.object(backends, "load_model", lambda: None),
             mock.patch.object(ui, "HEADLESS", False),
             mock.patch.object(app, "_OUTPUT_SCHEMA", None),
-            mock.patch.object(backends, "BACKEND", "ollama"),
+            mock.patch.object(backends, "BACKEND", "local"),
         ]
         for p in self._patches:
             p.start()

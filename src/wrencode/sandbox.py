@@ -37,12 +37,12 @@ _MOUNTS: dict[str, Any] = {}
 
 
 def available() -> bool:
-    """True when pydantic-monty is installed, so the `python` tool can be offered."""
+    """Return whether pydantic-monty is installed and the Python tool can be offered."""
     return pydantic_monty is not None
 
 
 def _pool() -> Any:
-    """The worker pool, started on first use and closed at exit."""
+    """Return the worker pool, starting it lazily and registering cleanup at exit."""
     global _POOL
     with _LOCK:
         if _POOL is None:
@@ -52,7 +52,7 @@ def _pool() -> Any:
 
 
 def _mount(workspace: pathlib.Path) -> Any:
-    """The read-only mount of `workspace`; one per directory, reused across runs."""
+    """Return a cached read-only workspace mount, creating it on first use."""
     key = str(workspace)
     with _LOCK:
         if key not in _MOUNTS:
@@ -112,6 +112,7 @@ def run(
 
 
 def _result(printed: str, *, value: Any = None, error: str | None = None) -> str:
+    """Combine printed output with a return value or an error for the agent."""
     output = printed.rstrip("\n")
     if error is not None:  # "error:" first, so the loop's repeat detection sees it
         text = f"error: {error.strip()}"

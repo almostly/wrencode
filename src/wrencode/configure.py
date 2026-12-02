@@ -1,4 +1,6 @@
-"""Backend and model selection for wrencode: the first-run chooser, /configure, /model,
+"""Select backends and models and manage saved configuration.
+
+Backend and model selection for wrencode: the first-run chooser, /configure, /model,
 API-key prompts and verification, model lists, and the saved config in ~/.wrencode.
 """
 
@@ -19,6 +21,7 @@ import urllib.request
 from typing import Any
 
 from . import backends, ui
+from .transport import open_url
 from .ui import BLUE, DIM, RED, RESET, YELLOW
 
 CUSTOM_MODEL_OPTION = "— type a custom model id —"
@@ -165,7 +168,7 @@ def _fetch_hosted_models(
 
     try:
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with open_url(req, timeout=15) as resp:
             data = json.load(resp)
         entries = data.get("data", [])
         ids = sorted(m.get("id", "") for m in entries if m.get("id"))
@@ -206,7 +209,7 @@ def fetch_anthropic_models() -> list[str]:
             req = urllib.request.Request(
                 f"https://api.anthropic.com/v1/models?{query}", headers=headers
             )
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with open_url(req, timeout=15) as resp:
                 data = json.load(resp)
             page = [m["id"] for m in data.get("data", []) if m.get("id")]
             ids.extend(page)
@@ -254,7 +257,7 @@ def fetch_openai_models() -> list[str]:
             "https://api.openai.com/v1/models",
             headers={"Authorization": f"Bearer {key}"},
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with open_url(req, timeout=15) as resp:
             data = json.load(resp)
         ids = sorted(
             m["id"]
@@ -293,7 +296,7 @@ def fetch_ollama_models() -> list[str]:
     """List models reported by a local Ollama server."""
     base = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
     try:
-        with urllib.request.urlopen(f"{base}/api/tags", timeout=5) as resp:
+        with open_url(f"{base}/api/tags", timeout=5) as resp:
             data = json.load(resp)
         names = sorted(
             m.get("name", "") for m in data.get("models", []) if m.get("name")
@@ -459,7 +462,7 @@ def verify_api_key() -> tuple[str, str]:
         try:
             headers = backends._sigv4_signed_headers("GET", url, b"", "bedrock", region)
             req = urllib.request.Request(url, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with open_url(req, timeout=10) as resp:
                 resp.read(1)
             return ("ok", "")
         except urllib.error.HTTPError as err:
@@ -502,7 +505,7 @@ def verify_api_key() -> tuple[str, str]:
     url, headers, method = probes[backends.BACKEND]
     req = urllib.request.Request(url, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with open_url(req, timeout=10) as resp:
             resp.read(1)
         return ("ok", "")
     except urllib.error.HTTPError as err:
