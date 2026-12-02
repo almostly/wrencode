@@ -1,4 +1,4 @@
-## Unreleased
+## 0.4.0-rc1 (2026-12-02)
 
 ### Added
 
@@ -21,7 +21,9 @@
   require history, sandbox, Agent SDK and encryption tests in an extras job.
 - **Release**: run checks before publication, validate tag versions and package
   distributions, pin Actions, and use trusted publishing for PyPI and TestPyPI.
-  Publish binary assets together after every platform succeeds.
+  Publish binary assets together after every platform succeeds. Pull requests
+  build artifacts without publishing; prereleases stay off the stable latest
+  channel. The installer requires a matching SHA-256 checksum.
 
 - **Backends**: native tool calls by default for OpenRouter and Ollama; verified
   HTTPS for remote API endpoints, explicit private-network HTTP opt-in and no
