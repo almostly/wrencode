@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import closing
 
 
 def check(executable: pathlib.Path) -> None:
@@ -169,7 +170,7 @@ def check(executable: pathlib.Path) -> None:
             assert result.returncode == 0, result.stderr
             assert json.loads(result.stdout)["structured_output"] == {"token": token}
             assert seen == [0, 1, 2]
-            with sqlite3.connect(root / "notes.db") as connection:
+            with closing(sqlite3.connect(root / "notes.db")) as connection:
                 value = connection.execute(
                     "SELECT content FROM wrencode_memory_entries"
                 ).fetchone()[0]
