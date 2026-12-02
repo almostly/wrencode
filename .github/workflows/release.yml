@@ -50,8 +50,28 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Statically link encryption on Intel macOS
+        if: matrix.os == 'macos-15-intel'
+        run: |
+          # Recent cryptography releases build from source on this architecture.
+          # Avoid mixing Homebrew OpenSSL with the Python runtime's older dylibs.
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
+          uv cache clean cryptography
       - name: Install locked build tools
         run: uv sync --locked --no-default-groups --group build --extra encryption --python 3.11
+      - name: Verify static encryption linkage on Intel macOS
+        if: matrix.os == 'macos-15-intel'
+        run: |
+          uv run --frozen --no-default-groups --group build --extra encryption python - <<'PYTHON'
+          import subprocess
+          from cryptography.hazmat.bindings import _rust
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          cipher = AESGCM(b"k" * 32)
+          assert cipher.decrypt(b"n" * 12, cipher.encrypt(b"n" * 12, b"fixture", None), None) == b"fixture"
+          libraries = subprocess.check_output(["otool", "-L", _rust.__file__], text=True)
+          assert "libssl" not in libraries and "libcrypto" not in libraries, libraries
+          PYTHON
       - name: Validate release metadata
         id: metadata
         env:
