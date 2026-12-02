@@ -1,3 +1,51 @@
+## Unreleased
+
+### Added
+
+- **Tinker**: direct authenticated inference with native tools, streaming, checkpoint
+  model IDs and the provider-specific output-token limit.
+
+- **Memory**: opt-in SQLite notes shared across processes, revision checks,
+  provenance, namespace-scoped retrieval and optional compatible embeddings.
+- **Storage**: optional authenticated encryption for persisted conversation and
+  note contents with a separately supplied key file.
+- **Containers**: an unprivileged image and constrained Compose deployment,
+  with an optional separate Ollama service and explicit model downloads.
+
+### Changed
+
+- **Development**: locked development and build tools, pre-commit hooks, package
+  docstring checks and CI type checks. Commit messages use `Area(+|~|-)` and
+  future release tags use `v`; existing tags remain supported.
+- **CI**: test the dependency-free core on Python 3.9, 3.10, 3.12 and 3.14, and
+  require history, sandbox, Agent SDK and encryption tests in an extras job.
+- **Release**: run checks before publication, validate tag versions and package
+  distributions, pin Actions, and use trusted publishing for PyPI and TestPyPI.
+  Publish binary assets together after every platform succeeds.
+
+- **Backends**: native tool calls by default for OpenRouter and Ollama; verified
+  HTTPS for remote API endpoints, explicit private-network HTTP opt-in and no
+  credential-bearing API redirects. Remote Postgres requires verified TLS.
+
+### Fixed
+
+- **Tools**: prevent inherited ripgrep configuration and edit hints from exposing
+  files outside the workspace; reject speculative structured answers batched
+  with other tools, reject malformed native arguments, and normalize omitted
+  optional arguments sent as null.
+- **Processes**: filter inherited credentials and loader hooks, run shells in the
+  workspace and terminate their process group on timeout. Verification commands
+  receive the same filtering and timeout cleanup; SDK overrides blank unrelated
+  inherited credentials.
+- **Permissions**: shell redirection and expansion require literal approval or
+  an explicit unrestricted shell rule.
+- **Fetch**: validate connected addresses to close the DNS rebinding gap.
+- **MCP**: connecting configured servers works on Python 3.9.
+- **Packaging**: refresh the lockfile with history and sandbox extras and declare
+  the sandbox's Python 3.10 minimum.
+- **Tests**: support Python 3.9 cleanup APIs and resolve macOS temporary paths in
+  the edit approval test.
+
 ## 0.3.4 (2026-11-01)
 
 ### Fix

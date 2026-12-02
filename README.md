@@ -30,10 +30,12 @@ file per module.
 |`sdk.py`          |The `claude-agent-sdk` backend                                    |
 |`sandbox.py`      |The `python` tool's sandbox, on pydantic-monty                    |
 |`history.py`      |Conversation history in Postgres: a server or embedded PGlite     |
+|`memory.py`       |Shared SQLite notes, revisions and optional embedding search     |
+|`storage.py`      |Authenticated encryption for persisted payloads and JSON history |
+|`transport.py`    |Verified backend transport and credential redirect policy        |
+|`processes.py`    |Child environment filtering and process-group cleanup            |
 |`synthesize.py`   |The `synthesize` subcommand                                       |
 |`__main__.py`     |`python -m wrencode`, and what the release binary is built from   |
-
-Each module imports only the ones below it in this table's dependency order (`app` → backends/configure/sdk/synthesize → ui → permissions), so the loop can be read without the rest.
 
 ## Backends
 
@@ -48,6 +50,7 @@ saved choice, e.g. for CI.
 |`claude-agent-sdk`|Claude Code's agent loop and tools via the Claude Agent SDK|source install, Python 3.10+|
 |`openai`      |GPT models via OpenAI API               |binary + source       |
 |`openrouter`  |Any model via OpenRouter                |binary + source       |
+|`tinker`      |Direct Tinker model/checkpoint inference |binary + source       |
 |`nanogpt`     |Any model via NanoGPT                   |binary + source       |
 |`ollama`      |Local models via a running `ollama serve`|binary + source     |
 |`openai-compatible`|vLLM, llama.cpp, Hugging Face, any OpenAI-compatible server|binary + source|
@@ -55,6 +58,35 @@ saved choice, e.g. for CI.
 |`local`       |Local proxy via Anthropic-compatible API|binary + source       |
 |`transformers`|HuggingFace Transformers (CPU/MPS/GPU)  |source install only   |
 |`mlx`         |Apple Silicon via MLX                   |source install, macOS |
+
+OpenRouter and Ollama use native tool calls by default, as do the OpenAI and
+OpenAI-compatible backends. For a text-only OpenRouter or Ollama model that does
+not support tool schemas, set `WRENCODE_NATIVE_TOOLS=0` to use the legacy XML
+protocol. Native tool support is preferred for structured results and cooperating
+agents.
+
+For direct Tinker inference, use its own key and model ID:
+
+```bash
+export BACKEND=tinker
+export MODEL=thinkingmachines/Inkling-2-Mini
+# Set TINKER_API_KEY through your secret manager or shell.
+wrencode -p 'Summarize this workspace'
+```
+
+This calls Tinker directly, with native tools and streaming. `MAX_TOKENS` maps to
+Tinker's `max_completion_tokens`, including one-shot summaries. Optional
+`TINKER_REASONING_EFFORT=low` controls model effort. Structured answers use
+wrencode's validated `respond` tool; Tinker does not enforce JSON Schema output.
+See the [chat API](https://tinker-docs.thinkingmachines.ai/inference/openai/chat-completions/).
+
+The default endpoint is Tinker's sampling service. For approved production access,
+set `TINKER_BASE_URL=https://inference.thinkingmachines.dev/prod/oai/api/v1` and
+supply the corresponding inference model ID. Checkpoint paths are accepted as
+custom model IDs. See [Tinker endpoint and model formats](https://tinker-docs.thinkingmachines.ai/inference/openai/overview/).
+Credentials use verified transport; configure endpoint overrides only for trusted
+services. The model picker has fallback IDs; authentication is checked on the
+first inference request, without a speculative billable verification call.
 
 The standalone binary can't bundle the heavy ML stack, so the local-weights
 backends (`mlx`, `transformers`) are only offered when running from source.
@@ -459,7 +491,8 @@ seeing and approving the real action, and opening an untrusted repository is saf
 - **File tools stay in the workspace.** Paths are resolved (symlinks followed) and
   must land inside the workspace root unless `WRENCODE_UNRESTRICTED_PATHS=1`;
   `glob` drops matches that lead outside. `grep` passes the pattern and path as
-  arguments, never as flags.
+  arguments, never as flags, disables inherited ripgrep configuration and does not
+  follow directory symlinks.
 - **A project's `.env` can't reconfigure the agent.** It may set `*_API_KEY` and
   `ANTHROPIC_WORKSPACE_ID` only. The backend, any server URL, auto-approve, and the
   config, history and workspace locations come from your shell or the `.env` at the
@@ -473,15 +506,58 @@ seeing and approving the real action, and opening an untrusted repository is saf
   local proxy. Saved keys, the conversation history and model caches are owner-only
   files (`0600`) under `~/.wrencode`; the embedded Postgres data and socket
   directories are owner-only (`0700`). The Agent SDK backend runs with the API key
-  only, subscription credentials blanked.
+  for authentication, with subscription credentials blanked; that dedicated key
+  remains accessible to Claude Code and any tools it spawns.
 - **The `python` tool is sandboxed** in pydantic-monty: no network, shell or
   environment, a read-only workspace, and time and memory limits.
 - **Releases are verifiable.** Each binary is published with a SHA-256 checksum that
   `install.sh` checks. Hosted backends are reached over TLS with certificate
-  verification. wrencode has no runtime dependencies beyond the standard library.
+  verification. The default installation needs only the standard library; optional
+  encryption uses the maintained `cryptography` package.
+
+Approved shell commands and MCP subprocesses receive a filtered environment;
+`WRENCODE_TOOL_ENV_ALLOW` explicitly passes named variables when required.
+Shell commands start in the configured workspace, and timed-out shell process
+groups are terminated. Prefix allow rules do not approve redirections or shell
+expansions: those require approval of the literal command or `bash(*)`.
+
+These controls are not isolation from other files or processes owned by the same
+OS user. An approved command may read that user's credential files or inspect
+processes. Run untrusted execution in a separate worker without provider keys;
+keep credentials in a separate service when that boundary is required. Keep
+credential files outside the workspace: read tools may inspect any file inside it.
+
+Provider requests require verified HTTPS, except literal loopback addresses and
+localhost. `WRENCODE_ALLOW_INSECURE_HTTP=1` explicitly permits HTTP on a trusted
+private network. API redirects are rejected; configure the final endpoint URL. Remote Postgres
+history and mirrors require `sslmode=verify-full`, with a separate explicit
+`WRENCODE_ALLOW_INSECURE_POSTGRES=1` exception for trusted private deployments.
+The public `fetch` tool separately checks the actual destination addresses and
+does not use ambient proxy settings.
 
 Please report security issues privately through the repository's GitHub security
 advisories rather than in a public issue.
+
+## Shared memory and persisted messages
+
+Independent wrencode processes can share bounded SQLite notes with revisions,
+writer provenance and optional embedding search. Set `WRENCODE_MEMORY_DB` and
+`WRENCODE_MEMORY_NAMESPACE` to enable the `memory_read`, `memory_search` and
+`memory_write` tools. Writes require approval; for example, a user permission
+rule `memory(example-project:*)` allows notes in that namespace. Stored notes
+remain untrusted tool output. Namespaces separate application queries; separate
+storage and OS identities are needed for mutually untrusted workloads.
+
+For authenticated encryption of persisted messages and note contents, install
+`wrencode[encryption]` and configure `WRENCODE_STORAGE_KEY_FILE` with a separately
+stored key. Encrypted mode requires fresh or explicitly migrated storage; existing plaintext
+data is not automatically converted. See
+[storage configuration](docs/storage.md) for key creation, search behavior and
+limits, and [container deployment](docs/container.md) for local or hosted model
+services. The Agent SDK backend owns its tool loop and does not expose these
+shared-memory tools. Its independently stored transcripts are not covered by
+wrencode storage encryption; neither are terminal output or provider retention.
+
 
 ## Installation
 
@@ -631,37 +707,87 @@ BACKEND=local LOCAL_PORT=8082 python3 -m wrencode
 
 ## Developing
 
+The core runs on Python 3.9 or later without dependencies. Use Python 3.12 or
+later for the locked development tools. Node.js and npm are needed to exercise
+embedded PGlite; the optional Monty sandbox needs Python 3.10 or later.
+
 ```bash
-python3 -m unittest discover -s tests -t .   # the test suite (stdlib unittest, no install needed)
-uvx ruff check . && uvx ruff format .        # lint and format; the rule set is in pyproject.toml
-uvx ty check src                             # type check
+uv sync --locked --python 3.12 --extra sandbox --extra history --extra agent-sdk --extra encryption
+uv run --frozen prek install --hook-type pre-commit --hook-type commit-msg
+uv run --frozen prek run --all-files
+uv run --frozen python -m unittest discover -s tests -t .
+```
+
+The hooks run Ruff, pydocstyle, a check for missing package docstrings (including
+private and nested functions), and `ty check src`. Tests remain stdlib unittest;
+they can also run without an install:
+
+```bash
+python3 -m unittest discover -s tests -t .
+```
+
+CI tests the dependency-free core on Python 3.9, 3.10, 3.12 and 3.14. A separate
+Python 3.12 job installs the locked history, sandbox, Agent SDK and encryption extras and sets
+`WRENCODE_REQUIRE_EXTRAS=1`: missing dependencies or a PGlite startup failure
+fail that job instead of skipping the feature. Run the same check locally with:
+
+```bash
+WRENCODE_REQUIRE_EXTRAS=1 uv run --frozen python -m unittest discover -s tests -t .
 ```
 
 There are no `# noqa` markers: a rule the design contradicts is turned off in
-`pyproject.toml` with its reason, and a test keeps it that way.
+`pyproject.toml` with its reason, and a test keeps it that way. After changing
+dependencies, run `uv lock` and include the updated lockfile.
 
 ## Releasing
 
-Versions and [`CHANGELOG.md`](CHANGELOG.md) are managed with
-[commitizen](https://commitizen-tools.github.io/commitizen/), so write commit
-messages as [conventional commits](https://www.conventionalcommits.org/)
-(`feat: ...`, `fix(edit): ...`, `refactor: ...`). To cut a release:
+Use the same commit format as oblako and pgsesame: `Area(+|~|-): description`.
+`+` adds behavior, `~` changes or fixes it, and `-` removes it. For example:
 
-```bash
-uvx --from commitizen cz bump      # bumps WRENCODE_VERSION, updates CHANGELOG.md, tags
-git push origin main --tags
+```text
+MCP(~): connect servers on Python 3.9
+Tools(+): support a new read-only tool
+Docs(~): explain local server configuration
 ```
 
-Preview the next changelog entry with `uvx --from commitizen cz changelog --dry-run`.
+Commitizen manages the version and changelog. Future tags use `v0.x.y`; existing
+bare version tags and their changelog entries are retained.
 
-Binaries are built automatically by GitHub Actions when a version tag is pushed,
-and the package is published to PyPI. Without a terminal to push a tag from, run
-the `build-and-release` workflow from the Actions tab on `main` with the version
-as its input: it builds that commit, checks the binaries report that version,
-creates the tag and the release. Then run `publish-pypi` with target `pypi`,
-since a tag created by a workflow does not trigger the others.
+```bash
+uv run --frozen cz changelog --dry-run
+uv run --frozen cz bump --check-consistency
+git push origin main
+git push origin v0.3.5             # use the exact tag printed by cz bump
+```
+
+`cz bump` creates a commit and tag. Push the exact tag it reports; the tag above is an example.
+
+Both release workflows run the test workflow first. PyPI builds must match the
+version tag and pass `twine check --strict`. Binary builds use locked build tools,
+check the executable's version and publish checksums; the GitHub release is
+updated only after all four platform builds succeed. Pull requests also build
+all four binaries as downloadable CI artifacts, without publishing a release.
+The built executable must complete a native-tool round trip with encrypted
+notes; CI also installs the built wheel into a fresh environment. Actions are
+pinned to commits and Dependabot proposes updates.
+
+Publishing uses PyPI trusted publishing. Before the first release with this
+workflow, configure a publisher for owner `almostly`, repository `wrencode`,
+workflow `publish-pypi.yml`, environment `pypi` on PyPI. Configure the equivalent
+publisher with environment `testpypi` on TestPyPI to use that target. The workflow
+does not use the former `PYPI_API_TOKEN` or `TEST_PYPI_API_TOKEN` secrets. See
+[PyPI's setup guide](https://docs.pypi.org/trusted-publishers/adding-a-publisher/).
+
+A manual `build-and-release` run defaults to artifacts only. To publish, set
+`publish` to true and supply the matching version tag on the intended commit. Then run `publish-pypi` **on that tag** with target
+`pypi`: GitHub does not trigger a second workflow for a tag created by a workflow.
+A manual TestPyPI build can use a branch; production publishing requires a tag.
+Prerelease tags such as `v0.4.0-rc1` publish to TestPyPI by default, and their
+GitHub releases are marked prereleases without replacing the stable latest
+release. An explicit manual `pypi` target can publish a prerelease to PyPI.
 
 This publishes release assets:
+
 - `wrencode-linux-x64`
 - `wrencode-macos-x64`
 - `wrencode-macos-arm64`

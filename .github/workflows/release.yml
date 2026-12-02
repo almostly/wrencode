@@ -1,90 +1,116 @@
 name: build-and-release
 
 on:
+  pull_request:
   push:
-    tags:
-      - "[0-9]*"
-  # Release from the Actions tab: builds the chosen commit (the branch or tag
-  # the run is started from), creates the tag named here on it, and publishes.
-  # For when a tag can't be pushed from where you are.
+    tags: ["v[0-9]*", "[0-9]*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release (the tag to create), e.g. 0.3.1"
-        required: true
+        description: Version tag to publish (e.g. v0.4.0-rc1)
+        required: false
         type: string
+      publish:
+        description: Publish a release after validation
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  check:
+    uses: ./.github/workflows/test.yml
+
   build:
+    needs: check
+    outputs:
+      tag: ${{ steps.metadata.outputs.tag }}
+      prerelease: ${{ steps.metadata.outputs.prerelease }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             artifact_name: wrencode-linux-x64
-            build_prefix: ""
             bin_ext: ""
-          - os: macos-14
+          - os: macos-15-intel
             artifact_name: wrencode-macos-x64
-            build_prefix: "arch -x86_64"
             bin_ext: ""
-          - os: macos-14
+          - os: macos-15
             artifact_name: wrencode-macos-arm64
-            build_prefix: ""
             bin_ext: ""
-          - os: windows-latest
+          - os: windows-2022
             artifact_name: wrencode-windows-x64.exe
-            build_prefix: ""
             bin_ext: ".exe"
     runs-on: ${{ matrix.os }}
-
-    # Use bash on every runner (Git Bash on Windows) so the build/rename steps
-    # are identical across platforms.
     defaults:
       run:
         shell: bash
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install build dependencies
-        run: ${{ matrix.build_prefix }} python -m pip install --upgrade pip pyinstaller certifi
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Install locked build tools
+        run: uv sync --locked --no-default-groups --group build --extra encryption --python 3.11
+      - name: Validate release metadata
+        id: metadata
+        env:
+          REQUESTED_TAG: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name) || '' }}
+          PUBLISH_REQUESTED: ${{ inputs.publish || false }}
+        run: uv run --frozen --no-default-groups --group build --extra encryption python scripts/release_metadata.py
       - name: Build single-file binary
-        run: ${{ matrix.build_prefix }} pyinstaller --onefile --name wrencode --paths src src/wrencode/__main__.py
-
-      - name: Verify the binary runs and reports the version being released
+        run: uv run --frozen --no-default-groups --group build --extra encryption pyinstaller --onefile --name wrencode --paths src src/wrencode/__main__.py
+      - name: Verify the binary reports the version being released
+        env:
+          RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
         run: |
-          test -f "dist/wrencode${{ matrix.bin_ext }}"
-          ./dist/wrencode${{ matrix.bin_ext }} --version
-          want="${{ inputs.version || github.ref_name }}"
-          ./dist/wrencode${{ matrix.bin_ext }} --version | grep -qx "wrencode $want" \
-            || { echo "the binary reports another version than $want"; exit 1; }
-
-      - name: Rename artifact for platform
-        run: mv "dist/wrencode${{ matrix.bin_ext }}" "dist/${{ matrix.artifact_name }}"
-
-      - name: Publish a SHA-256 checksum beside the binary (install.sh verifies it)
+          ./dist/wrencode${{ matrix.bin_ext }} --version | grep -Fx "wrencode ${RELEASE_TAG#v}"
+      - name: Exercise packaged native tools and encrypted memory
+        run: uv run --frozen --no-default-groups --group build --extra encryption python scripts/check_binary.py ./dist/wrencode${{ matrix.bin_ext }}
+      - name: Rename and checksum the binary
         run: |
+          mv "dist/wrencode${{ matrix.bin_ext }}" "dist/${{ matrix.artifact_name }}"
           f="dist/${{ matrix.artifact_name }}"
           (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f") | awk '{print $1}' > "$f.sha256"
-          cat "$f.sha256"
-
-      - name: Upload release artifact
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          # On a tag push this is the tag; from the Actions tab the tag is
-          # created here, on the commit the run was started from.
-          tag_name: ${{ inputs.version || github.ref_name }}
-          target_commitish: ${{ github.sha }}
-          files: |
+          name: ${{ matrix.artifact_name }}
+          path: |
             dist/${{ matrix.artifact_name }}
             dist/${{ matrix.artifact_name }}.sha256
+
+  release:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: wrencode-*
+          merge-multiple: true
+          path: dist/
+      - name: Existing release tag identifies the built commit
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            tag_commit=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+            build_commit=$(git rev-parse HEAD)
+            test "$tag_commit" = "$build_commit" || { echo "existing tag points to another commit; refusing to replace its assets"; exit 1; }
+          fi
+      - name: Publish all platforms together
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.build.outputs.tag }}
+          prerelease: ${{ needs.build.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.build.outputs.prerelease == 'true' && 'false' || 'true' }}
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
+          files: dist/*

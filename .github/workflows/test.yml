@@ -2,39 +2,46 @@ name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
   test:
+    name: core (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
-
+        python: ["3.9", "3.10", "3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Test the dependency-free core
+        run: uv run --no-project --python ${{ matrix.python }} python -m unittest discover -s tests -t . -v
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install the python sandbox and Postgres history extras (their tests skip without them)
-        run: pip install pydantic-monty "psycopg[binary]"
-        continue-on-error: true
-
-      - name: Run tests
-        run: python -m unittest discover -s tests -t . -v
-
-  lint:
+  check:
+    name: hooks and optional features
     runs-on: ubuntu-latest
+    env:
+      WRENCODE_REQUIRE_EXTRAS: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Lint and check formatting
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Install locked development tools and extras
+        run: uv sync --locked --python 3.12 --extra sandbox --extra history --extra agent-sdk --extra encryption
+      - name: Hooks (ruff, docstrings, ty)
+        run: uv run --frozen prek run --all-files --show-diff-on-failure
+      - name: Tests including real Monty and PGlite
+        run: uv run --frozen python -m unittest discover -s tests -t . -v
+      - name: Build and verify distributions
         run: |
-          uvx ruff@0.16.10 check .
-          uvx ruff@0.16.10 format --check .
+          uv build
+          uv run --frozen twine check --strict dist/*
+          uv run --frozen python scripts/check_distribution.py dist/*.whl

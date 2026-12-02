@@ -69,27 +69,22 @@ if head -c 64 "$tmp" | grep -qi '<!doctype\|<html'; then
 fi
 
 # -----------------------------------------------------------------------------------------------
-# Verify the SHA-256 published with the release (releases before 0.3.1 have none)
+# Require the SHA-256 published with the release.
 # -----------------------------------------------------------------------------------------------
-if dl "$url.sha256" "$tmp.sha256" 2>/dev/null; then
-  want="$(cut -d' ' -f1 "$tmp.sha256" | tr -d '[:space:]')"
-  if command -v sha256sum >/dev/null 2>&1; then
-    got="$(sha256sum "$tmp" | cut -d' ' -f1)"
-  elif command -v shasum >/dev/null 2>&1; then
-    got="$(shasum -a 256 "$tmp" | cut -d' ' -f1)"
-  else
-    got=""
-  fi
-  if [ -z "$got" ]; then
-    say "⚠  Neither sha256sum nor shasum found; skipping checksum verification."
-  elif [ "$got" != "$want" ]; then
-    err "checksum mismatch for $asset: expected $want, got $got"
-  else
-    say "✓ Checksum verified"
-  fi
+dl "$url.sha256" "$tmp.sha256" || err "checksum download failed; refusing unverified installation"
+want="$(tr -d '[:space:]' < "$tmp.sha256")"
+[ "${#want}" -eq 64 ] || err "invalid SHA-256 checksum"
+case "$want" in *[!0-9a-fA-F]*) err "invalid SHA-256 checksum" ;; esac
+want="$(printf '%s' "$want" | tr '[:upper:]' '[:lower:]')"
+if command -v sha256sum >/dev/null 2>&1; then
+  got="$(sha256sum "$tmp" | cut -d' ' -f1)"
+elif command -v shasum >/dev/null 2>&1; then
+  got="$(shasum -a 256 "$tmp" | cut -d' ' -f1)"
 else
-  say "⚠  No checksum published for $asset @ $VERSION; skipping verification."
+  err "need sha256sum or shasum; refusing unverified installation"
 fi
+[ "$got" = "$want" ] || err "checksum mismatch for $asset: expected $want, got $got"
+say "✓ Checksum verified"
 
 # -----------------------------------------------------------------------------------------------
 # Install
@@ -97,7 +92,6 @@ fi
 mkdir -p "$INSTALL_DIR"
 chmod +x "$tmp"
 mv "$tmp" "$INSTALL_DIR/$BIN_NAME"
-trap - EXIT INT TERM
 
 say ""
 say "✓ Installed $BIN_NAME to $INSTALL_DIR/$BIN_NAME"
