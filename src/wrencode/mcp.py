@@ -44,15 +44,13 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import __version__
+from . import __version__, processes, transport
 
 PROTOCOL_VERSION = "2025-06-18"
 PROJECT_FILES = (pathlib.Path(".wrencode") / "mcp.json", pathlib.Path(".mcp.json"))
 CONNECT_TIMEOUT = float(os.environ.get("WRENCODE_MCP_CONNECT_TIMEOUT", "20"))
 CALL_TIMEOUT = float(os.environ.get("WRENCODE_MCP_TIMEOUT", "120"))
 _NAME_OK = re.compile(r"[^A-Za-z0-9_-]")
-# Kept out of a server's environment unless its own `env` sets them.
-HIDDEN_ENV = re.compile(r"^(?:[A-Z0-9_]*_API_KEY|WRENCODE_[A-Z0-9_]*)$")
 # What a project's server may not set: they run code before the command does.
 LOADER_ENV = frozenset(
     {
@@ -81,7 +79,7 @@ def tool_name(server: str, tool: str) -> str:
 
 
 class MCPError(RuntimeError):
-    pass
+    """An MCP transport or protocol failure reported to the calling tool."""
 
 
 # ---------------------------------------------------------------------------
@@ -93,10 +91,11 @@ class _Stdio:
     def __init__(
         self, command: str, args: list[str], env: dict[str, str], cwd: str
     ) -> None:
+        """Start a stdio server with filtered environment variables and a reply reader."""
         exe = shutil.which(command) if os.sep not in command else command
         if not exe:
             raise MCPError(f"command not found: {command}")
-        inherited = {k: v for k, v in os.environ.items() if not HIDDEN_ENV.match(k)}
+        inherited = processes.child_environment()
         self.proc = subprocess.Popen(
             [exe, *args],
             stdin=subprocess.PIPE,
@@ -115,6 +114,7 @@ class _Stdio:
         threading.Thread(target=self._reader, daemon=True).start()
 
     def _reader(self) -> None:
+        """Dispatch incoming replies and wake pending requests when the server exits."""
         assert self.proc.stdout is not None
         for raw in self.proc.stdout:
             line = raw.strip()
@@ -148,8 +148,11 @@ class _Stdio:
             self._pending.clear()
 
     def _answer(self, msg: dict[str, Any]) -> None:
-        """Keep the session alive: ping gets an empty result, anything else
-        (sampling, roots) a method-not-found error."""
+        """Answer server pings and reject unsupported server-initiated methods.
+
+        Keep the session alive: ping gets an empty result, anything else (sampling,
+        roots) a method-not-found error.
+        """
         reply: dict[str, Any] = {"jsonrpc": "2.0", "id": msg["id"]}
         if msg["method"] == "ping":
             reply["result"] = {}
@@ -162,6 +165,7 @@ class _Stdio:
             self._send(reply)
 
     def _send(self, msg: dict[str, Any]) -> None:
+        """Serialize and flush one JSON-RPC message to the server."""
         assert self.proc.stdin is not None
         try:
             self.proc.stdin.write(json.dumps(msg) + "\n")
@@ -172,6 +176,7 @@ class _Stdio:
     def request(
         self, method: str, params: dict[str, Any] | None, timeout: float
     ) -> Any:
+        """Send a numbered request and wait for its result or timeout."""
         event, box = threading.Event(), []
         with self._lock:
             rid = self._next
@@ -193,9 +198,11 @@ class _Stdio:
         return reply.get("result")
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        """Send a JSON-RPC notification without waiting for a reply."""
         self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     def close(self) -> None:
+        """Close server input and terminate the process if it does not exit."""
         with contextlib.suppress(OSError, ValueError):
             if self.proc.stdin:
                 self.proc.stdin.close()
@@ -205,28 +212,12 @@ class _Stdio:
             self.proc.kill()
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect would carry the Authorization header somewhere else: refuse it."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> None:
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
-
-
 class _Http:
     """Streamable HTTP: JSON-RPC over POST; a reply is JSON or an SSE stream."""
 
     def __init__(self, url: str, headers: dict[str, str]) -> None:
+        """Initialize HTTP endpoint, headers, session state and request numbering."""
+        transport.validate_endpoint(url)
         self.url = url
         self.headers = headers
         self.session: str | None = None
@@ -236,6 +227,7 @@ class _Http:
     def _post(
         self, msg: dict[str, Any], timeout: float
     ) -> tuple[int, str, bytes, dict[str, str]]:
+        """Post a JSON-RPC message and translate HTTP failures into MCP errors."""
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -247,7 +239,7 @@ class _Http:
             self.url, data=json.dumps(msg).encode(), headers=headers
         )
         try:
-            with _OPENER.open(req, timeout=timeout) as resp:
+            with transport.open_url(req, timeout=timeout) as resp:
                 return (
                     resp.status,
                     resp.headers.get("Content-Type", ""),
@@ -270,6 +262,7 @@ class _Http:
     def request(
         self, method: str, params: dict[str, Any] | None, timeout: float
     ) -> Any:
+        """Send an HTTP request and extract its matching JSON or SSE response."""
         with self._lock:
             rid = self._next
             self._next += 1
@@ -303,11 +296,13 @@ class _Http:
         return reply.get("result")
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        """Send a best-effort HTTP notification without requiring a response."""
         with contextlib.suppress(MCPError):
             self._post({"jsonrpc": "2.0", "method": method, "params": params or {}}, 10)
 
     def close(self) -> None:
-        return None
+        """Finish the transport, which holds no persistent HTTP connection."""
+        return
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +310,8 @@ class _Http:
 # ---------------------------------------------------------------------------
 @dataclass
 class Tool:
+    """A server's tool metadata and the name exposed to the agent."""
+
     server: str
     name: str
     description: str
@@ -323,11 +320,14 @@ class Tool:
 
     @property
     def full_name(self) -> str:
+        """Return the namespaced tool name exposed to the model."""
         return tool_name(self.server, self.name)
 
 
 @dataclass
 class Server:
+    """A configured MCP server, its transport, tools and connection status."""
+
     name: str
     spec: dict[str, Any]
     source: str  # "user" or "project"
@@ -373,6 +373,7 @@ class Server:
             self.close()
 
     def _list_tools(self) -> list[Tool]:
+        """Read paginated tool definitions and normalize their input schemas."""
         tools: list[Tool] = []
         cursor = None
         for _ in range(50):
@@ -432,6 +433,7 @@ class Server:
         return f"error: {text}" if result.get("isError") else text
 
     def close(self) -> None:
+        """Close and discard the server's transport."""
         if self.transport is not None:
             with contextlib.suppress(Exception):
                 self.transport.close()
@@ -442,6 +444,7 @@ class Server:
 # Configuration and the set of servers in use
 # ---------------------------------------------------------------------------
 def _parse(raw: bytes | str) -> dict[str, Any]:
+    """Extract an MCP server mapping from JSON, returning empty on invalid input."""
     try:
         data = json.loads(raw or b"{}")
     except ValueError:
@@ -451,6 +454,7 @@ def _parse(raw: bytes | str) -> dict[str, Any]:
 
 
 def _read(path: pathlib.Path) -> dict[str, Any]:
+    """Read server definitions, treating an unreadable file as empty."""
     try:
         return _parse(path.read_bytes())
     except OSError:
@@ -461,6 +465,7 @@ class Registry:
     """The servers from both files, connected on demand, with project trust."""
 
     def __init__(self, user_file: pathlib.Path, project_root: pathlib.Path) -> None:
+        """Load user configuration and the first project MCP configuration file."""
         self.user_file = user_file
         self.project_root = project_root
         self.servers: list[Server] = []
@@ -481,18 +486,20 @@ class Registry:
         atexit.register(self.close)
 
     def _project_hash(self) -> str:
-        """The hash of the file as it was read: what was shown is what is trusted."""
+        """Hash the bytes originally shown to the user for project trust verification."""
         if not self._project_bytes:
             return ""
         return hashlib.sha256(self._project_bytes).hexdigest()
 
     def project_trusted(self) -> bool:
+        """Return whether the current project configuration was explicitly trusted."""
         if not self.project_servers:
             return True
         trusted = self._user_data.get("trusted") or {}
         return trusted.get(str(self.project_root)) == self._project_hash()
 
     def trust_project(self) -> None:
+        """Save the current project's configuration hash as trusted."""
         trusted = dict(self._user_data.get("trusted") or {})
         trusted[str(self.project_root)] = self._project_hash()
         self._user_data["trusted"] = trusted
@@ -526,7 +533,7 @@ class Registry:
         deadline = time.monotonic() + CONNECT_TIMEOUT + 5
         for t in threads:
             t.join(max(deadline - time.monotonic(), 0))
-        for s, t in zip(self.servers, threads, strict=True):
+        for s, t in zip(self.servers, threads):
             if t.is_alive():  # still connecting or listing tools: not usable
                 s.error = s.error or "did not answer in time"
                 s.tools = []
@@ -536,12 +543,15 @@ class Registry:
         return self.servers
 
     def tools(self) -> list[Tool]:
+        """Return the tools advertised by all registered servers."""
         return [t for s in self.servers for t in s.tools]
 
     def server(self, name: str) -> Server | None:
+        """Find a configured server by name, or return None."""
         return next((s for s in self.servers if s.name == name), None)
 
     def close(self) -> None:
+        """Close every registered server's transport."""
         for s in self.servers:
             s.close()
 

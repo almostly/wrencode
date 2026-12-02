@@ -25,11 +25,12 @@ _AGENT_LOCAL = threading.local()
 
 
 def _subagent_depth() -> int:
+    """Return the current thread's subagent nesting depth."""
     return getattr(_AGENT_LOCAL, "depth", 0)
 
 
 def _agent_tag() -> str:
-    """This thread's parallel-subagent tag, or '' outside a parallel batch."""
+    """Return this thread's subagent tag, or an empty string outside a parallel batch."""
     return getattr(_AGENT_LOCAL, "tag", "")
 
 
@@ -45,10 +46,13 @@ _ANSI_BRIGHT_CYAN = "\033[96m"
 
 
 def query_background(timeout: float = 0.25) -> str:
-    """Ask the terminal for its background color (OSC 11) and answer "light",
-    "dark" or "" when it does not say within `timeout`. Most terminals
-    (iTerm2, Terminal.app, Ghostty, kitty, Alacritty, WezTerm, Warp, VS Code
-    and Zed's) answer at once; one that doesn't sends nothing back."""
+    """Ask the terminal for its background color, returning light, dark or unknown.
+
+    Ask the terminal for its background color (OSC 11) and answer "light", "dark" or ""
+    when it does not say within `timeout`. Most terminals (iTerm2, Terminal.app,
+    Ghostty, kitty, Alacritty, WezTerm, Warp, VS Code and Zed's) answer at once; one
+    that doesn't sends nothing back.
+    """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return ""
     try:
@@ -86,7 +90,7 @@ def query_background(timeout: float = 0.25) -> str:
 
 
 def saved_theme() -> str:
-    """The theme kept in the config file ("light", "dark"), or "" for none or auto."""
+    """Return the saved light or dark theme, or an empty string for none or auto."""
     import json
 
     config_dir = pathlib.Path(
@@ -100,10 +104,13 @@ def saved_theme() -> str:
 
 
 def detect_theme() -> tuple[str, str]:
-    """("light" or "dark", where it came from): WRENCODE_THEME=light|dark
-    ("env"), the config file's theme ("saved"), the COLORFGBG hint some
-    terminals export, "15;0" being white on black, or the terminal's answer
-    to a background query ("terminal"); ("", "") when none of them says."""
+    """Return the detected theme and its source, or two empty strings when unknown.
+
+    ("light" or "dark", where it came from): WRENCODE_THEME=light|dark ("env"), the
+    config file's theme ("saved"), the COLORFGBG hint some terminals export, "15;0"
+    being white on black, or the terminal's answer to a background query ("terminal");
+    ("", "") when none of them says.
+    """
     theme = os.environ.get("WRENCODE_THEME", "").lower()
     if theme in ("light", "dark"):
         return theme, "env"
@@ -121,16 +128,18 @@ def detect_theme() -> tuple[str, str]:
 
 
 def terminal_theme() -> str:
-    """ "light", "dark", or "" when nothing says (see detect_theme)."""
+    """Return light, dark or an empty string when the background is unknown."""
     return detect_theme()[0]
 
 
 def text_colors(theme: str) -> tuple[str, str]:
-    """(prose, code) colors for the assistant's replies with the terminal's own
-    palette. On a known background the prose is a shade off the user's text and
-    code has a tint of its own; on an unknown one both use the terminal's own
-    text color, which is readable everywhere, and code is told apart by its
-    gutter and highlighting."""
+    """Choose prose and code colors from the terminal palette for the background.
+
+    (prose, code) colors for the assistant's replies with the terminal's own palette. On
+    a known background the prose is a shade off the user's text and code has a tint of
+    its own; on an unknown one both use the terminal's own text color, which is readable
+    everywhere, and code is told apart by its gutter and highlighting.
+    """
     if theme == "light":
         return "\033[38;5;236m", "\033[38;5;94m"
     if theme == "dark":
@@ -165,7 +174,7 @@ class Palette:
 
 
 def ansi_palette(theme: str) -> Palette:
-    """The terminal's own colors, with the prose and code tints for `theme`."""
+    """Build a palette from terminal colors with prose and code tints for the theme."""
     text, code = text_colors(theme)
     return Palette(
         text=text,
@@ -187,10 +196,13 @@ def ansi_palette(theme: str) -> Palette:
 
 
 def supports_truecolor(env: Mapping[str, str] | None = None) -> bool:
-    """Whether the terminal takes 24-bit colors: COLORTERM says so, or it is a
-    terminal known to (iTerm2, WezTerm, Ghostty, kitty, VS Code's), or
-    WRENCODE_TRUECOLOR=1 says it does. Terminal.app and a tmux without
-    truecolor configured do not, and get the nearest of 256 colors instead."""
+    """Determine whether to use 24-bit colors or the nearest terminal palette entry.
+
+    Whether the terminal takes 24-bit colors: COLORTERM says so, or it is a terminal
+    known to (iTerm2, WezTerm, Ghostty, kitty, VS Code's), or WRENCODE_TRUECOLOR=1 says
+    it does. Terminal.app and a tmux without truecolor configured do not, and get the
+    nearest of 256 colors instead.
+    """
     env = os.environ if env is None else env
     if env.get("WRENCODE_TRUECOLOR", "").lower() in ("1", "true", "yes"):
         return True
@@ -205,10 +217,11 @@ TRUECOLOR = supports_truecolor()
 
 
 def nearest_256(r: int, g: int, b: int) -> int:
-    """The index of the closest color in the xterm 256-color table."""
+    """Return the closest color index in the xterm 256-color table."""
     steps = (0, 95, 135, 175, 215, 255)
 
     def near(v: int) -> int:
+        """Find the nearest component in the terminal's six-level color cube."""
         return min(range(6), key=lambda i: abs(steps[i] - v))
 
     cr, cg, cb = near(r), near(g), near(b)
@@ -221,8 +234,11 @@ def nearest_256(r: int, g: int, b: int) -> int:
 
 
 def truecolor(hex_color: str) -> str:
-    """An SGR for a "#rrggbb" or "#rrggbbaa" color (the alpha is ignored):
-    24-bit where the terminal takes it, else the nearest of 256 colors."""
+    """Build a color escape sequence from a hex color, ignoring its alpha channel.
+
+    An SGR for a "#rrggbb" or "#rrggbbaa" color (the alpha is ignored): 24-bit where the
+    terminal takes it, else the nearest of 256 colors.
+    """
     h = hex_color.strip().lstrip("#")
     if len(h) not in (6, 8) or any(c not in "0123456789abcdefABCDEF" for c in h):
         raise ValueError(f"not a color: {hex_color!r}")
@@ -233,12 +249,16 @@ def truecolor(hex_color: str) -> str:
 
 
 def palette_from_zed(style: dict[str, Any]) -> Palette:
-    """A palette from the `style` of a Zed theme: its text colors, terminal
-    colors and syntax colors. Zed's `text` is the terminal foreground, so the
-    prose and code keep it and code is told apart by its highlighting."""
+    """Build a palette from a Zed theme's text, terminal and syntax colors.
+
+    A palette from the `style` of a Zed theme: its text colors, terminal colors and
+    syntax colors. Zed's `text` is the terminal foreground, so the prose and code keep
+    it and code is told apart by its highlighting.
+    """
     syntax = style.get("syntax") or {}
 
     def color(*keys: str, default: str) -> str:
+        """Resolve the first available theme color, falling back to the default."""
         for key in keys:
             value = style.get(key)
             if value is None and key.startswith("syntax."):
@@ -295,7 +315,7 @@ _BASELINE_TEXT = {"dark": "#abb2bf", "light": "#383a42"}
 
 
 def baseline_palette(background: str) -> Palette:
-    """The Baseline palette for a dark or light background ("" counts as dark)."""
+    """Return the dark or light Baseline palette, defaulting to dark when unknown."""
     c = {k: truecolor(v) for k, v in _BASELINE.items()}
     text = truecolor(_BASELINE_TEXT["light" if background == "light" else "dark"])
     muted = c["comment"]
@@ -324,9 +344,12 @@ def baseline_palette(background: str) -> Palette:
 
 
 def load_zed_theme(path: str, name: str = "", background: str = "") -> Palette:
-    """The palette of a Zed theme file (~/.config/zed/themes/*.json): the theme
-    called `name`, else the first one whose appearance matches `background`
-    ("dark" when unknown), else the first."""
+    """Load a Zed palette by name, matching appearance or first available theme.
+
+    The palette of a Zed theme file (~/.config/zed/themes/*.json): the theme called
+    `name`, else the first one whose appearance matches `background` ("dark" when
+    unknown), else the first.
+    """
     import json
 
     try:
@@ -351,11 +374,13 @@ def load_zed_theme(path: str, name: str = "", background: str = "") -> Palette:
 
 
 def resolve_palette(spec: str, background: str) -> tuple[Palette, str]:
-    """The palette in use, and an error to show when WRENCODE_THEME couldn't be
-    followed (Baseline is used then). `spec` is "" (Baseline, dark or light
-    by `background`), "light" or "dark" (Baseline, that variant), "ansi" (the
-    terminal's own colors), or a Zed theme file, with "#Name" choosing one
-    of its themes."""
+    """Resolve the requested palette, returning a fallback and error when needed.
+
+    The palette in use, and an error to show when WRENCODE_THEME couldn't be followed
+    (Baseline is used then). `spec` is "" (Baseline, dark or light by `background`),
+    "light" or "dark" (Baseline, that variant), "ansi" (the terminal's own colors), or a
+    Zed theme file, with "#Name" choosing one of its themes.
+    """
     spec = spec.strip()
     low = spec.lower()
     if low in ("", "light", "dark"):
@@ -404,9 +429,12 @@ _COLOR_NAMES = (
 
 
 def apply_theme(theme: str, source: str = "saved") -> None:
-    """Switch to the Baseline variant for `theme` ("light", "dark", or "" to
-    detect again) in this module and in every wrencode module that imported
-    the color names, so the change shows at once."""
+    """Apply the theme to this module and modules that imported its color names.
+
+    Switch to the Baseline variant for `theme` ("light", "dark", or "" to detect again)
+    in this module and in every wrencode module that imported the color names, so the
+    change shows at once.
+    """
     global THEME, THEME_SOURCE, LIGHT, PALETTE, THEME_ERROR
     if theme not in ("light", "dark"):
         theme, source = detect_theme()
@@ -440,7 +468,7 @@ _LOADER_MODEL_MAX = 32
 
 
 def loader_context(backend: str, model: str, activity: str = "thinking") -> str:
-    """The loader's label: what is happening and which model is doing it."""
+    """Describe the current activity and model for the loader label."""
     if model and len(model) > _LOADER_MODEL_MAX:
         keep = _LOADER_MODEL_MAX - 1
         head = max(8, keep // 2)
@@ -451,8 +479,11 @@ def loader_context(backend: str, model: str, activity: str = "thinking") -> str:
 
 
 def loader_display(step: int, context: str, seconds: int = -1) -> str:
-    """Render one animated loader frame: the context, how long it has been, and
-    the way out (seconds < 0 leaves both off)."""
+    """Render one loader frame with optional elapsed time and cancellation hint.
+
+    Render one animated loader frame: the context, how long it has been, and the way out
+    (seconds < 0 leaves both off).
+    """
     sym = _COMPOSE_FRAMES[step % len(_COMPOSE_FRAMES)]
     tail = f" · {seconds}s · esc to cancel" if seconds >= 0 else ""
     if not colors_enabled():
@@ -483,16 +514,19 @@ _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u
 
 
 def visible(text: str) -> str:
-    """Show control characters as ^X (Escape as ^[), C1 controls and bidi
-    overrides as \\x85 / \\u202e, instead of letting the terminal act on them.
+    r"""Render control characters visibly so untrusted text cannot alter the terminal.
 
-    Model output, file contents and command output are untrusted; a carriage
-    return or escape sequence in them could redraw the screen or hide part of a
-    command from the approval prompt, and a right-to-left override could make
-    `rm -rf /` read as something else.
+    Show control characters as ^X (Escape as ^[), C1 controls and bidi overrides as \x85
+    / \u202e, instead of letting the terminal act on them.
+
+    Model output, file contents and command output are untrusted; a carriage return or
+    escape sequence in them could redraw the screen or hide part of a command from the
+    approval prompt, and a right-to-left override could make `rm -rf /` read as
+    something else.
     """
 
     def show(m: re.Match[str]) -> str:
+        """Render a control character as visible text instead of executing it."""
         ch = m.group()
         if ch == "\x7f":
             return "^?"
@@ -558,8 +592,11 @@ def explain_error(message: str) -> str:
 
 
 def print_error(message: str) -> None:
-    """Report a failure as a sentence and a next step; the raw text follows
-    when it adds something, or under WRENCODE_DEBUG in full."""
+    """Print a failure and next step, including raw details when useful or requested.
+
+    Report a failure as a sentence and a next step; the raw text follows when it adds
+    something, or under WRENCODE_DEBUG in full.
+    """
     message = visible(message)
     hint = explain_error(message)
     if not hint:
@@ -574,8 +611,11 @@ def print_error(message: str) -> None:
 
 
 def print_system(text: str, *, end: str = "\n") -> None:
-    """Print slash-command / configure feedback: plain text, so it reads as a reply
-    rather than a banner (the ❯ prompt and tool lines carry the color)."""
+    """Print plain-text feedback for slash commands and configuration changes.
+
+    Print slash-command / configure feedback: plain text, so it reads as a reply rather
+    than a banner (the ❯ prompt and tool lines carry the color).
+    """
     if sys.stdout.isatty():
         sys.stdout.write("\r")
     sys.stdout.write(f"{text}{end}")
@@ -615,11 +655,12 @@ def slash_matches(text: str) -> list[str]:
 
 
 def _is_slash_command(token: str) -> bool:
+    """Return whether the token names a supported slash command or alias."""
     return token in SLASH_COMMANDS or token in SLASH_ALIASES
 
 
 def _default_slash_sel(text: str, matches: list[str]) -> int:
-    """Initial menu highlight: an alias highlights its target (/c -> /clear)."""
+    """Choose the initial completion highlight, resolving aliases to their targets."""
     target = SLASH_ALIASES.get(text, "")
     return matches.index(target) if target in matches else 0
 
@@ -663,6 +704,7 @@ _LAST_CURSOR_ROW = 0  # the input block's row the cursor was left on by the last
 
 
 def _cols() -> int:
+    """Return the terminal width, with a minimum of twenty columns."""
     import shutil
 
     return max(shutil.get_terminal_size().columns, 20)
@@ -681,13 +723,15 @@ def _redraw_input_line(
     cursor: int | None = None,
     prompt: str | None = None,
 ) -> None:
-    """Redraw the input, which may span lines, plus a completion menu or a hint
-    below it, and put the cursor back at `cursor` (the end by default).
+    """Redraw multiline input and completions, restoring the editing cursor.
 
-    The first line carries the prompt (the ❯ by default), continuation lines a
-    two-space margin. Rows are counted with wrapping so the cursor lands right
-    on long lines too; `_LAST_CURSOR_ROW` remembers where it was left so the
-    next draw can climb back to the top of the block before clearing it.
+    Redraw the input, which may span lines, plus a completion menu or a hint below it,
+    and put the cursor back at `cursor` (the end by default).
+
+    The first line carries the prompt (the ❯ by default), continuation lines a two-space
+    margin. Rows are counted with wrapping so the cursor lands right on long lines too;
+    `_LAST_CURSOR_ROW` remembers where it was left so the next draw can climb back to
+    the top of the block before clearing it.
     """
     global _LAST_CURSOR_ROW
     width = _cols()
@@ -733,9 +777,12 @@ def _redraw_input_line(
 
 
 def _read_tty_key(fd: int) -> str:
-    """Read one key: printable text, or a name for the editing keys (up, down,
-    left, right, home, end, delete, backspace, enter, alt_enter, esc, ctrl_*),
-    or 'paste:' followed by a bracketed paste's text."""
+    """Read a printable character, named editing key or bracketed paste.
+
+    Read one key: printable text, or a name for the editing keys (up, down, left, right,
+    home, end, delete, backspace, enter, alt_enter, esc, ctrl_*), or 'paste:' followed
+    by a bracketed paste's text.
+    """
     ch = _read_input_char(fd)
     if not ch:
         return ""
@@ -768,6 +815,7 @@ def _read_tty_key(fd: int) -> str:
 
 
 def _read_paste(fd: int) -> str:
+    """Read a bracketed paste and normalize its line endings."""
     buf = b""
     end = b"\x1b[201~"
     while not buf.endswith(end):
@@ -818,6 +866,7 @@ class LineEditor:
     """
 
     def __init__(self, *, history: bool = False, complete: bool = False) -> None:
+        """Initialize the input buffer, cursor, history navigation and completion state."""
         self.buf: list[str] = []
         self.cur = 0
         self.sel = 0
@@ -827,18 +876,22 @@ class LineEditor:
 
     @property
     def text(self) -> str:
+        """Return the current input buffer as text."""
         return "".join(self.buf)
 
     def matches(self) -> list[str]:
+        """Return slash-command completions for a single-line input buffer."""
         return (
             slash_matches(self.text) if self.complete and "\n" not in self.text else []
         )
 
     def set(self, text: str) -> None:
+        """Replace the input buffer and move the cursor to its end."""
         self.buf = list(text)
         self.cur = len(self.buf)
 
     def _insert(self, text: str) -> None:
+        """Insert text at the cursor and refresh the completion selection."""
         self.buf[self.cur : self.cur] = list(text)
         self.cur += len(text)
         self.sel = _default_slash_sel(self.text, self.matches())
@@ -850,6 +903,7 @@ class LineEditor:
         return start, (len(self.buf) if end < 0 else end)
 
     def apply(self, key: str) -> str | None:
+        """Apply an editing key and return submitted text only on Enter."""
         matches = self.matches()
         if key == "enter":
             if self.buf and self.cur == len(self.buf) and self.buf[-1] == "\\":
@@ -975,12 +1029,14 @@ def _read_tty_line(
     editor = LineEditor(history=history, complete=complete)
 
     def _hint() -> str:
+        """Return a contextual hint for nonempty input that is not a slash command."""
         text = editor.text
         if hint is None or not text or text.startswith("/"):
             return ""
         return hint(text)
 
     def _redraw() -> None:
+        """Redraw the input using the supplied callback or the terminal editor."""
         if redraw is not None:
             redraw(editor.text)
         elif complete:
@@ -1026,6 +1082,7 @@ def _read_tty_line(
 
 
 def _remember_input(text: str) -> None:
+    """Remember nonempty input without duplicating the last history entry."""
     if text and (not _INPUT_HISTORY or _INPUT_HISTORY[-1] != text):
         _INPUT_HISTORY.append(text)
 
@@ -1043,6 +1100,7 @@ _LOADER: Any = None
 
 
 def set_loader(handle: Any) -> None:
+    """Register the loader that approval prompts pause and resume."""
     global _LOADER
     _LOADER = handle
 
@@ -1279,12 +1337,13 @@ def _confirm_from_subagent(action: str, question: str = "", subject: str = "") -
 
 
 def _confirm_prompt(question: str = "", action: str = "", subject: str = "") -> str:
-    """The interactive approve / allow-all / save-rule / decline prompt: one line, then ❯."""
+    """Prompt for approval, an allow rule or refusal on an interactive terminal."""
     with loader_paused():
         return _confirm_prompt_lines(question, action, subject)
 
 
 def _confirm_prompt_lines(question: str, action: str, subject: str) -> str:
+    """Read an approval choice, optionally saving an allow rule for later calls."""
     global SESSION_AUTO_APPROVE
     ask = visible(question) or "Allow this?"
     offer = (
@@ -1354,14 +1413,17 @@ _CODE_TOKEN = re.compile(
 
 
 def _highlight_code(code: str, base: str = "") -> str:
-    """Color a code block the way Baseline colors code (best-effort, any
-    language): comments muted, strings and calls and attributes orange,
-    keywords red, numbers, constants and decorators magenta, a defined
-    function's name and punctuation in the text color, and everything else
-    (identifiers) in `base`, the code color, which is restored after every
-    token."""
+    """Highlight code tokens with the Baseline palette, restoring the base color.
+
+    Color a code block the way Baseline colors code (best-effort, any language):
+    comments muted, strings and calls and attributes orange, keywords red, numbers,
+    constants and decorators magenta, a defined function's name and punctuation in the
+    text color, and everything else (identifiers) in `base`, the code color, which is
+    restored after every token.
+    """
 
     def color(m: re.Match[str]) -> str:
+        """Color a matched code token according to its syntax group."""
         g = m.lastgroup
         tint = {
             "comment": PALETTE.comment,
@@ -1382,8 +1444,11 @@ def _highlight_code(code: str, base: str = "") -> str:
 
 
 def print_diff(label: str, before: str, after: str, limit: int = 40) -> None:
-    """Show what a change does to a file: a unified diff with two lines of context,
-    removed lines red, added lines green, each hunk headed by `label:line`."""
+    """Show a labeled unified diff with two context lines and colored changes.
+
+    Show what a change does to a file: a unified diff with two lines of context, removed
+    lines red, added lines green, each hunk headed by `label:line`.
+    """
     import difflib
 
     out: list[str] = []
@@ -1409,11 +1474,15 @@ def print_diff(label: str, before: str, after: str, limit: int = 40) -> None:
 
 
 def render_markdown(text: str) -> str:
-    """Render fenced code blocks (tinted and lightly highlighted), inline code,
-    bold, and headings; `prose` is the color to return to after a span."""
+    """Render code, emphasis and headings, restoring the prose color after spans.
+
+    Render fenced code blocks (tinted and lightly highlighted), inline code, bold, and
+    headings; `prose` is the color to return to after a span.
+    """
     blocks: list[str] = []
 
     def stash(m: re.Match[str]) -> str:
+        """Replace a fenced code block with a placeholder for later rendering."""
         lang = m.group(1) or ""
         body = _highlight_code(m.group(2).rstrip("\n"), CODE_TEXT)
         head = f"{DIM}┌─ {lang}{RESET}\n" if lang else f"{DIM}┌─{RESET}\n"
@@ -1448,6 +1517,7 @@ class StreamPrinter:
     """
 
     def __init__(self, on_first: Callable[[], None] | None = None) -> None:
+        """Initialize streaming line, fence and redraw state."""
         self.on_first = on_first
         self.started = False
         self._line = ""  # the line in progress, raw
@@ -1459,11 +1529,13 @@ class StreamPrinter:
         self.closed = False
 
     def _lead(self) -> str:
+        """Return the next line's prefix, marking only the first line as the agent."""
         self._cur_lead = f"{AGENT_MARK} " if self._first_line else "  "
         self._first_line = False
         return self._cur_lead
 
     def feed(self, text: str) -> None:
+        """Sanitize streamed text and display completed and partial lines."""
         if not text or self.closed:  # closed: the reply was cancelled
             return
         if not self.started:
@@ -1478,6 +1550,7 @@ class StreamPrinter:
         self._show_partial()
 
     def _show_partial(self) -> None:
+        """Display only the newly received portion of the current line."""
         if self._shown == 0 and (self._line or not self._fence):
             if not self._line:
                 return
@@ -1513,6 +1586,7 @@ class StreamPrinter:
         self._replace(lead, f"{AGENT_TEXT}{rendered}{RESET}", line)
 
     def _replace(self, lead: str | None, rendered: str, raw: str) -> None:
+        """Replace streamed text with its rendered line, accounting for terminal wraps."""
         import shutil
 
         if lead is None:  # part of the raw line is on screen already
@@ -1540,8 +1614,11 @@ class StreamPrinter:
         sys.stdout.flush()
 
     def close(self) -> None:
-        """End the reply: finish the last line and leave a blank one. Text fed
-        after this (a cancelled stream still arriving) is dropped."""
+        """Finish the reply and ignore any text received after cancellation or closure.
+
+        End the reply: finish the last line and leave a blank one. Text fed after this
+        (a cancelled stream still arriving) is dropped.
+        """
         if self.closed:
             return
         self.closed = True
@@ -1580,6 +1657,7 @@ class _AgentStdout:
     """Stdout for a parallel batch: each subagent's lines are tagged and kept whole."""
 
     def __init__(self, real: Any) -> None:
+        """Initialize synchronized output buffers around the underlying stream."""
         self._real = real
         self._lock = threading.Lock()
         self._partial: dict[int, str] = {}
@@ -1587,6 +1665,7 @@ class _AgentStdout:
         self._held: list[str] = []
 
     def write(self, text: str) -> int:
+        """Write complete tagged lines, buffering other agents during an approval."""
         tag = _agent_tag()
         me = threading.get_ident()
         with self._lock:
@@ -1604,6 +1683,7 @@ class _AgentStdout:
         return len(text)
 
     def flush(self) -> None:
+        """Flush the underlying stream while holding the output lock."""
         with self._lock:
             self._real.flush()
 
@@ -1613,6 +1693,7 @@ class _AgentStdout:
             self._owner = threading.get_ident()
 
     def release(self) -> None:
+        """Release the approval owner and flush buffered subagent lines."""
         with self._lock:
             self._owner = None
             for line in self._held:
@@ -1621,6 +1702,7 @@ class _AgentStdout:
             self._real.flush()
 
     def __getattr__(self, name: str) -> Any:
+        """Delegate unsupported stream attributes to the underlying output stream."""
         return getattr(self._real, name)
 
 
@@ -1628,9 +1710,11 @@ class _EscWatch:
     """Escape-to-cancel listener that can pause while an approval prompt reads stdin."""
 
     def __init__(self) -> None:
+        """Initialize an inactive Escape listener."""
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
+        """Start the cancellation listener when interactive input is available."""
         if self._thread is not None or not sys.stdin.isatty() or HEADLESS:
             return
         _LISTENER_STOP.clear()
@@ -1638,6 +1722,7 @@ class _EscWatch:
         self._thread.start()
 
     def stop(self) -> None:
+        """Stop the cancellation listener so another prompt can read input."""
         if self._thread is None:
             return
         _LISTENER_STOP.set()
@@ -1663,8 +1748,11 @@ def _clip(text: str, width: int) -> str:
 
 
 def _pick_with_arrows(title: str, labels: list[str], initial: int) -> int | None:
-    """The arrow-key menu behind pick_from_list: ↑↓ move, Enter picks, Esc or q
-    cancels, a digit jumps to that entry."""
+    """Let the user choose with arrows, Enter or digits, or cancel with Escape or q.
+
+    The arrow-key menu behind pick_from_list: ↑↓ move, Enter picks, Esc or q cancels, a
+    digit jumps to that entry.
+    """
     import shutil
     import termios
     import tty
@@ -1681,6 +1769,7 @@ def _pick_with_arrows(title: str, labels: list[str], initial: int) -> int | None
         print(f"{BOLD}{title}{RESET}  {DIM}↑↓ Enter · Esc cancels{RESET}")
 
     def draw(first: bool) -> None:
+        """Redraw the picker rows with the current selection highlighted."""
         out = "" if first else f"\033[{len(rows)}A"
         for i, label in enumerate(rows):
             out += "\r\033[K"
@@ -1723,8 +1812,11 @@ def pick_from_list(
     labels: list[str] | None = None,
     initial_index: int = 0,
 ) -> int | None:
-    """Pick one option: arrow keys and Enter on a terminal (Esc cancels, a
-    number jumps), a numbered prompt otherwise."""
+    """Pick an option with arrow keys on a terminal or a numbered prompt otherwise.
+
+    Pick one option: arrow keys and Enter on a terminal (Esc cancels, a number jumps), a
+    numbered prompt otherwise.
+    """
     if not options:
         print(f"{YELLOW}No options available.{RESET}")
         return None

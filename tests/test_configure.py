@@ -195,7 +195,7 @@ class TestModelPicker(unittest.TestCase):
             "anthropic", model="x", api_key="sk-test", anthropic_workspace_id="wrkspc_1"
         )
         try:
-            with mock.patch("urllib.request.urlopen", return_value=cm) as urlopen:
+            with mock.patch("wrencode.configure.open_url", return_value=cm) as urlopen:
                 ids = configure.fetch_anthropic_models()
             self.assertEqual(ids, ["claude-opus-4-6", "claude-haiku-4-5-20251001"])
             req = urlopen.call_args[0][0]

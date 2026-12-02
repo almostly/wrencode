@@ -1,47 +1,80 @@
 name: publish-pypi
 
 on:
-  # A pushed version tag (e.g. 0.1.4.7) publishes to PyPI automatically,
-  # alongside the binary build in release.yml.
   push:
-    tags:
-      - "[0-9]*"
-  # Manual runs can still target TestPyPI (or PyPI) on demand.
+    tags: ["v[0-9]*", "[0-9]*"]
   workflow_dispatch:
     inputs:
       target:
-        description: "Index to publish to"
+        description: Index to publish to
         type: choice
-        options:
-          - testpypi
-          - pypi
+        options: [testpypi, pypi]
         default: testpypi
 
 permissions:
   contents: read
 
 jobs:
-  publish:
+  check:
+    uses: ./.github/workflows/test.yml
+
+  build:
+    needs: check
     runs-on: ubuntu-latest
+    outputs:
+      target: ${{ steps.target.outputs.name }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Build
-        run: uv build
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - run: uv sync --locked --python 3.12
+      - name: The tag matches the package version
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version=$(uv run --frozen python -c 'from wrencode import __version__; print(__version__)')
+          test "${RELEASE_TAG#v}" = "$version" || { echo "tag does not match package version $version"; exit 1; }
+      - name: Require a version tag for production publishing
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi'
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+        run: test "$REF_TYPE" = tag
+      - name: Build and check distributions
+        run: |
+          uv build
+          uv run --frozen twine check --strict dist/*
+      - name: Validate release metadata
+        id: metadata
+        env:
+          REQUESTED_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: uv run --frozen python scripts/release_metadata.py
       - name: Resolve publish target
         id: target
-        run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            echo "name=pypi" >> "$GITHUB_OUTPUT"
-          else
-            echo "name=${{ inputs.target }}" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Publish to ${{ steps.target.outputs.name }}
         env:
-          UV_PUBLISH_TOKEN: ${{ steps.target.outputs.name == 'pypi' && secrets.PYPI_API_TOKEN || secrets.TEST_PYPI_API_TOKEN }}
-        run: |
-          if [ "${{ steps.target.outputs.name }}" = "pypi" ]; then
-            uv publish
-          else
-            uv publish --publish-url https://test.pypi.org/legacy/
-          fi
+          TARGET: ${{ inputs.target || (steps.metadata.outputs.prerelease == 'true' && 'testpypi') || 'pypi' }}
+        run: echo "name=$TARGET" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ needs.build.outputs.target }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist
+          path: dist/
+      - name: Publish to PyPI with trusted publishing
+        if: needs.build.outputs.target == 'pypi'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+      - name: Publish to TestPyPI with trusted publishing
+        if: needs.build.outputs.target == 'testpypi'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/

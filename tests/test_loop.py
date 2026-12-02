@@ -36,9 +36,9 @@ class TestAgentLoopSmoke(unittest.TestCase):
         self._orig_auto_approve = os.environ.get("WRENCODE_AUTO_APPROVE")
         os.environ["WRENCODE_WORKSPACE"] = self._tmp
         os.environ["WRENCODE_AUTO_APPROVE"] = "1"
-        # Use ollama so the agent loop takes the XML tool-call path
+        # Use the local proxy to exercise the legacy XML tool-call path
         self._orig_backend = backends.BACKEND
-        backends.apply_backend("ollama")
+        backends.apply_backend("local")
 
     def _mock_get_response(self, fn):
         patcher = mock.patch.object(backends, "get_response", fn)
@@ -630,7 +630,7 @@ class TestAutoCompactInLoop(unittest.TestCase):
         self._tmp = pathlib.Path(tempfile.mkdtemp()).resolve()
         self._patches = [
             mock.patch.dict(os.environ, {"WRENCODE_WORKSPACE": str(self._tmp)}),
-            mock.patch.object(backends, "BACKEND", "ollama"),
+            mock.patch.object(backends, "BACKEND", "local"),
             mock.patch.object(backends, "CONTEXT_TOKENS", 4000),
             mock.patch("sys.stdout", io.StringIO()),
         ]

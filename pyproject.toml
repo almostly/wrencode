@@ -37,10 +37,27 @@ transformers = ["transformers", "torch"]
 # Claude Code's agent loop as a backend; the SDK needs Python 3.10+.
 agent-sdk = ["claude-agent-sdk; python_version >= '3.10'"]
 # The `python` tool: model-written snippets run in the pydantic-monty sandbox.
-sandbox = ["pydantic-monty"]
+sandbox = ["pydantic-monty; python_version >= '3.10'"]
 # Conversation history in Postgres: a server (WRENCODE_DATABASE_URL) or embedded
 # PGlite, which also needs Node.js.
 history = ["psycopg[binary]"]
+# Authenticated encryption for locally persisted messages and shared notes.
+encryption = ["cryptography>=44"]
+
+[dependency-groups]
+dev = [
+    "commitizen>=4",
+    "prek",
+    "pydocstyle==6.3.0",
+    "ruff==0.16.10",
+    "ty>=0.0.84",
+    "twine",
+]
+build = ["pyinstaller>=6", "certifi"]
+
+[tool.uv.dependency-groups]
+dev = {requires-python = ">=3.12"}
+build = {requires-python = ">=3.11"}
 
 [project.scripts]
 wrencode = "wrencode.app:main"
@@ -57,19 +74,63 @@ path = "src/wrencode/__init__.py"
 packages = ["src/wrencode"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/wrencode", "README.md"]
+include = ["src/wrencode", "tests", "docs", "scripts", "install.sh", "README.md", "CHANGELOG.md"]
 
 [tool.commitizen]
-name = "cz_conventional_commits"
-version = "0.3.4"
-version_scheme = "pep440"
-tag_format = "$version"
-legacy_tag_formats = ["v$version"]
+# Message format: `Area(<+|~|->): description`, where the symbol is what the change
+# does to that area: + added, ~ changed, - removed. Example:
+#   MCP(~): connect servers on Python 3.9
+name = "cz_customize"
+version = "0.4.0-rc1"
 version_files = ["src/wrencode/__init__.py:__version__"]
+legacy_tag_formats = ["$version"]
+ignored_tag_formats = ["$major.$minor.$patch.*"]
+version_scheme = "semver"
+tag_format = "v$version"
+bump_message = "Release(~): version $current_version → $new_version"
+major_version_zero = true
 update_changelog_on_bump = true
 changelog_incremental = true
-# Pre-commitizen four-part tags (0.1.4.x); their history is in CHANGELOG.md.
-ignored_tag_formats = ["$major.$minor.$patch.*"]
+
+[tool.commitizen.customize]
+message_template = "{{area}}({{change}}): {{description}}"
+example = "MCP(~): connect servers on Python 3.9"
+schema = "<Area>(<+|~|->): <description>"
+schema_pattern = "^[\\w .+/-]+\\([+~-]\\): .+"
+bump_pattern = "^[\\w .+/-]+\\(([+~-])\\):"
+commit_parser = "^(?P<scope>[\\w .+/-]+)\\((?P<change_type>[+~-])\\): (?P<message>.+)"
+changelog_pattern = "^[\\w .+/-]+\\([+~-]\\):"
+change_type_order = ["Added", "Changed", "Removed"]
+
+[tool.commitizen.customize.change_type_map]
+"+" = "Added"
+"~" = "Changed"
+"-" = "Removed"
+
+[tool.commitizen.customize.bump_map]
+"+" = "MINOR"
+"-" = "MINOR"
+"~" = "PATCH"
+
+[[tool.commitizen.customize.questions]]
+type = "input"
+name = "area"
+message = "Area (e.g. Loop, Tools, Backends, UI, History, MCP, CI, Docs):"
+
+[[tool.commitizen.customize.questions]]
+type = "list"
+name = "change"
+message = "What does this do to it?"
+choices = [
+    { value = "+", name = "+ : added" },
+    { value = "~", name = "~ : changed" },
+    { value = "-", name = "- : removed" },
+]
+
+[[tool.commitizen.customize.questions]]
+type = "input"
+name = "description"
+message = "Short description of the change:"
 
 [tool.ruff]
 target-version = "py39"
@@ -111,4 +172,8 @@ allowed-unresolved-imports = [
     "claude_agent_sdk.*",
     "pydantic_monty",
     "psycopg",
+    "psycopg.*",
+    "cryptography",
+    "cryptography.*",
+    "cryptography.hazmat.primitives.ciphers.aead",
 ]

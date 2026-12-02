@@ -1,0 +1,11 @@
+# An allowlist keeps credentials, worktrees, state and model weights out of context.
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!README.md
+!CHANGELOG.md
+!src/
+!src/**
+src/**/__pycache__/
+src/**/*.py[cod]

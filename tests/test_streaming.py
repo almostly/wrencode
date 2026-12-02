@@ -289,7 +289,7 @@ class TestStreaming(unittest.TestCase):
         cm.__enter__.return_value = io.BytesIO(body)
         cm.__iter__ = lambda self: iter(io.BytesIO(body))
         cm.__exit__.return_value = False
-        with mock.patch("urllib.request.urlopen", return_value=cm) as urlopen:
+        with mock.patch("wrencode.backends.open_url", return_value=cm) as urlopen:
             events = list(backends._http_stream("https://x/y", {"q": 1}, {"h": "v"}))
         self.assertEqual(events, [{"a": 1}])
         sent = json.loads(urlopen.call_args[0][0].data)

@@ -677,7 +677,10 @@ class TestUsage(unittest.TestCase):
                 },
             ),
         ):
-            backends.get_response([{"role": "user", "content": "x"}], "sys", None)
+            response = backends.get_response(
+                [{"role": "user", "content": "x"}], "sys", None
+            )
+            backends._parse_native_response(json.loads(response))
         self.assertEqual(
             (backends.USAGE.turn_uncached, backends.USAGE.turn_out), (30, 3)
         )
@@ -914,7 +917,7 @@ class TestPricing(unittest.TestCase):
         cache = self._tmp / "models.json"
         with (
             mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-test"}),
-            mock.patch("urllib.request.urlopen", return_value=cm),
+            mock.patch("wrencode.configure.open_url", return_value=cm),
         ):
             ids = configure._fetch_hosted_models(
                 "openrouter", "https://x/models", cache, "X"
@@ -1060,7 +1063,10 @@ class TestSpeed(unittest.TestCase):
             ),
             mock.patch("time.monotonic", side_effect=[10.0, 12.0]),
         ):
-            backends.get_response([{"role": "user", "content": "x"}], "sys", None)
+            response = backends.get_response(
+                [{"role": "user", "content": "x"}], "sys", None
+            )
+            backends._parse_native_response(json.loads(response))
         self.assertEqual(backends.USAGE.turn_seconds, 2.0)
         self.assertEqual(backends.USAGE.turn_rate(), 20.0)
         self.assertEqual(backends.USAGE.call_started, 0.0)
@@ -1417,7 +1423,7 @@ class TestOpenAICompatibleBackend(unittest.TestCase):
 
         err = io.StringIO()
         with (
-            mock.patch("urllib.request.urlopen", deny),
+            mock.patch("wrencode.backends.open_url", deny),
             mock.patch.object(backends, "BACKEND", "openai-compatible"),
             mock.patch.object(backends, "MODEL", ""),
             mock.patch("sys.stdout", err),
@@ -1444,7 +1450,7 @@ class TestHttpRetry(unittest.TestCase):
         ok.__enter__.return_value = io.BytesIO(b'{"ok": 1}')
         with (
             mock.patch(
-                "urllib.request.urlopen", side_effect=[self.http_error(503), ok]
+                "wrencode.backends.open_url", side_effect=[self.http_error(503), ok]
             ) as op,
             mock.patch("time.sleep") as sleep,
             mock.patch("sys.stderr", io.StringIO()),
@@ -1457,7 +1463,7 @@ class TestHttpRetry(unittest.TestCase):
     def test_gives_up_after_retries(self):
         with (
             mock.patch(
-                "urllib.request.urlopen",
+                "wrencode.backends.open_url",
                 side_effect=lambda *a, **k: (_ for _ in ()).throw(self.http_error(429)),
             ) as op,
             mock.patch("time.sleep"),
@@ -1486,7 +1492,7 @@ class TestHttpRetry(unittest.TestCase):
         ):
             with (
                 mock.patch(
-                    "urllib.request.urlopen", side_effect=[err, self.ok_response()]
+                    "wrencode.backends.open_url", side_effect=[err, self.ok_response()]
                 ) as op,
                 mock.patch("time.sleep") as sleep,
                 mock.patch("sys.stderr", io.StringIO()) as stderr,
@@ -1501,7 +1507,7 @@ class TestHttpRetry(unittest.TestCase):
     def test_network_error_raised_after_retries(self):
         with (
             mock.patch(
-                "urllib.request.urlopen", side_effect=TimeoutError("timed out")
+                "wrencode.backends.open_url", side_effect=TimeoutError("timed out")
             ) as op,
             mock.patch("time.sleep") as sleep,
             mock.patch("sys.stderr", io.StringIO()),
@@ -1516,7 +1522,7 @@ class TestHttpRetry(unittest.TestCase):
     def test_client_errors_not_retried(self):
         with (
             mock.patch(
-                "urllib.request.urlopen", side_effect=self.http_error(400)
+                "wrencode.backends.open_url", side_effect=self.http_error(400)
             ) as op,
             self.assertRaisesRegex(Exception, "HTTP 400"),
         ):

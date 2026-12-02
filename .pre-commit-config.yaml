@@ -1,0 +1,36 @@
+# uv run prek install --hook-type pre-commit --hook-type commit-msg
+repos:
+  - repo: https://github.com/commitizen-tools/commitizen
+    rev: v4.16.4
+    hooks:
+      - id: commitizen
+        stages: [commit-msg]
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --frozen ruff check --fix
+        language: system
+        types: [python]
+      - id: ruff-format
+        name: ruff format
+        entry: uv run --frozen ruff format
+        language: system
+        types: [python]
+      - id: pydocstyle
+        name: pydocstyle (package)
+        entry: uv run --frozen pydocstyle
+        language: system
+        files: ^src/wrencode/.*\.py$
+      - id: docstrings
+        name: docstrings (private and nested too)
+        entry: uv run --frozen python -m unittest tests.test_docstrings
+        language: system
+        files: ^src/wrencode/.*\.py$|^tests/test_docstrings\.py$
+        pass_filenames: false
+      - id: ty
+        name: ty check
+        entry: uv run --frozen ty check src
+        language: system
+        types: [python]
+        pass_filenames: false
