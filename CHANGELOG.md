@@ -1,3 +1,11 @@
+## Unreleased
+
+### Added
+
+- **Verification**: opt-in `verify_artifact` previews run caller-fixed target
+  checks before answering, sharing a bounded budget with a reserved fresh final
+  check. Completion receipts retain failed and successful verification trials.
+
 ## 0.4.0-rc2 (2026-12-03)
 
 ### Added

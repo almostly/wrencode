@@ -44,6 +44,7 @@ _TOOLS = frozenset(
         "memory_read",
         "memory_write",
         "memory_search",
+        "verify_artifact",
     }
 )
 
@@ -221,6 +222,14 @@ class Agent:
             ).is_relative_to(root):
                 raise ValueError(
                     "trusted verification checks must be outside the workspace"
+                )
+        if "verify_artifact" in self.tools:
+            verification = (
+                self.completion_gate.verification if self.completion_gate else None
+            )
+            if verification is None or verification.max_attempts < 2:
+                raise ValueError(
+                    "verify_artifact requires a completion verifier with at least two attempts"
                 )
         if self.api_base:
             from .transport import validate_endpoint
