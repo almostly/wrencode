@@ -1,3 +1,30 @@
+## 0.4.0-rc2 (2026-12-03)
+
+### Added
+
+- **Agent API**: independently configured `Agent` workers with explicit
+  provider credentials, permissions, sampling, budgets and cancellation.
+- **Tools**: registered Python and Strands tools with validated input/output
+  contracts, explicit approvals and bounded execution; Strands handoffs retain
+  each member's provider, workspace and tool policy.
+- **Completion**: application-defined requirements for tool use and shared-memory
+  revisions, plus target-runtime checks against separately owned verification
+  fixtures. Completion evidence is returned with the worker result.
+- **Containers**: an optional `agents` build target includes Strands and Monty;
+  an installed-image check exercises workers under constrained container settings.
+
+### Fixed
+
+- **Tinker**: identify native requests with the application version so the hosted
+  endpoint accepts the client while keeping provider credentials separate.
+
+- **Anthropic**: forward explicit workspace IDs for organization-scoped API keys
+  without sharing ambient credentials between workers.
+- **Tool calls**: recover from malformed native argument batches through bounded
+  model feedback while preventing partial execution of an invalid batch.
+- **Worker cleanup**: stop active worker and tool process groups on cancellation
+  or deadline expiry, retaining bounded diagnostic results.
+
 ## 0.4.0-rc1 (2026-12-02)
 
 ### Added

@@ -1,6 +1,6 @@
 # Running in a container
 
-The image contains wrencode's core, the optional storage-encryption dependency,
+The default `core` image contains wrencode's core, the optional storage-encryption dependency,
 and Python 3.12. Model
 inference runs in a separate process or service: switch the endpoint to move
 between a local model and a hosted one. The image does not include model
@@ -14,6 +14,34 @@ docker build -t wrencode:local .
 docker run --rm --network none wrencode:local --version
 mkdir -p workspace
 ```
+
+The optional `agents` target adds registered tool contracts, Strands coordination
+and the Monty Python sandbox. Both targets use the same runtime restrictions:
+
+```bash
+docker build --target agents -t wrencode:agents .
+# Compose builds the lean core target unless explicitly overridden.
+WRENCODE_IMAGE_TARGET=agents docker compose build wrencode
+```
+
+Application code can import `Agent`, `CustomTool`, and `SwarmTool` from the
+installed package. Mount application-owned tool modules read-only outside the
+agent workspace. Native registered tools run with the worker's OS identity;
+Monty's restricted Python environment applies to the `python` tool only.
+Container-based completion checks require an explicitly configured verification
+service on the trusted host; the worker container has no Docker socket. This
+layout does not establish isolation between mutually untrusted tenants.
+
+To validate the installed `agents` image using local provider fixtures:
+
+```bash
+python3 scripts/check_container.py wrencode:agents
+```
+
+The check mounts only the test fixtures and packaging script, runs without an
+external network, and exercises encrypted memory, retrieval, registered tools,
+Strands handoffs, Monty, permission denials, cancellation and process cleanup.
+It does not contact a live model provider.
 
 `compose.yaml` runs as UID/GID 10001 with a read-only root filesystem and, by
 default, a read-only workspace. It drops Linux capabilities, prevents privilege
@@ -32,7 +60,8 @@ docker compose run --rm wrencode -p 'Summarize the files in the workspace'
 ```
 
 Set `BACKEND=anthropic`, `openai`, `openrouter`, or `tinker` with the matching API key to
-use those native backends instead. Compose forwards only the credentials named
+use those native backends instead. Organization-scoped Anthropic keys can also
+require `ANTHROPIC_WORKSPACE_ID`. Compose forwards only the credentials named
 in its environment section; it never copies a host `.env` into the image.
 Container environment variables are visible to the container runtime operator.
 Approved shell commands run with the harness user identity and can inspect the

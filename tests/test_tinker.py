@@ -7,7 +7,7 @@ import os
 import unittest
 from unittest import mock
 
-from wrencode import backends, configure, processes
+from wrencode import __version__, backends, configure, processes
 
 
 class TestTinker(unittest.TestCase):
@@ -56,6 +56,24 @@ class TestTinker(unittest.TestCase):
         backends.apply_backend("tinker")
         self.assertEqual(backends.API_KEY, "")
 
+    def test_honest_user_agent_and_credentials_follow_current_provider(self):
+        expected = {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer tinker-fixture",
+            "User-Agent": f"wrencode/{__version__}",
+        }
+        self.assertEqual(backends._openai_headers(), expected)
+        backends.apply_backend("openai")
+        self.assertEqual(
+            backends._openai_headers(),
+            {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer unrelated-fixture",
+            },
+        )
+        backends.apply_backend("tinker")
+        self.assertEqual(backends._openai_headers(), expected)
+
     def test_token_limit_applies_to_agent_and_one_shot(self):
         with (
             mock.patch.object(
@@ -72,6 +90,7 @@ class TestTinker(unittest.TestCase):
             url, payload, headers = post.call_args.args
             self.assertEqual(url, backends.API_BASE)
             self.assertEqual(headers["Authorization"], "Bearer tinker-fixture")
+            self.assertEqual(headers["User-Agent"], f"wrencode/{__version__}")
             self.assertEqual(payload["max_completion_tokens"], backends.MAX_TOKENS)
             self.assertNotIn("max_tokens", payload)
             self.assertEqual(payload["reasoning_effort"], "low")
@@ -141,6 +160,12 @@ class TestTinker(unittest.TestCase):
                 )
             )
         self.assertEqual(shown, [])
+        self.assertEqual(
+            stream.call_args.args[2]["User-Agent"], f"wrencode/{__version__}"
+        )
+        self.assertEqual(
+            stream.call_args.args[2]["Authorization"], "Bearer tinker-fixture"
+        )
         self.assertEqual(
             stream.call_args.args[1]["max_completion_tokens"], backends.MAX_TOKENS
         )

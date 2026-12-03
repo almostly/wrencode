@@ -459,3 +459,51 @@ class TestVerify(unittest.TestCase):
         ):
             app.main()
         run.assert_called_once_with("x", "text", 0, None, "make test")
+
+
+class TestHeadlessControls(unittest.TestCase):
+    def test_cli_passes_sampling_and_trace(self):
+        from wrencode.sampling import Sampling
+
+        argv = [
+            "wrencode",
+            "-p",
+            "task",
+            "--output-format",
+            "json",
+            "--temperature",
+            "0",
+            "--max-output-tokens",
+            "15",
+            "--trace",
+            "metadata",
+        ]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(app, "run_headless", return_value=0) as run,
+            self.assertRaises(SystemExit) as caught,
+        ):
+            app.main()
+        self.assertEqual(caught.exception.code, 0)
+        self.assertEqual(
+            run.call_args.kwargs, {"sampling": Sampling(0, 15), "trace": "metadata"}
+        )
+
+    def test_cli_rejects_bad_sampling_and_unreturned_traces(self):
+        for options in [
+            ["--temperature", "nan"],
+            ["--max-output-tokens", "0"],
+            ["--trace", "content"],
+            ["--temperature"],
+            ["--max-output-tokens"],
+            ["--trace"],
+        ]:
+            with (
+                mock.patch.object(sys, "argv", ["wrencode", "-p", "task", *options]),
+                mock.patch.object(app, "run_headless") as run,
+                mock.patch("sys.stderr", io.StringIO()),
+                self.assertRaises(SystemExit) as caught,
+            ):
+                app.main()
+            self.assertEqual(caught.exception.code, 2)
+            run.assert_not_called()

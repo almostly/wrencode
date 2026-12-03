@@ -1,0 +1,146 @@
+"""Private stdin/stdout protocol for one fresh Agent run."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import pathlib
+from typing import Any
+
+
+def _redact(value: Any, secret: str) -> Any:
+    """Remove the explicitly supplied credential from returned text recursively."""
+    if isinstance(value, str):
+        return value.replace(secret, "[redacted]") if secret else value
+    if isinstance(value, list):
+        return [_redact(item, secret) for item in value]
+    if isinstance(value, dict):
+        return {
+            _redact(key, secret): _redact(item, secret) for key, item in value.items()
+        }
+    return value
+
+
+def _register_custom_tools(config: dict[str, Any]) -> None:
+    """Offer explicitly registered functions through the normal permission and trace path."""
+    from . import app, ui
+    from .custom_tools import CustomTool
+
+    def runner(tool: CustomTool) -> Any:
+        """Bind one registration without sharing loop variables between tools."""
+
+        def execute(arguments: dict[str, Any]) -> str:
+            """Require permission before importing or invoking application code."""
+            approval = ui.confirm("custom", f"Run {tool.name}?", tool.name)
+            if approval != "ok":
+                return approval
+            result = tool.invoke(arguments, app.workspace_root())
+            if len(result) > app.MAX_OUT:
+                return "error: custom tool output exceeds MAX_TOOL_OUTPUT_CHARS"
+            return result
+
+        return execute
+
+    for data in config.get("custom_tools", []):
+        tool = CustomTool(**data)
+        if tool.name in app.TOOLS or tool.name == app.RESPOND_TOOL:
+            raise ValueError("custom tool name conflicts with a built-in")
+        name, description, schema = tool.specification()
+        app.TOOLS[name] = (description, schema, runner(tool))
+
+
+def main() -> None:
+    """Configure only this process, run the real loop, and emit its JSON result."""
+    import sys
+
+    from . import backends, permissions
+    from .sampling import Sampling
+
+    payload = json.load(sys.stdin)
+    config = payload["config"]
+    backend = config["backend"]
+    os.environ.update(
+        {
+            "BACKEND": backend,
+            "MODEL": config["model"],
+            "WRENCODE_WORKSPACE": config["workspace"],
+            "WRENCODE_NO_DOTENV": "1",
+            "WRENCODE_STREAM": "0",
+            "WRENCODE_WEB_SEARCH": "0",
+        }
+    )
+    if key_env := backends.BACKEND_SPECS[backend].get("key_env"):
+        os.environ[key_env] = config["api_key"]
+    if backend == "anthropic":
+        os.environ["ANTHROPIC_WORKSPACE_ID"] = config.get("anthropic_workspace_id", "")
+    for rule in [*config["allow"], *config["deny"]]:
+        permissions.parse(rule)
+    (pathlib.Path(os.environ["WRENCODE_CONFIG_DIR"]) / "permissions.json").write_text(
+        json.dumps({"allow": config["allow"], "deny": config["deny"]}), encoding="utf-8"
+    )
+    # Backends was imported to find the key name; these controls must therefore
+    # be explicit too, independent of its import-time environment defaults.
+    backends.STREAM = False
+    backends.WEB_SEARCH = False
+    if payload.get("max_model_calls") is not None:
+        from .budgets import CallBudget
+
+        backends.CALL_BUDGET = CallBudget(
+            payload["max_model_calls"], payload["sampling"].get("max_tokens") or 8192
+        )
+        backends.HTTP_RETRIES = 0
+    if memory := config.get("memory"):
+        os.environ.update(
+            {
+                "WRENCODE_MEMORY_DB": memory["path"],
+                "WRENCODE_MEMORY_NAMESPACE": memory["namespace"],
+                "WRENCODE_AGENT_NAME": memory["agent_name"],
+            }
+        )
+        if memory.get("key_file"):
+            os.environ["WRENCODE_STORAGE_KEY_FILE"] = memory["key_file"]
+    from . import app
+
+    if config.get("memory"):
+        app._setup_memory()
+    _register_custom_tools(config)
+    if config.get("swarm_tools"):
+        from .swarm import register_tools
+
+        register_tools(config["swarm_tools"])
+
+    instructions = config["instructions"] + (
+        "\nUse native tool calls only. Paths must stay inside the workspace. "
+        "Only the supplied tool schemas are available. If a respond tool is "
+        "supplied, finish by calling it alone after reviewing tool results."
+    )
+    gate = None
+    if config.get("completion_gate"):
+        from .completion import CompletionGate, GateState
+
+        gate = GateState(CompletionGate.from_dict(config["completion_gate"]))
+        instructions += gate.gate.description()
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = app.run_headless(
+            payload["prompt"],
+            "json",
+            payload["max_turns"],
+            payload["schema"],
+            sampling=Sampling(**payload["sampling"]),
+            allowed_tools=tuple(config["tools"]),
+            instructions=instructions,
+            trace=payload["trace"],
+            extensions=False,
+            api_base=config["api_base"],
+            completion_gate=gate,
+        )
+    result = _redact(json.loads(output.getvalue()), config["api_key"])
+    print(json.dumps(result, ensure_ascii=False))
+    raise SystemExit(code)
+
+
+if __name__ == "__main__":
+    main()

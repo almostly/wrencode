@@ -38,6 +38,9 @@ transformers = ["transformers", "torch"]
 agent-sdk = ["claude-agent-sdk; python_version >= '3.10'"]
 # The `python` tool: model-written snippets run in the pydantic-monty sandbox.
 sandbox = ["pydantic-monty; python_version >= '3.10'"]
+# Explicit application tools; Strands decorators are an optional schema adapter.
+custom-tools = ["jsonschema>=4.23,<5"]
+strands = ["jsonschema>=4.23,<5", "strands-agents>=1.69,<2; python_version >= '3.10'"]
 # Conversation history in Postgres: a server (WRENCODE_DATABASE_URL) or embedded
 # PGlite, which also needs Node.js.
 history = ["psycopg[binary]"]
@@ -74,14 +77,14 @@ path = "src/wrencode/__init__.py"
 packages = ["src/wrencode"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/wrencode", "tests", "docs", "scripts", "install.sh", "README.md", "CHANGELOG.md"]
+include = ["src/wrencode", "tests", "docs", "scripts", "install.sh", "README.md", "CHANGELOG.md", "examples/record_tools.py"]
 
 [tool.commitizen]
 # Message format: `Area(<+|~|->): description`, where the symbol is what the change
 # does to that area: + added, ~ changed, - removed. Example:
 #   MCP(~): connect servers on Python 3.9
 name = "cz_customize"
-version = "0.4.0-rc1"
+version = "0.4.0-rc2"
 version_files = ["src/wrencode/__init__.py:__version__"]
 legacy_tag_formats = ["$version"]
 ignored_tag_formats = ["$major.$minor.$patch.*"]
@@ -163,6 +166,10 @@ root = ["src", "."]
 # and modal is only for examples/modal_vllm.py.
 allowed-unresolved-imports = [
     "certifi",
+    "jsonschema",
+    "strands.tools.decorator",
+    "strands",
+    "strands.*",
     "mlx_lm",
     "mlx_lm.*",
     "torch",

@@ -12,6 +12,13 @@ WrenCode is a coding agent harness: everything around the model that turns it in
 
 Where Claude Code is the batteries-included harness, WrenCode is the **"understand and own your agent" harness**: the entire agent loop fits in one readable file, runs against local or hosted models, and is yours to hack.
 
+For applications embedding the harness, [Python workers](docs/python-api.md) provide
+independent provider configurations, per-run sampling and optional tool traces.
+[Custom tools](docs/custom-tools.md) accept plain Python functions or standalone
+Strands decorators, alongside Monty for restricted Python snippets.
+[Strands swarms](docs/swarm.md) coordinate fixed workers with independent
+providers, shared notes, explicit handoff routes and execution budgets.
+
 ## Code layout
 
 The package is `src/wrencode/`. Read `app.py` top to bottom to understand the
@@ -21,6 +28,9 @@ file per module.
 |File              |What's in it                                                      |
 |------------------|------------------------------------------------------------------|
 |`app.py`          |The harness: the tools, the system prompt, the turn loop, parallel subagents, context compaction, headless mode, `main()`|
+|`custom_tools.py`, `_tool_worker.py`|Explicit application tool registration, JSON contracts and disposable tool processes|
+|`api.py`, `_worker.py`|Independent process-backed workers and their private stdin/stdout protocol|
+|`sampling.py`, `tracing.py`|Validated sampling overrides and bounded, opt-in tool observations|
 |`backends.py`     |Talking to models: backend tables and state, HTTP with retries, streaming, request/response formats (Anthropic, OpenAI, Bedrock Converse, local), usage and prices, `get_response()`|
 |`configure.py`    |Picking a backend and model: the first-run chooser, `/configure` and `/model`, API-key prompts and verification, model lists, saved config|
 |`ui.py`           |The terminal: colors, the line editor with slash-command completion, approvals, the stream printer, Escape-to-cancel, tagged output from parallel subagents|

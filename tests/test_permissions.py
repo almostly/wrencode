@@ -150,7 +150,7 @@ class TestPermissions(unittest.TestCase):
             permissions.suggest("bash", "cd x && npm test"), "bash(cd x && npm test)"
         )
         with self.assertRaisesRegex(
-            ValueError, "bash, edit, write, mcp, fetch or memory"
+            ValueError, "bash, edit, write, mcp, fetch, memory, custom or swarm"
         ):
             permissions.parse("read(x)")
 

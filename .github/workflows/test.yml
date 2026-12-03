@@ -35,9 +35,18 @@ jobs:
         with:
           node-version: "22"
       - name: Install locked development tools and extras
-        run: uv sync --locked --python 3.12 --extra sandbox --extra history --extra agent-sdk --extra encryption
+        run: uv sync --locked --python 3.12 --extra sandbox --extra history --extra agent-sdk --extra encryption --extra strands
       - name: Hooks (ruff, docstrings, ty)
         run: uv run --frozen prek run --all-files --show-diff-on-failure
+      - name: Prepare local target-runtime verification image
+        run: |
+          docker pull python:3.12-slim
+          python - <<'PY'
+          import os, subprocess
+          image = subprocess.check_output(["docker", "image", "inspect", "python:3.12-slim", "--format", "{{.Id}}"], text=True).strip()
+          with open(os.environ["GITHUB_ENV"], "a") as output:
+              output.write(f"WRENCODE_VERIFY_IMAGE={image}\nWRENCODE_REQUIRE_VERIFICATION=1\n")
+          PY
       - name: Tests including real Monty and PGlite
         run: uv run --frozen python -m unittest discover -s tests -t . -v
       - name: Build and verify distributions
@@ -45,3 +54,14 @@ jobs:
           uv build
           uv run --frozen twine check --strict dist/*
           uv run --frozen python scripts/check_distribution.py dist/*.whl
+
+  container:
+    name: installed agents container
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build the locked agents image
+        run: docker build --target agents -t wrencode:agents-test .
+      - name: Verify installed workers under container restrictions
+        run: python3 scripts/check_container.py wrencode:agents-test

@@ -1,6 +1,8 @@
 services:
   wrencode:
-    build: .
+    build:
+      context: .
+      target: ${WRENCODE_IMAGE_TARGET:-core}
     image: wrencode:local
     init: true
     user: "10001:10001"
@@ -27,6 +29,7 @@ services:
       OPENAI_COMPATIBLE_BASE_URL: ${OPENAI_COMPATIBLE_BASE_URL:-http://ollama:11434/v1}
       OPENAI_COMPATIBLE_API_KEY: ${OPENAI_COMPATIBLE_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_WORKSPACE_ID: ${ANTHROPIC_WORKSPACE_ID:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       TINKER_API_KEY: ${TINKER_API_KEY:-}

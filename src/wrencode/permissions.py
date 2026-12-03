@@ -11,6 +11,7 @@ where `*` matches anything and a trailing `:*` means "this prefix". Examples:
     write(.env)           that file
     mcp(github:*)         any tool of the MCP server named github
     fetch(docs.python.org/*)  any page on that host
+    custom(count_records)    an explicitly registered application function
 
 Deny rules win over allow rules, over "allow all for this session" and over
 --yes. Rules come from two files: user-wide `permissions.json` in the config
@@ -39,7 +40,7 @@ import pathlib
 import re
 from dataclasses import dataclass
 
-TOOLS = ("bash", "edit", "write", "mcp", "fetch", "memory")
+TOOLS = ("bash", "edit", "write", "mcp", "fetch", "memory", "custom", "swarm")
 PROJECT_FILE = pathlib.Path(".wrencode") / "permissions.json"
 _RULE = re.compile(r"^(?P<tool>[a-z]+)\((?P<pattern>.*)\)$", re.DOTALL)
 
