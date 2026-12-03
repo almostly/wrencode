@@ -116,8 +116,45 @@ class GateState:
         self.writes: set[str] = set()
         self.attempts = 0
         self.validator_attempts = 0
+        self.verification_history: list[dict[str, Any]] = []
         self.receipt: dict[str, Any] = {"passed": False}
         self.lock = threading.Lock()
+
+    def _verify(self, workspace: Path, phase: str) -> dict[str, Any]:
+        """Spend one shared attempt and retain the actual result while holding the lock."""
+        assert self.gate.verification is not None
+        self.attempts += 1
+        result = self.gate.verification.verify(workspace)
+        self.verification_history.append(
+            {"phase": phase, "attempt": self.attempts, "verification": result}
+        )
+        self.receipt.update(
+            passed=False,
+            verification_attempts=self.attempts,
+            verification_history=self.verification_history.copy(),
+        )
+        return result
+
+    def preview(self, workspace: Path) -> str:
+        """Verify before answering, reserving the last shared attempt for the final gate."""
+        with self.lock:
+            self.receipt["passed"] = False
+            verification = self.gate.verification
+            if verification is None:
+                return "error: no target-runtime verification configured"
+            if self.attempts >= verification.max_attempts - 1:
+                return "error: preview budget exhausted; remaining attempt reserved for final verification"
+            result = self._verify(workspace, "preview")
+            output = json.dumps(
+                {
+                    "phase": "preview",
+                    "attempt": self.attempts,
+                    "attempts_remaining": verification.max_attempts - self.attempts,
+                    "final_check_reserved": True,
+                    "verification": result,
+                }
+            )
+            return output if result["passed"] else "error: " + output
 
     def observe(
         self, name: str, args: dict[str, Any], result: str, agent: str = ""
@@ -199,6 +236,11 @@ class GateState:
                 "memory_writes": sorted(set(self.gate.memory_writes) - self.writes),
             }
             self.receipt = {"passed": False, "missing": missing}
+            if self.verification_history:
+                self.receipt.update(
+                    verification_attempts=self.attempts,
+                    verification_history=self.verification_history.copy(),
+                )
             if self.gate.answer_schema is not None:
                 from .custom_tools import validate
 
@@ -221,10 +263,8 @@ class GateState:
             if self.gate.verification:
                 if self.attempts >= self.gate.verification.max_attempts:
                     return "error: target verification attempt budget exhausted"
-                self.attempts += 1
-                result = self.gate.verification.verify(workspace)
+                result = self._verify(workspace, "final")
                 self.receipt["verification"] = result
-                self.receipt["verification_attempts"] = self.attempts
                 if not result["passed"]:
                     return (
                         "error: target-runtime verification failed: "

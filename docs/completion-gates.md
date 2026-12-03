@@ -172,3 +172,34 @@ malicious candidate may interfere with test machinery. Use external black-box
 checks or a separate evaluation service when resisting oracle tampering is part
 of the threat model. Container isolation also depends on the trusted daemon,
 image and host; it is not a claim of multi-tenant isolation for the worker itself.
+
+## Inspect verification before answering
+
+Explicitly add `"verify_artifact"` to `Agent.tools` to let a worker run its fixed
+verifier before composing an answer. The tool takes `{}`; model-supplied commands,
+images, checks and other configuration are rejected. It requires a configured
+`CompletionGate.verification` with `max_attempts >= 2`. The tool is absent by
+default and unavailable inside delegated `task` calls. Independently configured
+swarm members can opt in, with a fresh budget for each visit.
+
+Preview and final checks share the same `max_attempts` budget, including failures.
+Preview calls reserve the last attempt for the final gate: with three attempts,
+at most two previews can run. Calls are serialized and attempts are charged
+before execution. `respond` always checks the current artifact afresh, even after
+a successful preview. A preview never establishes final completion; after the
+shared budget is exhausted the worker cannot complete successfully. To require
+a successful preview, also include `"verify_artifact"` in `required_tools`.
+
+The tool result contains `phase="preview"`, the attempt number, remaining
+attempts, `final_check_reserved=true` and the actual `verification` receipt. A
+failed check returns the same JSON prefixed with `error:` and earns no tool
+completion credit. Normal tool trace limits apply. `AgentResult.completion`
+retains completed checks in `verification_history`, each with `phase`, `attempt`
+and `verification`, including failed trials. Its top-level `verification` remains
+the final acceptance check. Interrupted runs raise cancellation or timeout rather
+than returning a successful receipt.
+
+Applications should render verification claims from the returned completion
+receipt, checking its artifact hashes against the artifacts they use. Text or JSON
+written by the model is not a trusted receipt. A successful check establishes
+only the properties exercised by the configured verifier.

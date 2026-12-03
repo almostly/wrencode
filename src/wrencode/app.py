@@ -728,6 +728,27 @@ def task(args: dict[str, Any]) -> str:
     return output
 
 
+def _verification_tool_enabled() -> bool:
+    """Offer verification only to an explicitly enabled top-level worker."""
+    return bool(
+        _ALLOWED_TOOLS is not None
+        and "verify_artifact" in _ALLOWED_TOOLS
+        and _COMPLETION_GATE is not None
+        and _COMPLETION_GATE.gate.verification is not None
+        and not ui._subagent_depth()
+        and not ui._agent_tag()
+    )
+
+
+def verify_artifact(args: dict[str, Any]) -> str:
+    """Run the caller-fixed verifier directly so interruption cleans up Docker work."""
+    if not _verification_tool_enabled():
+        return "error: verify_artifact is not enabled for this worker"
+    if args:
+        return "error: verify_artifact accepts no arguments or model-supplied configuration"
+    return _COMPLETION_GATE.preview(workspace_root())
+
+
 RESPOND_DESCRIPTION = (
     "Give your final answer. Call this once, when the task is done, with arguments "
     "matching its schema; the answer is only accepted through this tool."
@@ -876,6 +897,16 @@ ToolFn = Callable[[dict[str, Any]], str]
 ToolEntry = tuple[str, dict[str, Any], ToolFn]
 
 TOOLS: dict[str, ToolEntry] = {
+    "verify_artifact": (
+        (
+            "Run the caller-fixed target-runtime checks on the current candidate snapshot. "
+            "No arguments. Returns an actual artifact/check/image-bound receipt, not final "
+            "completion. Preview and final checks share a bounded budget; the last attempt "
+            "is reserved for a fresh final check when respond is called."
+        ),
+        {"type": "object", "properties": {}, "additionalProperties": False},
+        verify_artifact,
+    ),
     "read": (
         "Read file with line numbers, or list directory",
         {"path": "string", "offset": "number?", "limit": "number?"},
@@ -1523,6 +1554,8 @@ def tool_specs() -> list[backends.ToolSpec]:
     """
     specs: list[backends.ToolSpec] = []
     for name, (desc, params, _) in TOOLS.items():
+        if name == "verify_artifact" and not _verification_tool_enabled():
+            continue
         if _ALLOWED_TOOLS is not None and name not in _ALLOWED_TOOLS:
             continue
         if params.get("type") == "object":  # a ready JSON Schema (MCP tools)
