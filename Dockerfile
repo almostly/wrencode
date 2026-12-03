@@ -7,11 +7,13 @@ COPY pyproject.toml uv.lock README.md CHANGELOG.md ./
 COPY src ./src
 RUN uv sync --locked --no-default-groups --no-editable --extra encryption
 
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+FROM build AS agent-build
+RUN uv sync --locked --no-default-groups --no-editable --extra encryption --extra strands --extra sandbox
+
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
 LABEL org.opencontainers.image.title="wrencode" \
       org.opencontainers.image.description="A portable coding agent harness" \
       org.opencontainers.image.source="https://github.com/almostly/wrencode"
-COPY --from=build /opt/venv /opt/venv
 RUN groupadd --gid 10001 wren \
     && useradd --uid 10001 --gid 10001 --create-home wren \
     && mkdir -p /workspace /state/config \
@@ -25,3 +27,11 @@ USER 10001:10001
 WORKDIR /workspace
 ENTRYPOINT ["wrencode"]
 CMD ["--help"]
+
+# Opt in to registered tools, Strands coordination and the Monty sandbox.
+FROM runtime AS agents
+COPY --from=agent-build /opt/venv /opt/venv
+
+# Keep the default image small and dependency-light.
+FROM runtime AS core
+COPY --from=build /opt/venv /opt/venv

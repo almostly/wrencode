@@ -24,7 +24,9 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from . import ui
+from . import __version__, ui
+from .budgets import CallBudget
+from .sampling import Sampling
 from .transport import open_url
 from .ui import DIM, RED, RESET, YELLOW
 
@@ -233,6 +235,7 @@ OPENAI_MODELS_CACHE = CONFIG_DIR / "openai_models.json"
 NANOGPT_MODELS_CACHE = CONFIG_DIR / "nanogpt_models.json"
 
 # Populated by apply_backend() once configuration is resolved (see resolve_configuration).
+CALL_BUDGET: CallBudget | None = None
 BACKEND: str = ""
 MODEL: str = ""
 API_KEY: str = ""
@@ -543,7 +546,10 @@ def _anthropic_headers(*, api_key: str = "", workspace_id: str = "") -> dict[str
 
 def _openai_headers() -> dict[str, str]:
     """Build JSON and bearer-token headers for OpenAI-compatible requests."""
-    return {"Content-Type": "application/json", "Authorization": f"Bearer {API_KEY}"}
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {API_KEY}"}
+    if BACKEND == "tinker":
+        headers["User-Agent"] = f"wrencode/{__version__}"
+    return headers
 
 
 def _is_truncated(data: dict[str, Any]) -> bool:
@@ -1114,6 +1120,10 @@ def _log_usage_debug(data: dict[str, Any]) -> None:
         )
 
 
+class NativeToolArgumentsError(ValueError):
+    """Reject an entire native tool batch before any call can be executed."""
+
+
 def _parse_native_response(data: dict[str, Any]) -> tuple[str, list[ToolCall]]:
     """Parse a native (Anthropic / Bedrock Converse / OpenAI) response into text + tool calls."""
     _warn_if_truncated(data)
@@ -1158,7 +1168,7 @@ def _parse_native_response(data: dict[str, Any]) -> tuple[str, list[ToolCall]]:
             ):
                 raise ValueError("invalid tool call")
         except (KeyError, TypeError, ValueError):
-            raise ValueError(
+            raise NativeToolArgumentsError(
                 "Provider returned malformed native tool arguments; no tools from this response were executed"
             ) from None
         calls.append(ToolCall(call_id, name, arguments))
@@ -1913,6 +1923,7 @@ def get_response(
     tools: list[ToolSpec] | None = None,
     on_text: Callable[[str], None] | None = None,
     on_block: Callable[[dict[str, Any]], None] | None = None,
+    sampling: Sampling | None = None,
 ) -> str:
     """Generate a response from the configured backend given the message history.
 
@@ -1922,6 +1933,15 @@ def get_response(
     piece of reply text is passed to it as it arrives, and the reply is still
     returned whole afterwards, in the same shape as an unstreamed one.
     """
+    sampling = sampling or Sampling()
+    sampling.validate_backend(BACKEND)
+    temperature = 0.3 if sampling.temperature is None else sampling.temperature
+    default_tokens = (
+        CLAUDE_MAX_TOKENS if BACKEND in ANTHROPIC_FORMAT_BACKENDS else MAX_TOKENS
+    )
+    max_tokens = sampling.max_tokens or default_tokens
+    if CALL_BUDGET is not None:
+        max_tokens = CALL_BUDGET.reserve(max_tokens)
     flat = [
         {"role": m["role"], "content": flatten_content(m["content"])} for m in messages
     ]
@@ -1936,8 +1956,8 @@ def get_response(
                     {"role": "system", "content": system_prompt},
                     *_to_openai_messages(messages),
                 ],
-                "max_tokens": MAX_TOKENS,
-                "temperature": 0.3,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
                 "tools": _build_tool_schemas("openai", tools or []),
                 "tool_choice": "auto",
             },
@@ -1951,8 +1971,8 @@ def get_response(
             {
                 "model": MODEL,
                 "messages": [{"role": "system", "content": system_prompt}, *flat],
-                "max_tokens": MAX_TOKENS,
-                "temperature": 0.3,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
             },
             on_text,
         )
@@ -1965,7 +1985,7 @@ def get_response(
         body: dict[str, Any] = {
             "messages": [_to_converse_message(m) for m in messages],
             "system": [{"text": system_prompt}],
-            "inferenceConfig": {"maxTokens": MAX_TOKENS, "temperature": 0.3},
+            "inferenceConfig": {"maxTokens": max_tokens, "temperature": temperature},
         }
         if defs:
             body["toolConfig"] = {"tools": defs}
@@ -1999,11 +2019,13 @@ def get_response(
                 }
             ],
             "messages": messages,
-            "max_tokens": CLAUDE_MAX_TOKENS,
+            "max_tokens": max_tokens,
             "tools": defs,
             "cache_control": {"type": "ephemeral"},
             **_claude_output_config(),
         }
+        if sampling.temperature is not None:
+            payload["temperature"] = sampling.temperature
         if on_text is not None and STREAM:
             data = _stream_anthropic(
                 _http_stream(
@@ -2024,7 +2046,12 @@ def get_response(
                 "model": MODEL,
                 "system": system_prompt,
                 "messages": flat,
-                "max_tokens": MAX_TOKENS,
+                "max_tokens": max_tokens,
+                **(
+                    {"temperature": sampling.temperature}
+                    if sampling.temperature is not None
+                    else {}
+                ),
             },
             _anthropic_headers(),
         )
@@ -2039,7 +2066,7 @@ def get_response(
     for m in messages:
         if c := flatten_content(m["content"]):
             chat.append({"role": m["role"], "content": c})
-    return _generate_local(chat, mlx_state, MAX_TOKENS)
+    return _generate_local(chat, mlx_state, max_tokens, temperature)
 
 
 def _generate_local(
@@ -2059,7 +2086,9 @@ def _generate_local(
             chat, add_generation_prompt=True, return_tensors="pt", return_dict=True
         ).to(model.device)
         sampling = (
-            {"do_sample": True, "temperature": temperature} if temperature > 0 else {}
+            {"do_sample": True, "temperature": temperature}
+            if temperature > 0
+            else {"do_sample": False}
         )
         with torch.no_grad():
             out_ids = model.generate(**inputs, max_new_tokens=max_tokens, **sampling)
@@ -2117,6 +2146,8 @@ def complete(
         max_tokens = (
             CLAUDE_MAX_TOKENS if BACKEND in ANTHROPIC_FORMAT_BACKENDS else MAX_TOKENS
         )
+    if CALL_BUDGET is not None:
+        max_tokens = CALL_BUDGET.reserve(max_tokens)
     if BACKEND == "bedrock":
         cmsgs: list[dict[str, Any]] = [
             {"role": "user", "content": [{"text": user_text}]}

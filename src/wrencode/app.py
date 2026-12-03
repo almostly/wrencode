@@ -112,10 +112,10 @@ _SOURCE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _TRUSTED_ENV = (
     _SOURCE_ROOT / ".env" if (_SOURCE_ROOT / "pyproject.toml").is_file() else None
 )
-if _TRUSTED_ENV is not None:
+if _TRUSTED_ENV is not None and os.environ.get("WRENCODE_NO_DOTENV") != "1":
     load_dotenv(str(_TRUSTED_ENV), trusted=True)
 _PROJECT_ENV = pathlib.Path(os.getcwd()).resolve() / ".env"
-if _PROJECT_ENV != _TRUSTED_ENV:
+if _PROJECT_ENV != _TRUSTED_ENV and os.environ.get("WRENCODE_NO_DOTENV") != "1":
     _DOTENV_IGNORED = load_dotenv(str(_PROJECT_ENV), trusted=False)
 
 # The other modules read environment defaults at import, so they come after .env.
@@ -134,12 +134,19 @@ from . import (
     web,
 )
 from . import sdk as agent_sdk
+from .sampling import Sampling
+from .tracing import ToolTrace
 from .ui import BOLD, BRIGHT_CYAN, CYAN, DIM, GREEN, RED, RESET, YELLOW
 
 # -----------------------------------------------------------------------------------------------
 # Version, limits and per-run state
 # -----------------------------------------------------------------------------------------------
 WRENCODE_VERSION = __version__
+_SAMPLING: Sampling | None = None
+_ALLOWED_TOOLS: frozenset[str] | None = None
+_TRACE: ToolTrace | None = None
+_COMPLETION_GATE: Any = None
+_INSTRUCTIONS: str | None = None
 # Project instruction files, in preference order per directory (see find_agents_files).
 AGENTS_FILES = ("AGENTS.md", "CLAUDE.md")
 MAX_AGENTS_MD_CHARS = 32_000
@@ -583,11 +590,24 @@ def get_response_cancellable(
     on_block: Callable[[dict[str, Any]], None] | None = None,
 ) -> str:
     """Run get_response in a worker thread so Escape can interrupt blocking calls."""
+    options: dict[str, Any] = {"sampling": _SAMPLING} if _SAMPLING is not None else {}
     if ui._agent_tag():  # a parallel subagent: the batch owner watches for Escape
         ui.check_cancelled()
-        return backends.get_response(messages, system_prompt, mlx_state, tool_specs())
+        return backends.get_response(
+            messages,
+            system_prompt,
+            mlx_state,
+            tool_specs(),
+            **options,
+        )
     if not sys.stdin.isatty():
-        return backends.get_response(messages, system_prompt, mlx_state, tool_specs())
+        return backends.get_response(
+            messages,
+            system_prompt,
+            mlx_state,
+            tool_specs(),
+            **options,
+        )
 
     result: list[str] = []
     error: list[BaseException] = []
@@ -597,7 +617,13 @@ def get_response_cancellable(
         try:
             result.append(
                 backends.get_response(
-                    messages, system_prompt, mlx_state, tool_specs(), on_text, on_block
+                    messages,
+                    system_prompt,
+                    mlx_state,
+                    tool_specs(),
+                    on_text,
+                    on_block,
+                    **options,
                 )
             )
         except BaseException as exc:  # propagate to caller
@@ -643,18 +669,33 @@ def bash(args: dict[str, Any]) -> str:
     t = threading.Thread(target=reader, daemon=True)
     t.start()
     deadline = time.monotonic() + BASH_TIMEOUT
-    while proc.poll() is None:
-        if time.monotonic() > deadline:
-            processes.kill_process_tree(proc)
-            output_lines.append(f"\n(timed out after {BASH_TIMEOUT}s)\n")
-            break
-        time.sleep(0.05)
-    t.join(timeout=2.0)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=2.0)
+    timed_out = False
+    try:
+        while proc.poll() is None:
+            ui.check_cancelled()
+            if time.monotonic() > deadline:
+                processes.kill_process_tree(proc)
+                timed_out = True
+                break
+            time.sleep(0.05)
+        t.join(timeout=2.0)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2.0)
+    except BaseException:
+        processes.kill_process_tree(proc)
+        proc.wait()
+        t.join(timeout=2.0)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        raise
     if proc.stdout is not None:
         proc.stdout.close()
-    return "".join(output_lines).strip() or "(empty)"
+    output = "".join(output_lines).strip() or "(empty)"
+    if timed_out:
+        return f"error: command timed out after {BASH_TIMEOUT}s\n{output}"
+    if proc.returncode != 0:
+        return f"error: command exited with status {proc.returncode}\n{output}"
+    return output
 
 
 def task(args: dict[str, Any]) -> str:
@@ -673,14 +714,18 @@ def task(args: dict[str, Any]) -> str:
     print(f"{CYAN}↳ subagent:{RESET}{DIM} {prompt[:70]}{RESET}")
     sub: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
     try:
-        run_agent_turn(sub, build_system_prompt(), _MLX_STATE, max_iters=12)
+        reason = run_agent_turn(sub, build_system_prompt(), _MLX_STATE, max_iters=12)
     finally:
         ui._AGENT_LOCAL.depth = depth
     texts = [
         backends.flatten_content(m["content"]) for m in sub if m["role"] == "assistant"
     ]
     print(f"{CYAN}↳ subagent done{RESET}")
-    return (texts[-1] if texts else "") or "(subagent produced no text output)"
+    output = (texts[-1] if texts else "") or "(subagent produced no text output)"
+    if reason != "done":
+        prefix = "cancelled:" if reason == "cancelled" else "error:"
+        return f"{prefix} subagent stopped: {reason}\n{output}"
+    return output
 
 
 RESPOND_DESCRIPTION = (
@@ -722,6 +767,10 @@ def respond(args: dict[str, Any]) -> str:
     if errors:
         listed = "\n".join(f"- {e}" for e in errors[:20])
         return f"error: the answer doesn't match the schema:\n{listed}\nFix these and call respond again."
+    if _COMPLETION_GATE is not None and (
+        rejection := _COMPLETION_GATE.check(workspace_root(), args)
+    ):
+        return rejection
     _STRUCTURED_RESULT[:] = [
         args if _OUTPUT_SCHEMA.get("type") == "object" else args["value"]
     ]
@@ -1229,15 +1278,40 @@ def print_tool_result(result: str, name: str = "") -> None:
 
 
 def run_tool(name: str, args: dict[str, Any]) -> str:
+    """Apply the run's tool allowlist and record an optional structured observation."""
+    started = time.monotonic()
+    if (
+        _ALLOWED_TOOLS is not None
+        and name not in _ALLOWED_TOOLS
+        and name != RESPOND_TOOL
+    ):
+        result = "error: tool disabled by this run's allowlist"
+    else:
+        result = _execute_tool(name, args)
+    if _TRACE is not None:
+        _TRACE.record(name, args, result, started, ui._agent_tag())
+    if _COMPLETION_GATE is not None and not ui._subagent_depth():
+        _COMPLETION_GATE.observe(
+            name, normalize_tool_args(name, args), result, ui._agent_tag()
+        )
+    return result
+
+
+def _execute_tool(name: str, args: dict[str, Any]) -> str:
     """Execute a named tool with args, truncating output if it exceeds MAX_OUT."""
     if name == RESPOND_TOOL:
         return respond(args)
     try:
         result = TOOLS[name][2](normalize_tool_args(name, args))
         if len(result) > MAX_OUT:
+            # Failure markers are execution status, not disposable tool output.
+            prefix = next(
+                (p for p in ("error:", "cancelled:") if result.startswith(p)), ""
+            )
+            limit = max(MAX_OUT, len(prefix))
             result = (
-                result[:MAX_OUT]
-                + f"\n... [truncated {len(result) - MAX_OUT} chars; raise MAX_TOOL_OUTPUT_CHARS]"
+                result[:limit]
+                + f"\n... [truncated {len(result) - limit} chars; raise MAX_TOOL_OUTPUT_CHARS]"
             )
         return result
     except Exception as e:  # any tool failure is reported to the model
@@ -1449,6 +1523,8 @@ def tool_specs() -> list[backends.ToolSpec]:
     """
     specs: list[backends.ToolSpec] = []
     for name, (desc, params, _) in TOOLS.items():
+        if _ALLOWED_TOOLS is not None and name not in _ALLOWED_TOOLS:
+            continue
         if params.get("type") == "object":  # a ready JSON Schema (MCP tools)
             specs.append((name, desc, params))
             continue
@@ -1744,6 +1820,8 @@ def agents_md_context() -> str:
 
 def build_system_prompt() -> str:
     """Build the system prompt with workspace context and tool definitions."""
+    if _INSTRUCTIONS is not None:
+        return _INSTRUCTIONS
     ws = workspace_root()
     path_rule = (
         "Paths are not restricted to the workspace."
@@ -1925,7 +2003,24 @@ def run_agent_turn(
                     printer.close()
                 raise
             retried_overflow = False
-            display_text, tool_calls, raw_data = _parse_response(response_text)
+            try:
+                display_text, tool_calls, raw_data = _parse_response(response_text)
+            except backends.NativeToolArgumentsError:
+                if printer is not None:
+                    printer.close()
+                # Drop the whole batch: no partial execution or invalid tool history.
+                garbled_nudges += 1
+                if garbled_nudges > MAX_TRUNCATION_RETRIES:
+                    return "malformed_tool_call"
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": GARBLED_NUDGE.format(
+                            why="invalid native tool-call arguments"
+                        ),
+                    }
+                )
+                continue
             if printer is not None and printer.started:
                 printer.close()  # already on screen as it streamed
             else:
@@ -2007,8 +2102,19 @@ def run_agent_turn(
                         "error: call respond alone after reviewing the other tools' "
                         "results. An answer in the same batch would be speculative."
                     )
+                    if _TRACE is not None:
+                        _TRACE.record(
+                            tc.name, tc.input, result, time.monotonic(), ui._agent_tag()
+                        )
                 elif i in parallel:
                     result = parallel[i]
+                    if _COMPLETION_GATE is not None and not ui._subagent_depth():
+                        _COMPLETION_GATE.observe(
+                            tc.name,
+                            normalize_tool_args(tc.name, tc.input),
+                            result,
+                            ui._agent_tag(),
+                        )
                 else:
                     print_tool_action(tc.name, tc.input)
                     # A tool that outlasts a moment (a search, a command, a page)
@@ -2320,6 +2426,14 @@ def run_headless(
     max_turns: int = 0,
     schema: dict[str, Any] | None = None,
     verify: str = "",
+    *,
+    sampling: Sampling | None = None,
+    allowed_tools: tuple[str, ...] | None = None,
+    instructions: str | None = None,
+    trace: str = "off",
+    extensions: bool = True,
+    api_base: str = "",
+    completion_gate: Any = None,
 ) -> int:
     """Run one prompt without the interactive UI and return the exit code (wrencode -p).
 
@@ -2327,13 +2441,24 @@ def run_headless(
     object with --output-format json. Saved history is neither loaded nor saved.
     Without --yes, writes and shell commands are declined rather than prompted.
     With a schema (--json-schema), the answer is a validated JSON value instead.
+    Sampling overrides apply to agent calls, not compaction helpers. Optional
+    traces record completed tools; content mode can contain sensitive data.
+    This function owns process-global state; use api.Agent for concurrent runs.
     With verify (--verify), that command must pass once the agent says it's done;
     on failure its output goes back to the agent, up to VERIFY_ATTEMPTS times.
     """
-    global _MLX_STATE, _OUTPUT_SCHEMA
+    global _MLX_STATE, _OUTPUT_SCHEMA, _SAMPLING, _ALLOWED_TOOLS, _TRACE, _INSTRUCTIONS
+    global _COMPLETION_GATE
+    recorder = ToolTrace(trace)
+    if completion_gate is not None and schema is None:
+        raise ValueError("completion gates require a structured respond schema")
+    previous = (_SAMPLING, _ALLOWED_TOOLS, _TRACE, _INSTRUCTIONS, _COMPLETION_GATE)
+    _COMPLETION_GATE = completion_gate
+    _SAMPLING = sampling
+    _INSTRUCTIONS = instructions
+    _ALLOWED_TOOLS = None if allowed_tools is None else frozenset(allowed_tools)
+    _TRACE = recorder if trace != "off" else None
     ui.HEADLESS = True
-    _setup_permissions(interactive=False)
-    _setup_mcp(interactive=False)
     _OUTPUT_SCHEMA = schema
     _STRUCTURED_RESULT.clear()
     messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
@@ -2344,12 +2469,36 @@ def run_headless(
     cost_usd = 0.0
     with contextlib.redirect_stdout(sys.stderr):
         try:
+            _setup_permissions(interactive=False)
+            if extensions:
+                _setup_mcp(interactive=False)
             _warn_dotenv_ignored()
             configure.resolve_configuration()
-            _setup_memory()
+            if api_base:
+                from .transport import validate_endpoint
+
+                validate_endpoint(api_base)
+                backends.API_BASE = api_base
+            if extensions:
+                _setup_memory()
             _MLX_STATE = backends.load_model()
             system_prompt = build_system_prompt()
+            if sampling is not None:
+                sampling.validate_backend(backends.BACKEND)
             if backends.BACKEND == backends.AGENT_SDK_BACKEND:
+                if (
+                    sampling is not None
+                    or allowed_tools is not None
+                    or instructions is not None
+                    or trace != "off"
+                    or completion_gate is not None
+                    or not extensions
+                    or api_base
+                ):
+                    raise ValueError(
+                        "sampling, tool profiles and traces aren't supported on the "
+                        "claude-agent-sdk backend"
+                    )
                 if schema is not None:
                     raise ValueError(
                         "--json-schema isn't supported on the claude-agent-sdk backend"
@@ -2401,6 +2550,9 @@ def run_headless(
             error = str(err)
             ui.print_error(error)
         finally:
+            _SAMPLING, _ALLOWED_TOOLS, _TRACE, _INSTRUCTIONS, _COMPLETION_GATE = (
+                previous
+            )
             if sdk is not None:
                 sdk.close()
     texts = [
@@ -2421,6 +2573,13 @@ def run_headless(
             "backend": backends.BACKEND,
             "model": backends.MODEL,
         }
+        if backends.CALL_BUDGET is not None:
+            out["model_calls_started"] = backends.CALL_BUDGET.started
+        if completion_gate is not None:
+            out["completion"] = completion_gate.receipt
+        if trace != "off":
+            out["tool_trace"] = recorder.events
+            out["trace_dropped"] = recorder.dropped
         if backends.USAGE.session_calls:
             out["usage"] = backends.USAGE.as_dict()
             if "cost_usd" in out["usage"]:
@@ -2879,6 +3038,9 @@ def print_help() -> None:
     print("                     (PROMPT '-' or omitted with piped stdin reads stdin)")
     print("--output-format F    with -p: text (default) or json")
     print("--max-turns N        with -p: cap tool-calling rounds")
+    print("--temperature T      with -p: sampling temperature override")
+    print("--max-output-tokens N with -p: output-token budget per model call")
+    print("--trace MODE         with -p --output-format json: off, metadata or content")
     print(
         "--json-schema S      with -p: answer as JSON matching schema S (file or inline)"
     )
@@ -2977,7 +3139,35 @@ def main() -> None:
                 print(f"{RED}--json-schema must be a JSON object (a schema).{RESET}")
                 raise SystemExit(2)
         verify = _arg_value(args, "--verify") or ""
-        raise SystemExit(run_headless(prompt, fmt, int(turns), schema, verify))
+        options: dict[str, Any] = {}
+        temperature = _arg_value(args, "--temperature")
+        tokens = _arg_value(args, "--max-output-tokens")
+        trace = _arg_value(args, "--trace")
+        try:
+            for flag, value in (
+                ("--temperature", temperature),
+                ("--max-output-tokens", tokens),
+                ("--trace", trace),
+            ):
+                if flag in args and value is None:
+                    raise ValueError(f"{flag} requires a value")
+            if temperature is not None or tokens is not None:
+                options["sampling"] = Sampling(
+                    temperature=None if temperature is None else float(temperature),
+                    max_tokens=None if tokens is None else int(tokens),
+                )
+            if trace is not None:
+                if trace not in {"off", "metadata", "content"}:
+                    raise ValueError("trace must be off, metadata or content")
+                if trace != "off" and fmt != "json":
+                    raise ValueError("--trace requires --output-format json")
+                options["trace"] = trace
+        except ValueError as err:
+            print(f"{RED}{err}{RESET}", file=sys.stderr)
+            raise SystemExit(2) from err
+        raise SystemExit(
+            run_headless(prompt, fmt, int(turns), schema, verify, **options)
+        )
 
     _warn_dotenv_ignored()
     _setup_theme()
