@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/wrencode.svg" width="440" alt="wrencode — your model, your tools, your rules" />
+  <img src="assets/wrencode.png" width="440" alt="wrencode" />
 </p>
 
 <p align="center">
