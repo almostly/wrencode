@@ -77,7 +77,7 @@ path = "src/wrencode/__init__.py"
 packages = ["src/wrencode"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/wrencode", "tests", "docs", "scripts", "install.sh", "README.md", "CHANGELOG.md", "examples/record_tools.py"]
+include = ["src/wrencode", "tests", "docs", "skills", "assets", "scripts", "install.sh", "README.md", "CHANGELOG.md", "examples/record_tools.py"]
 
 [tool.commitizen]
 # Message format: `Area(<+|~|->): description`, where the symbol is what the change
