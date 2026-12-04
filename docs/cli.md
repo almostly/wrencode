@@ -1,0 +1,551 @@
+# CLI reference
+
+[Back to the README](../README.md)
+
+[Backends](#backends) · [Tools](#tools) · [Project instructions (AGENTS.md)](#project-instructions-agentsmd) · [Headless mode](#headless-mode) · [Permission rules](#permission-rules) · [Web access](#web-access) · [MCP servers](#mcp-servers) · [Context management](#context-management) · [Shared memory and persisted messages](#shared-memory-and-persisted-messages) · [Token usage and spend](#token-usage-and-spend) · [Synthesize](#synthesize) · [Slash Commands](#slash-commands) · [In the terminal](#in-the-terminal)
+
+## Backends
+
+On first run WrenCode asks you to pick a backend and saves the choice to
+`~/.wrencode/config.json`. Run `wrencode --configure` any time to change it.
+Set `BACKEND` (and the matching API key) in the environment to override the
+saved choice, e.g. for CI.
+
+|Backend       |Description                             |Availability          |
+|--------------|----------------------------------------|----------------------|
+|`anthropic`   |Claude via Anthropic API                |binary + source       |
+|`claude-agent-sdk`|Claude Code's agent loop and tools via the Claude Agent SDK|source install, Python 3.10+|
+|`openai`      |GPT models via OpenAI API               |binary + source       |
+|`openrouter`  |Any model via OpenRouter                |binary + source       |
+|`tinker`      |Direct Tinker model/checkpoint inference |binary + source       |
+|`nanogpt`     |Any model via NanoGPT                   |binary + source       |
+|`ollama`      |Local models via a running `ollama serve`|binary + source     |
+|`openai-compatible`|vLLM, llama.cpp, Hugging Face, any OpenAI-compatible server|binary + source|
+|`bedrock`     |Any model via AWS Bedrock Converse (AWS credentials)|binary + source|
+|`local`       |Local proxy via Anthropic-compatible API|binary + source       |
+|`transformers`|HuggingFace Transformers (CPU/MPS/GPU)  |source install only   |
+|`mlx`         |Apple Silicon via MLX                   |source install, macOS |
+
+OpenRouter and Ollama use native tool calls by default, as do the OpenAI and
+OpenAI-compatible backends. For a text-only OpenRouter or Ollama model that does
+not support tool schemas, set `WRENCODE_NATIVE_TOOLS=0` to use the legacy XML
+protocol. Native tool support is preferred for structured results and cooperating
+agents.
+
+For direct Tinker inference, use its own key and model ID:
+
+```bash
+export BACKEND=tinker
+export MODEL=thinkingmachines/Inkling-2-Mini
+# Set TINKER_API_KEY through your secret manager or shell.
+wrencode -p 'Summarize this workspace'
+```
+
+This calls Tinker directly, with native tools and streaming. `MAX_TOKENS` maps to
+Tinker's `max_completion_tokens`, including one-shot summaries. Optional
+`TINKER_REASONING_EFFORT=low` controls model effort. Structured answers use
+wrencode's validated `respond` tool; Tinker does not enforce JSON Schema output.
+See the [chat API](https://tinker-docs.thinkingmachines.ai/inference/openai/chat-completions/).
+
+The default endpoint is Tinker's sampling service. For approved production access,
+set `TINKER_BASE_URL=https://inference.thinkingmachines.dev/prod/oai/api/v1` and
+supply the corresponding inference model ID. Checkpoint paths are accepted as
+custom model IDs. See [Tinker endpoint and model formats](https://tinker-docs.thinkingmachines.ai/inference/openai/overview/).
+Credentials use verified transport; configure endpoint overrides only for trusted
+services. The model picker has fallback IDs; authentication is checked on the
+first inference request, without a speculative billable verification call.
+
+The standalone binary does not bundle the heavy ML stack, so the local-weights
+backends (`mlx`, `transformers`) are only offered when running from source.
+
+The default local models are
+[`deburky/gpt-oss-claude-code`](https://huggingface.co/deburky/gpt-oss-claude-code)
+(transformers) and
+[`deburky/gpt-oss-claude-mlx`](https://huggingface.co/deburky/gpt-oss-claude-mlx)
+(MLX) — override either with `MODEL=...`.
+
+### Claude Agent SDK
+
+The `claude-agent-sdk` backend hands each prompt to the
+[Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), which
+runs Claude Code's own agent loop, tools and subagents. WrenCode shows the
+stream, asks before edits and commands, and prints the cost of each turn.
+Install the extra, then pick the backend in `/configure`:
+
+```bash
+pip install 'wrencode[agent-sdk]'   # or: pip install claude-agent-sdk
+```
+
+It authenticates with `ANTHROPIC_API_KEY` and uses API billing. Subscription
+logins are not used by this backend. Multi-workspace keys need
+`ANTHROPIC_WORKSPACE_ID`. The conversation resumes per project across restarts;
+`/clear` starts a new one. Your `~/.claude` hooks, plugins and MCP servers are
+not loaded; project instructions come from `AGENTS.md` / `CLAUDE.md`.
+
+To run several prompts in parallel, each as its own agent with a fresh
+context, see [`examples/agent_sdk_swarm.py`](../examples/agent_sdk_swarm.py). It prints every answer and the
+total cost.
+
+### OpenAI-compatible servers
+
+`openai-compatible` talks to any server that implements OpenAI chat completions,
+using native tool calls. Point it at the server with `OPENAI_COMPATIBLE_BASE_URL`
+(default `http://localhost:8000/v1`). If the server serves exactly one model,
+WrenCode uses it; otherwise set `MODEL`.
+
+```bash
+# vLLM (tool calling needs these flags; pick the parser for your model)
+vllm serve Qwen/Qwen2.5-Coder-7B-Instruct --enable-auto-tool-choice --tool-call-parser hermes
+BACKEND=openai-compatible wrencode
+
+# llama.cpp (--jinja enables tool calling)
+llama-server -m qwen2.5-coder-7b-instruct-q4_k_m.gguf --jinja --port 8080
+BACKEND=openai-compatible OPENAI_COMPATIBLE_BASE_URL=http://localhost:8080/v1 wrencode
+
+# Hugging Face Inference Providers
+BACKEND=openai-compatible OPENAI_COMPATIBLE_BASE_URL=https://router.huggingface.co/v1 \
+  OPENAI_COMPATIBLE_API_KEY=$HF_TOKEN MODEL=Qwen/Qwen2.5-Coder-32B-Instruct wrencode
+```
+
+## Tools
+
+The CLI offers these built-in tools:
+
+- **read** - read a file with line numbers, or list a directory
+- **write** - write content to a file
+- **edit** - replace a unique string in a file. If the text only matches with
+  its indentation shifted by a consistent amount (a common slip when quoting a
+  method), the edit is applied with the replacement shifted to match; otherwise
+  the error shows the closest lines in the file
+- **glob** - find files by pattern, sorted by modification time
+- **grep** - search files for a regex pattern using `rg` when available, falling back to `grep`
+- **bash** - run a shell command with timeout and streaming output
+- **fetch** - read a web page or URL as text, with approval (see Web access)
+- **task** - delegate a self-contained subtask to a fresh subagent (its own context, same tools) that returns only its final result
+- **python** - run a snippet of Python in a sandbox, with `pydantic-monty` installed (see below)
+
+Built-in file tools resolve paths within the workspace by default. This is not an OS sandbox for shell commands.
+
+### Subagents
+
+The `task` tool runs a nested agent loop on a fresh message history, so the
+parent's context only grows by the returned summary — useful for context-heavy
+subtasks.
+
+Task calls made in the same reply run in parallel, up to
+`WRENCODE_MAX_PARALLEL_SUBAGENTS` at a time (default 4), on every backend
+except the in-process `mlx` and `transformers` ones. Ask for it in the prompt,
+for example "analyze each file in docs/ with its own subagent, in parallel".
+Each subagent's output is tagged `[1]`, `[2]`, and so on; approval prompts
+take turns and pause the other agents' output until you answer. Escape stops
+the whole batch. Recursion is capped by `WRENCODE_MAX_SUBAGENT_DEPTH` (default 2), and
+each subagent round is bounded. For autonomous subagent runs, enable
+`--yes` / `WRENCODE_AUTO_APPROVE` so sub-tool calls don't block on confirmation.
+
+### Python sandbox
+
+With [pydantic-monty](https://github.com/pydantic/monty) installed, the agent gets
+the optional `python` tool. It runs a snippet of model-written code in Monty, a
+Python interpreter built as a sandbox: each call is a fresh interpreter with no
+network, no shell, no environment variables, and a read-only view of the
+workspace at `/workspace`, which is also the working directory, so
+`open("foo.py")` works. wrencode's `read(path)`, `glob(pat)` and `grep(pat)` are
+callable inside the snippet. Printed output and the value of a trailing
+expression come back to the model; an exception comes back as its traceback.
+Since the snippet can't change anything, it runs without an approval prompt;
+changes still go through `write` and `edit`.
+
+```bash
+pip install 'wrencode[sandbox]'   # or: pip install pydantic-monty
+```
+
+Monty runs a subset of Python: no class inheritance, generators or third-party
+packages, and a curated standard library (`json`, `re`, `math`, `datetime`,
+`pathlib`, ...). `WRENCODE_SANDBOX_TIMEOUT` (default 30 seconds) and
+`WRENCODE_SANDBOX_MEMORY_MB` (default 256) bound each run. The standalone binary
+doesn't bundle Monty, so the tool is a source-install feature.
+
+## Project instructions (AGENTS.md)
+
+WrenCode reads [`AGENTS.md`](https://agents.md) files and adds them to the
+system prompt, so conventions you've written for other agents apply here too.
+It looks in `~/.wrencode/`, then in every directory from the git root down to
+the workspace (outside a git repo, only the workspace). A directory without an
+`AGENTS.md` falls back to `CLAUDE.md`. Files closer to the workspace come later
+and take precedence. The total is capped at 32,000 characters, and the files
+loaded are listed at startup.
+
+## Headless mode
+
+`-p` / `--print` runs a single prompt without the interactive UI, for scripts,
+CI, and evals:
+
+```bash
+wrencode -p "Why is test_parse failing?"
+git diff | wrencode -p "Review this diff"             # prompt from stdin
+wrencode --yes -p "Fix the lint errors" --max-turns 20
+wrencode -p "List the TODOs" --output-format json | jq -r .result
+wrencode --yes -p "Make the tests pass" --verify "python3 -m unittest -q"
+```
+
+- stdout carries only the final answer (or one JSON object with
+  `--output-format json`: `result`, `is_error`, `stop_reason`, `num_turns`,
+  `backend`, `model`); progress and tool output go to stderr.
+- Each run starts from a fresh history and doesn't touch the saved one.
+- Without `--yes`, writes and shell commands are declined (the model is told
+  why) instead of waiting for approval. Read-only tools always work.
+- The exit code is `0` when the agent finishes, `1` if it errors, hits
+  `--max-turns`, or stops on repeated tool errors, and `2` for bad arguments.
+- `--verify CMD` checks the agent's claim of being done: WrenCode runs `CMD`
+  in the workspace when the agent finishes, and if it fails, sends the output
+  back and lets the agent continue (up to 3 attempts in all). The result says
+  `verified: true/false`, and a final failure exits `1` with
+  `stop_reason: "verify_failed"`. `--max-turns` applies to each attempt.
+
+### Structured output
+
+`--json-schema` makes the answer a JSON value that matches a schema, given as
+a file or inline:
+
+```bash
+wrencode -p "Review this repo for bugs" --json-schema bugs.schema.json
+wrencode -p "Is the build green?" --json-schema '{"type": "object", "properties": {"green": {"type": "boolean"}}, "required": ["green"]}'
+```
+
+The agent gets a `respond` tool whose arguments are your schema, and the run
+ends when it calls `respond` with a valid answer. If the answer doesn't match,
+the validation errors go back to the model so it can fix them; if it never
+calls `respond`, the run fails with `stop_reason: "no_structured_output"`.
+stdout is the JSON value (or, with `--output-format json`, the usual object
+with a `structured_output` field). Validation is built in and covers the
+common keywords: `type`, `enum`, `const`, `properties`, `required`,
+`additionalProperties`, `items`, length and numeric bounds, `pattern`, and
+`anyOf`/`oneOf`/`allOf`.
+
+## Permission rules
+
+Rules decide what runs without asking and what never runs. A rule is
+`tool(pattern)`: the tool is `bash`, `edit`, `write`, `mcp` or `fetch`; the
+pattern is matched against the command, the workspace-relative path, the
+`server:tool` or the URL's host and path, `*` matches anything and a trailing
+`:*` means "starts with" (whole words of a command):
+
+```
+bash(npm test)      exactly that command        edit(src/*)     any file under src/
+bash(git *)         any git command             write(.env)     that file
+bash(pytest:*)      pytest with any arguments   mcp(github:*)   any tool of that server
+fetch(docs.python.org/*)   any page on that host
+```
+
+A bash rule is held against every command of a command line: `git status &&
+curl x | sh` is three commands, so `bash(git *)` does not allow it, while
+`bash(git push:*)` denies `git fetch; git push` as a whole. A line that
+substitutes a command's output (`$(...)`, backticks) is only allowed by a rule
+spelling it out exactly, or by `bash(*)`.
+
+Deny rules win over allow rules, over `a` and over `--yes`. Allow rules are the
+way to stop answering prompts for the things you always say yes to, in headless
+runs too: a run with `bash(pytest:*)` allowed can test without `--yes` opening
+everything else.
+
+Rules live in two files. `~/.wrencode/permissions.json` is yours: its `allow`
+and `deny` apply everywhere, and under `projects` it keeps your rules for one
+project, which is where `s` at a prompt saves. `.wrencode/permissions.json` in
+the project can be committed and shared, and that is also why its allow rules
+only take effect after you have seen them: at startup wrencode shows a
+project's allow rules once and asks; if the file changes, it asks again; adding
+a rule to it yourself does not accept the others. Its deny rules apply
+regardless.
+
+`/permissions` lists the rules in effect; `/permissions allow bash(git *)` and
+`/permissions deny write(.env)` add one for this project (`--user` for every
+project, `--project` to the shared file); `/permissions forget <rule>` removes
+it. Pressing `s` at a prompt saves the rule offered there: the command's first
+two words as a prefix (a line of several commands, spelled out), or the edited
+file's directory.
+
+## Web access
+
+Two ways to the web, like Claude Code's:
+
+- **`fetch(url)`**, a tool on every backend. It gets the page, reduces HTML to
+  its text with headings, lists, code and link targets kept, passes JSON and
+  plain text through, and summarizes anything else. Long pages come back in
+  pieces through `offset`. Fetching sends the URL to its server, so it asks for
+  approval like a command, showing the host, path and query; rules such as
+  `fetch(docs.python.org/*)` apply. A redirect is followed on the same host;
+  one to another host is reported and fetched as its own, approved, call.
+  Addresses inside your network (loopback, private ranges, link-local and the
+  cloud metadata service) are refused unless `WRENCODE_FETCH_LOCAL=1`.
+  `WRENCODE_FETCH_MAX_CHARS` (40,000) and `WRENCODE_FETCH_MAX_BYTES` (4 MB)
+  bound a page, compressed or not.
+- **Web search** on the Anthropic backend, through Anthropic's server-side
+  search tool. Claude searches and reads results on Anthropic's side; the
+  transcript shows each search and its results under it, and each search is
+  billed at $10 per 1,000 on top of tokens, counted in the usage line, `/usage`
+  and the headless result. `WRENCODE_WEB_SEARCH=0` turns it off. Other backends
+  have no search unless an MCP server provides one.
+
+## MCP servers
+
+Tools from [Model Context Protocol](https://modelcontextprotocol.io) servers
+join the tool list. Declare them in `.wrencode/mcp.json` in the project (Claude
+Code's `.mcp.json` is read too, same format) or `~/.wrencode/mcp.json`:
+
+```json
+{"mcpServers": {
+  "github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"],
+             "env": {"GITHUB_TOKEN": "..."}},
+  "docs":   {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ..."}}
+}}
+```
+
+A `command` entry runs as a subprocess spoken to over stdio; a `url` entry is
+Streamable HTTP. Each server's tools are offered to the model as
+`mcp__<server>__<tool>`; permission rules such as `mcp(github:*)` apply to
+every call, and a call asks for approval unless the server marks the tool
+read-only. `/mcp` lists the servers, their tools and any connection error;
+`/mcp reload` re-reads the files and reconnects.
+
+A server's command is looked up on your PATH, it gets your environment without
+the backend API keys and `WRENCODE_*` settings (its own `env` can pass
+anything), and an HTTP server's headers are sent only to the URL configured,
+never across a redirect. A project's servers run on your machine, so, like its
+permission rules, they are shown in full once at startup and start only after
+you accept them; a change to the file asks again, and their `env` cannot set
+loader variables such as `LD_PRELOAD`, `NODE_OPTIONS` or `PYTHONPATH`.
+`WRENCODE_MCP_TIMEOUT` (default 120s) bounds a tool call and
+`WRENCODE_MCP_CONNECT_TIMEOUT` (default 20s) a connection.
+
+## Context management
+
+Long sessions are compacted automatically. Before each model call WrenCode
+estimates the prompt size (about 4 characters per token), and once it passes
+`WRENCODE_COMPACT_AT` (default 75%) of `WRENCODE_CONTEXT_TOKENS` (default
+128,000) it has the model summarize the older messages: the request, files
+touched, commands and results, decisions, and what's left to do. The most recent
+messages, about a quarter of the window, are kept verbatim, along with the
+user's latest request, so it works mid-task, between tool calls. If a request still
+fails with a context-length error, WrenCode compacts and retries once.
+
+Set `WRENCODE_CONTEXT_TOKENS` to your model's window, especially for local
+models with small ones. `/compact` summarizes on demand.
+
+## Shared memory and persisted messages
+
+Independent wrencode processes can share bounded SQLite notes with revisions,
+writer provenance and optional embedding search. Set `WRENCODE_MEMORY_DB` and
+`WRENCODE_MEMORY_NAMESPACE` to enable the `memory_read`, `memory_search` and
+`memory_write` tools. Writes require approval; for example, a user permission
+rule `memory(example-project:*)` allows notes in that namespace. Stored notes
+remain untrusted tool output. Namespaces separate application queries; separate
+storage and OS identities are needed for mutually untrusted workloads.
+
+For authenticated encryption of persisted messages and note contents, install
+`wrencode[encryption]` and configure `WRENCODE_STORAGE_KEY_FILE` with a separately
+stored key. Encrypted mode requires fresh or explicitly migrated storage; existing plaintext
+data is not automatically converted. See
+[storage configuration](storage.md) for key creation, search behavior and
+limits, and [container deployment](container.md) for local or hosted model
+services. The Agent SDK backend owns its tool loop and does not expose these
+shared-memory tools. Its independently stored transcripts are not covered by
+wrencode storage encryption; neither are terminal output or provider retention.
+
+## Token usage and spend
+
+After each turn wrencode prints one dim line with what the backend reported:
+
+```
+↑ 1.6k  ↓ 108  42 tok/s ↗  ▰▱▱▱▱▱▱▱▱▱ 1%  $0.0042 · total $0.21
+```
+
+Up is the turn's input tokens, down its output, then the speed: output tokens
+per second over the turn's requests, with an arrow against the previous turn
+(`↗` at least a tenth faster, `↘` a tenth slower, `→` about the same). The rate is measured over the whole request, so the network and the wait
+for the first token are in it; a drop usually means the provider is busy. The
+meter is the context fill: the size of the latest request against the model's
+window, which is what the next turn starts from and what auto-compaction watches.
+It turns yellow at the compaction threshold. Then the turn's cost and, after the
+first turn, the session total. The terminal tab title shows the context fill, the
+session totals, the spend and the speed. `/usage` prints the full numbers:
+
+```
+             input  cached written  output calls      cost
+this turn     1.6k    1.6k      54     108     1   $0.0042
+session       4.7k    3.9k    1.6k     236     3    $0.213
+context: 1.6k of 128k (1%); input = uncached + cached (read) + written
+price: $2/$10 per MTok (cache read $0.20, write $2.50; built-in)
+speed: 42 tok/s this turn (↗ from 36 tok/s last turn); 39 tok/s this session; output tokens over the request's wall time
+```
+
+While you type, a dim line under the prompt estimates what sending the message
+will cost in input tokens: the context the model already holds (at the cache-read
+rate for the part it served from the cache last time), its last reply, and your
+text at about four characters per token. Output can't be known ahead, so it isn't
+counted.
+
+```
+❯ fix the bug in the parser
+  ≈ $0.0031 input
+```
+
+**Where the prices come from.** Each call is priced at the four rates in effect
+for the model: input, output, cache read and cache write, in USD per million
+tokens. Anthropic's Models API lists models but not prices, so Claude models (and
+the OpenAI, Amazon Nova and Bedrock ids wrencode knows) come from a built-in
+table, checked October 2026; `/usage` says `built-in` and the startup line shows
+the rate. OpenRouter and NanoGPT list prices in their model catalogs, and
+`/configure` saves those to `~/.wrencode/prices.json` when it fetches the model
+list, keyed `backend/model id`; you can add your own entries there as
+`[input, output, cache_read, cache_write]`. `WRENCODE_PRICE=input,output[,cache_read[,cache_write]]`
+overrides everything for the current model (`WRENCODE_PRICE=0,0` marks a local
+model free). Without a known price nothing is shown, `/usage` prints `$?` and how
+to set one, and no estimate appears while typing. Claude Haiku 5.5's higher rate
+card above 100K-token prompts is applied per call. The model picker in
+`/configure` and `/model` shows the price beside each model it knows.
+
+Headless runs print the line to stderr and add a `usage` object to the
+`--output-format json` result, with `cost_usd` when every call had a known
+price and `output_tokens_per_second` for the run. Set `WRENCODE_SHOW_USAGE=0` to turn the line and the typing estimate off.
+Backends that report no usage (local models, the local proxy) print nothing.
+
+## Synthesize
+
+`wrencode synthesize` fuses several agent chat transcripts into one document: a
+semantic git-merge for conversations. Each transcript is normalized to user and
+assistant turns, the model extracts its decisions, problems solved, files touched
+and open questions, and those fact sets are then reconciled across chats. Every
+claim cites the chat it came from: the first eight characters of the file name,
+or more when two names would clash, so ids are unique within a run.
+
+```bash
+wrencode synthesize                          # pick from this project's Claude Code history
+wrencode synthesize a.jsonl b.jsonl          # fuse these transcripts
+wrencode synthesize ~/.claude/projects/-home-me-app --all   # a whole directory, no picker
+wrencode synthesize diff a.jsonl b.jsonl     # only where the chats diverge
+wrencode synthesize log --out DECISIONS.md   # a decision timeline, written to a file
+```
+
+Three modes, chosen by the first word after `synthesize`:
+
+- **merge** (default) — `Reinforced decisions` that two or more chats agree on,
+  `Unique contributions`, `⚠ Conflicts` where chats contradict each other (a
+  later chat that overrode an earlier one is marked resolved), and
+  `Open questions`.
+- **diff** — only the divergences: conflicts and what appears in just one chat,
+  like `git diff`.
+- **log** — one chronological timeline of decisions, oldest first, noting where
+  a later chat supersedes an earlier one, and ending with the net state.
+
+Inputs can be files, directories (every `*.jsonl` inside, newest first), or
+nothing, which lists this project's Claude Code transcripts from
+`~/.claude/projects/`. With a directory or no paths, an interactive picker lets
+you choose: `↑`/`↓` move, space toggles, `a` selects all, Enter confirms, Esc
+cancels. `--all` skips the picker. Transcripts are recognized in three formats:
+Claude Code JSONL (tool calls, tool results and thinking are dropped), generic
+JSONL message logs (Codex/OpenAI style), and a JSON list of messages or a
+`{"messages": [...]}` object. Anything else is read as one block of text.
+
+The synthesis uses the configured backend at temperature 0; local models are
+loaded on demand. A transcript longer than the model's context window
+(`WRENCODE_CONTEXT_TOKENS`) is sent with its start and, mostly, its end, since the
+latest decisions override earlier ones. A chat whose extraction doesn't come back
+as JSON is reported and contributes nothing. With a single transcript the result
+degrades to a structured summary.
+
+## Slash Commands
+
+|Command       |Description                                   |
+|--------------|----------------------------------------------|
+|`/help`       |Show available commands                       |
+|`/model`      |Switch model, or `/model <id>` to set it directly|
+|`/backend`, `/configure`|Switch backend, model and API key   |
+|`/clear` or `/c`|Clear the conversation (a new session with Postgres history)|
+|`/sessions`   |List this project's conversations (Postgres history)|
+|`/resume [id]`|Continue an earlier session: a picker, or by id|
+|`/search <text>`|Find past sessions by their words, then `/resume` one|
+|`/sync`       |Copy this project's history to the mirror now (Postgres history)|
+|`/usage`      |Token usage and spend for this turn and the session, and the price in effect|
+|`/permissions`|Rules that allow or deny actions without asking: list, `allow`, `deny`, `forget`|
+|`/mcp`        |MCP servers and their tools; `/mcp reload` reconnects|
+|`/compact`    |Summarize history to reduce context          |
+|`/quit`, `/q` or `/exit`|Quit                                |
+
+Type `/` to see matching commands: ↑↓ pick, Tab completes, Enter runs.
+
+## In the terminal
+
+What a session looks like, and the keys that drive it.
+
+- **Who is speaking.** Your line keeps the `❯` prompt. The model's reply opens
+  with a cyan dot; a tool call opens with a green dot, and what it returned
+  hangs under it after `⎿`: one line when that says it all (`ok`, `3 lines
+  read`, an error), a short excerpt otherwise. Code the model quotes is drawn
+  in its own tint with a gutter.
+- **Approvals.** Before a write, edit or shell command runs, you see exactly
+  what it does: a unified diff of the file with a few lines of context, red
+  and green, headed by the file and line; then one question, `Apply to
+  app.py?  Enter yes · a always · s allow bash(npm test:*) · n no`. `a`
+  stops asking for the rest of the session, `s` saves a rule so this kind of
+  action never asks again, `n` asks what to do differently.
+- **Waiting.** The spinner says what is happening (`thinking`, `running
+  grep`, `running bash`), how long it has been, and that Escape cancels the
+  turn; a tool that finishes within half a second shows nothing, and a prompt
+  takes the spinner off the line while it waits for you. On the
+  Anthropic and OpenAI-style backends the reply then streams in as the model
+  writes it, rendered line by line; Escape stops it mid-sentence. The usage
+  line still counts the whole request. `WRENCODE_STREAM=0` waits for whole
+  replies instead; headless runs and Bedrock always do.
+- **The prompt.** `←` `→` move, `Home`/`End` or `Ctrl-A`/`Ctrl-E` jump,
+  `Ctrl-W` deletes the word before the cursor, `Ctrl-U` to the start of the
+  line, `Ctrl-K` to the end, `↑`/`↓` walk the input history. A message can
+  span lines: end a line with `\` and press Enter, press `Alt-Enter`, or
+  paste text with line breaks (they are kept). `↑`/`↓` then move between the
+  lines, and Enter sends the whole message. While you type, a dim line
+  estimates the input cost of sending it.
+- **Pickers.** Models and sessions are picked with `↑`/`↓` and Enter; Escape
+  cancels, a number jumps. Without a terminal they fall back to a numbered
+  prompt.
+- **Errors.** A failed request is reported as a sentence and a next step
+  (`The API key was rejected. Run /configure to enter a new one.`), with the
+  raw message under it; `WRENCODE_DEBUG=1` prints it in full.
+- **Colors.** wrencode draws in [Baseline](https://github.com/xRiskLab/vscode-themes),
+  dark or light to match the terminal's background: prose in the editor text
+  color, code the way the editor colors it (identifiers blue, keywords red,
+  strings, calls and attributes orange, constants magenta, comments muted), the
+  accent blue on the assistant's dot, the prompt and the banner. The background
+  is read from `COLORFGBG` or asked of the terminal itself (most answer); when
+  neither says, the first run asks you once and `/theme light|dark|auto`
+  changes the saved answer. Colors are 24-bit where the terminal takes them (`COLORTERM`, or iTerm2,
+  WezTerm, Ghostty and VS Code's terminal) and the nearest of 256 elsewhere;
+  `WRENCODE_TRUECOLOR=1|0` overrides. `WRENCODE_THEME=light` or `dark` forces one, `ansi` draws with the terminal's
+  own colors instead, and a [Zed](https://zed.dev) theme file
+  (`~/.config/zed/themes/mine.json#Mine Light`) replaces the palette with its
+  own.
+- **Embedded PGlite** (the default): Postgres compiled to WebAssembly, run by Node.js
+  with a persistent data directory under `~/.wrencode/pglite`. The first launch runs
+  `npm install` there for the pinned `@electric-sql/pglite` packages; after that it
+  starts in about a second, serves a Unix socket in an owner-only directory, and
+  stops when wrencode exits. It is a single-user database: one wrencode at a time
+  holds it, and a second one started meanwhile says so and uses `history.json`
+  for that run.
+- **A Postgres server**: set `WRENCODE_DATABASE_URL=postgres://user:pass@host/db`
+  and the same schema is created there.
+
+Each session stores its message list exactly as the backend format needs it
+(JSONB), replaced whole on every save, so switching backends mid-history behaves as
+it always has. Headless runs (`-p`) never read or write history.
+
+### Mirroring to another Postgres
+
+PGlite has a real write-ahead log but, as a single-user engine, no replication
+protocol: nothing can subscribe to it. wrencode replicates at the application level
+instead, which is exact because it owns every write and saves each session whole.
+Set `WRENCODE_MIRROR_URL=postgres://user:pass@host/db` and every saved session is
+copied there, matched by a stable session uid, from a background thread so a slow or
+unreachable mirror never holds up the loop. Only the latest snapshot per session is
+kept pending; an outage is reported once, retried with backoff, and `/sync` queues
+the whole project's history again and waits for it. The mirror has the same schema,
+so it can serve as `WRENCODE_DATABASE_URL` for another machine. Like the other
+settings that steer wrencode, the mirror URL is read from your shell, never from a
+project's `.env`.

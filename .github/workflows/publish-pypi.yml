@@ -71,10 +71,29 @@ jobs:
           name: dist
           path: dist/
       - name: Publish to PyPI with trusted publishing
+        id: pypi
         if: needs.build.outputs.target == 'pypi'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
       - name: Publish to TestPyPI with trusted publishing
+        id: testpypi
         if: needs.build.outputs.target == 'testpypi'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
+      - name: Explain publication failure
+        if: failure() && (steps.pypi.outcome == 'failure' || steps.testpypi.outcome == 'failure')
+        env:
+          PUBLISH_TARGET: ${{ needs.build.outputs.target }}
+        run: |
+          {
+            echo '## Package publication failed'
+            echo
+            echo 'Read the failed publish step for the specific error. If it reports `invalid-publisher`, the index could not match this workflow to a trusted publisher.'
+            echo
+            echo "Target index/environment: \`$PUBLISH_TARGET\`. PyPI and TestPyPI require separate registrations."
+            echo "Repository owner: \`$GITHUB_REPOSITORY_OWNER\`; repository: \`${GITHUB_REPOSITORY#*/}\`."
+            echo 'Workflow filename: `publish-pypi.yml` (without `.github/workflows/`).'
+            echo
+            echo 'Configure the publisher in the target index account, then retry the failed publishing job. Rebuilding the package does not register a publisher.'
+            echo 'See [trusted publishing setup](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) and [troubleshooting](https://docs.pypi.org/trusted-publishers/troubleshooting/).'
+          } >> "$GITHUB_STEP_SUMMARY"
