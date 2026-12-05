@@ -332,6 +332,51 @@ class TestAgentLoopSmoke(unittest.TestCase):
 
         self.assertEqual(call_count[0], app.TOOL_ERROR_REPEAT_LIMIT)
 
+    def test_repeated_identical_result_gets_note(self):
+        """A successful call repeated with the same result is flagged from its second occurrence."""
+        pathlib.Path(self._tmp, "notes.txt").write_text(
+            "same every time", encoding="utf-8"
+        )
+        call_count = [0]
+
+        def mock_get_response(messages, system_prompt, mlx_state, tools=None):
+            call_count[0] += 1
+            return (
+                '<tool_call>{"tool": "read", "args": {"path": "notes.txt"}}</tool_call>'
+            )
+
+        self._mock_get_response(mock_get_response)
+        messages = [{"role": "user", "content": "loop on a read"}]
+        with contextlib.redirect_stdout(io.StringIO()):
+            ended = app.run_agent_turn(messages, "You are helpful.", None, max_iters=4)
+
+        self.assertEqual(call_count[0], 4)
+        self.assertEqual(ended, "max_turns")
+        text = json.dumps(messages)
+        self.assertIn("returned the same result 2 times", text)
+        self.assertIn("returned the same result 4 times", text)
+        self.assertNotIn("returned the same result 1 times", text)
+
+    def test_changed_result_is_not_counted_as_repeat(self):
+        """Re-reading a file whose content changed between calls is not a loop."""
+        target = pathlib.Path(self._tmp, "notes.txt")
+        call_count = [0]
+
+        def mock_get_response(messages, system_prompt, mlx_state, tools=None):
+            call_count[0] += 1
+            target.write_text(f"version {call_count[0]}", encoding="utf-8")
+            return (
+                '<tool_call>{"tool": "read", "args": {"path": "notes.txt"}}</tool_call>'
+            )
+
+        self._mock_get_response(mock_get_response)
+        messages = [{"role": "user", "content": "watch a changing file"}]
+        with contextlib.redirect_stdout(io.StringIO()):
+            app.run_agent_turn(messages, "You are helpful.", None, max_iters=8)
+
+        self.assertEqual(call_count[0], 8)
+        self.assertNotIn("returned the same result", json.dumps(messages))
+
 
 class TestHardening(unittest.TestCase):
     """What an untrusted repository, file or model reply must not be able to do."""

@@ -328,6 +328,75 @@ class TestStructuredOutput(unittest.TestCase):
         self.assertEqual((code, data["stop_reason"]), (1, "no_structured_output"))
         self.assertIsNone(data["structured_output"])
 
+    def test_repeated_identical_result_offers_only_respond(self):
+        """After the same read returns the same result three times, only respond is offered."""
+        (self._tmp / "a.py").write_text("bugs = 2\n")
+        read_call = '<tool_call>{"tool":"read","args":{"path":"a.py"}}</tool_call>'
+        replies = iter([read_call] * 3 + [self.call({"bugs": 2, "files": ["a.py"]})])
+        offered, forced = [], []
+
+        def get_response(messages, system_prompt, mlx_state, tools=None, **options):
+            offered.append([spec[0] for spec in tools or []])
+            forced.append(options.get("force_tool"))
+            return next(replies)
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(backends, "get_response", get_response),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            code = app.run_headless("count bugs", "json", 0, self.SCHEMA)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["structured_output"]["bugs"], 2)
+        self.assertEqual(len(offered), 4)
+        self.assertTrue(all("read" in names for names in offered[:3]))
+        self.assertEqual(offered[3], ["respond"])
+        self.assertEqual(forced, [None, None, None, "respond"])
+
+    def test_unoffered_tool_is_rejected_while_only_respond_is_offered(self):
+        """A copied call to a tool that was not offered is refused, not executed."""
+        (self._tmp / "a.py").write_text("bugs = 2\n")
+        read_call = '<tool_call>{"tool":"read","args":{"path":"a.py"}}</tool_call>'
+        replies = iter([read_call] * 4 + [self.call({"bugs": 2, "files": ["a.py"]})])
+        histories = []
+
+        def get_response(messages, system_prompt, mlx_state, tools=None, **options):
+            histories.append(json.dumps(messages))
+            return next(replies)
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(backends, "get_response", get_response),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            code = app.run_headless("count bugs", "json", 0, self.SCHEMA)
+        self.assertEqual(code, 0)
+        self.assertIn("read is not available now", histories[4])
+        self.assertEqual(json.loads(out.getvalue())["structured_output"]["bugs"], 2)
+
+    def test_forced_tool_becomes_named_openai_tool_choice(self):
+        """force_tool is sent as a named tool_choice; otherwise tool_choice stays auto."""
+        sent = []
+
+        def fake_request(payload, on_text=None):
+            sent.append(payload)
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+        spec = ("respond", "answer", {"type": "object", "properties": {}})
+        with (
+            mock.patch.object(backends, "BACKEND", "openai"),
+            mock.patch.object(backends, "_openai_request", fake_request),
+        ):
+            backends.get_response([], "sys", None, [spec], force_tool="respond")
+            backends.get_response([], "sys", None, [spec])
+        self.assertEqual(
+            sent[0]["tool_choice"],
+            {"type": "function", "function": {"name": "respond"}},
+        )
+        self.assertEqual(sent[1]["tool_choice"], "auto")
+
     def test_non_object_schema_is_wrapped(self):
         _code, out, _ = self.run_headless(
             [self.call({"value": ["x", "y"]})],
