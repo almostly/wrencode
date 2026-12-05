@@ -84,7 +84,7 @@ include = ["src/wrencode", "tests", "docs", "skills", "assets", "scripts", "inst
 # does to that area: + added, ~ changed, - removed. Example:
 #   MCP(~): connect servers on Python 3.9
 name = "cz_customize"
-version = "0.4.0-rc3"
+version = "0.4.0-rc4"
 version_files = ["src/wrencode/__init__.py:__version__"]
 legacy_tag_formats = ["$version"]
 ignored_tag_formats = ["$major.$minor.$patch.*"]
