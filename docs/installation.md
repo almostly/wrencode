@@ -20,7 +20,7 @@ GitHub release, and installs it to `~/.local/bin` (no sudo). Override the locati
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/almostly/wrencode/main/install.sh \
-  | WRENCODE_VERSION=v0.4.0-rc3 sh
+  | WRENCODE_VERSION=v0.4.0-rc4 sh
 ```
 
 Or download and run it locally:
