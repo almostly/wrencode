@@ -1924,11 +1924,14 @@ def get_response(
     on_text: Callable[[str], None] | None = None,
     on_block: Callable[[dict[str, Any]], None] | None = None,
     sampling: Sampling | None = None,
+    force_tool: str | None = None,
 ) -> str:
     """Generate a response from the configured backend given the message history.
 
     `tools` are offered to backends with native tool calling; the XML-in-text
     backends get their tool instructions from the system prompt instead.
+    `force_tool` names a tool the reply must call. OpenAI-format backends send it
+    as a named tool_choice; others ignore it and rely on the offered tool list.
     With `on_text`, hosted Anthropic and OpenAI-format backends stream: each
     piece of reply text is passed to it as it arrives, and the reply is still
     returned whole afterwards, in the same shape as an unstreamed one.
@@ -1959,7 +1962,11 @@ def get_response(
                 "max_tokens": max_tokens,
                 "temperature": temperature,
                 "tools": _build_tool_schemas("openai", tools or []),
-                "tool_choice": "auto",
+                "tool_choice": (
+                    {"type": "function", "function": {"name": force_tool}}
+                    if force_tool
+                    else "auto"
+                ),
             },
             on_text,
         )
@@ -2004,7 +2011,7 @@ def get_response(
         defs = _build_tool_schemas("anthropic", tools or [])
         if defs:
             defs[-1] = {**defs[-1], "cache_control": {"type": "ephemeral"}}
-        if WEB_SEARCH and BACKEND == "anthropic" and tools:
+        if WEB_SEARCH and BACKEND == "anthropic" and tools and not force_tool:
             defs = [
                 web_search_tool(MODEL),
                 *defs,

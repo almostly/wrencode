@@ -588,16 +588,27 @@ def get_response_cancellable(
     mlx_state: tuple[Any, Any] | None,
     on_text: Callable[[str], None] | None = None,
     on_block: Callable[[dict[str, Any]], None] | None = None,
+    answer_only: bool = False,
 ) -> str:
-    """Run get_response in a worker thread so Escape can interrupt blocking calls."""
+    """Run get_response in a worker thread so Escape can interrupt blocking calls.
+
+    With answer_only, only the respond tool is offered (when this agent has one),
+    and backends that support it are told the reply must call it.
+    """
     options: dict[str, Any] = {"sampling": _SAMPLING} if _SAMPLING is not None else {}
+    specs = tool_specs()
+    if answer_only and any(spec[0] == RESPOND_TOOL for spec in specs):
+        specs = [spec for spec in specs if spec[0] == RESPOND_TOOL]
+        options["force_tool"] = RESPOND_TOOL
+        # Text-tool backends read their tool list from the system prompt.
+        system_prompt += ANSWER_ONLY_SYSTEM_NOTE
     if ui._agent_tag():  # a parallel subagent: the batch owner watches for Escape
         ui.check_cancelled()
         return backends.get_response(
             messages,
             system_prompt,
             mlx_state,
-            tool_specs(),
+            specs,
             **options,
         )
     if not sys.stdin.isatty():
@@ -605,7 +616,7 @@ def get_response_cancellable(
             messages,
             system_prompt,
             mlx_state,
-            tool_specs(),
+            specs,
             **options,
         )
 
@@ -620,7 +631,7 @@ def get_response_cancellable(
                     messages,
                     system_prompt,
                     mlx_state,
-                    tool_specs(),
+                    specs,
                     on_text,
                     on_block,
                     **options,
@@ -1943,6 +1954,24 @@ REPEATED_CALL_NOTE = (
     "\n\n(This exact call has now failed {n} times. Repeating it won't work: "
     "change approach, e.g. re-read the file and copy the text exactly.)"
 )
+# An identical successful call that returns the same result again gets a note
+# from its 2nd occurrence. From its 3rd, an agent that owes a structured answer
+# is offered only respond for the rest of the turn; other agents keep the note and
+# the turn limit. A call whose result changed (a file re-read after an edit, a
+# check after an action) resets the count.
+REPEATED_RESULT_HINT, REPEATED_RESULT_FORCE = 2, 3
+REPEATED_RESULT_FORCE_NOTE = (
+    "\n\n(Only the respond tool is available now: give your final answer.)"
+)
+ANSWER_ONLY_SYSTEM_NOTE = (
+    "\n\nOnly the respond tool is available now. Any other tool call will be "
+    "refused: give your final answer through respond."
+)
+REPEATED_RESULT_NOTE = (
+    "\n\n(This exact call has now returned the same result {n} times. Calling it "
+    "again will return it again: use the result above, try a different call, or "
+    "give your final answer.)"
+)
 GARBLED_NUDGE = (
     "Your last message contained a tool call that couldn't be run: {why}. Nothing "
     "was executed. Send the call again as a proper tool call, with arguments as "
@@ -1998,6 +2027,10 @@ def run_agent_turn(
     respond_nudges = 0
     garbled_nudges = 0
     failed_calls: dict[str, int] = {}
+    # Per (name, args): hash of the last successful result and how often it repeated.
+    seen_results: dict[str, tuple[int, int]] = {}
+    answer_only = False
+    refusals = 0
     try:
         while True:
             if max_iters and iters >= max_iters:
@@ -2019,6 +2052,7 @@ def run_agent_turn(
                         mlx_state,
                         printer.feed if printer else None,
                         _server_block_printer(printer, spinner) if printer else None,
+                        answer_only=answer_only,
                     )
             except Exception as err:
                 if printer is not None:
@@ -2121,14 +2155,33 @@ def run_agent_turn(
             results: list[tuple[backends.ToolCall, str]] = []
             stop = False
             parallel: dict[int, str] = {}
+            # Respond-only mode applies to calls generated after it was announced;
+            # calls already in this batch were requested with the full tool list.
+            refusing = answer_only
             for i, tc in enumerate(tool_calls):
                 ui.check_cancelled()
-                if i not in parallel and (group := _parallel_task_group(tool_calls, i)):
+                refused = False
+                if (
+                    not refusing
+                    and i not in parallel
+                    and (group := _parallel_task_group(tool_calls, i))
+                ):
                     for g in group:
                         print_tool_action("task", tool_calls[g].input)
                     batch = [tool_calls[g] for g in group]
                     parallel.update(zip(group, _run_tasks_concurrently(batch)))
-                if tc.name == RESPOND_TOOL and len(tool_calls) != 1:
+                if refusing and tc.name != RESPOND_TOOL:
+                    # Not offered this turn: a model may still copy an earlier call.
+                    refused = True
+                    result = (
+                        f"error: {tc.name} is not available now. Only {RESPOND_TOOL} "
+                        "is offered: give your final answer through it."
+                    )
+                    if _TRACE is not None:
+                        _TRACE.record(
+                            tc.name, tc.input, result, time.monotonic(), ui._agent_tag()
+                        )
+                elif tc.name == RESPOND_TOOL and len(tool_calls) != 1:
                     # The model has not seen this batch's results yet. A final answer
                     # must be generated on a subsequent turn, after observing them.
                     result = (
@@ -2154,10 +2207,21 @@ def run_agent_turn(
                     # shows the loader; a quick one draws nothing.
                     with thinking_spinner(f"running {tc.name}", TOOL_SPINNER_DELAY):
                         result = run_tool(tc.name, tc.input)
-                last_tool_error, repeated_tool_error_count, stop = _track_error(
-                    result, last_tool_error, repeated_tool_error_count
-                )
-                if result.startswith("error:"):
+                if refused:
+                    refusals += 1
+                    if refusals >= REPEATED_CALL_STOP:
+                        print(
+                            f"{YELLOW}Stopping: {refusals} calls to tools that were "
+                            f"not offered.{RESET}"
+                        )
+                        stop = True
+                else:
+                    last_tool_error, repeated_tool_error_count, stop = _track_error(
+                        result, last_tool_error, repeated_tool_error_count
+                    )
+                if refused:
+                    pass  # counted above; not an identical-error or loop signal
+                elif result.startswith("error:"):
                     # Same failing call again, even with other calls in between?
                     key = (
                         f"{tc.name}:{json.dumps(tc.input, sort_keys=True, default=str)}"
@@ -2171,6 +2235,32 @@ def run_agent_turn(
                         stop = True
                     elif failed_calls[key] >= REPEATED_CALL_HINT:
                         result += REPEATED_CALL_NOTE.format(n=failed_calls[key])
+                elif tc.name != RESPOND_TOOL:
+                    # Same successful call with the same result: the model is looping.
+                    key = (
+                        f"{tc.name}:{json.dumps(tc.input, sort_keys=True, default=str)}"
+                    )
+                    digest = hash(result)
+                    previous, count = seen_results.get(key, (None, 0))
+                    count = count + 1 if previous == digest else 1
+                    seen_results[key] = (digest, count)
+                    if count >= REPEATED_RESULT_HINT:
+                        result += REPEATED_RESULT_NOTE.format(n=count)
+                    if (
+                        count >= REPEATED_RESULT_FORCE
+                        and _respond_schema() is not None
+                        and (
+                            _COMPLETION_GATE is None
+                            or _COMPLETION_GATE.requirements_met()
+                        )
+                    ):
+                        if not answer_only:
+                            print(
+                                f"{YELLOW}Same {tc.name} result {count} times: "
+                                f"offering only {RESPOND_TOOL}.{RESET}"
+                            )
+                        answer_only = True
+                        result += REPEATED_RESULT_FORCE_NOTE
                 print_tool_result(result, tc.name)
                 results.append((tc, result))
                 if stop:

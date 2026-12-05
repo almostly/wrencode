@@ -19,6 +19,7 @@ from wrencode import (
     configure,
     ui,
 )
+from wrencode.completion import CompletionGate, GateState
 
 
 class TestHeadless(unittest.TestCase):
@@ -327,6 +328,165 @@ class TestStructuredOutput(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual((code, data["stop_reason"]), (1, "no_structured_output"))
         self.assertIsNone(data["structured_output"])
+
+    def test_repeated_identical_result_offers_only_respond(self):
+        """After the same read returns the same result three times, only respond is offered."""
+        (self._tmp / "a.py").write_text("bugs = 2\n")
+        read_call = '<tool_call>{"tool":"read","args":{"path":"a.py"}}</tool_call>'
+        replies = iter([read_call] * 3 + [self.call({"bugs": 2, "files": ["a.py"]})])
+        offered, forced = [], []
+
+        def get_response(messages, system_prompt, mlx_state, tools=None, **options):
+            offered.append([spec[0] for spec in tools or []])
+            forced.append(options.get("force_tool"))
+            return next(replies)
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(backends, "get_response", get_response),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            code = app.run_headless("count bugs", "json", 0, self.SCHEMA)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["structured_output"]["bugs"], 2)
+        self.assertEqual(len(offered), 4)
+        self.assertTrue(all("read" in names for names in offered[:3]))
+        self.assertEqual(offered[3], ["respond"])
+        self.assertEqual(forced, [None, None, None, "respond"])
+
+    def test_unoffered_tool_is_rejected_while_only_respond_is_offered(self):
+        """A copied call to a tool that was not offered is refused, not executed."""
+        (self._tmp / "a.py").write_text("bugs = 2\n")
+        read_call = '<tool_call>{"tool":"read","args":{"path":"a.py"}}</tool_call>'
+        replies = iter([read_call] * 4 + [self.call({"bugs": 2, "files": ["a.py"]})])
+        histories = []
+
+        def get_response(messages, system_prompt, mlx_state, tools=None, **options):
+            histories.append(json.dumps(messages))
+            return next(replies)
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(backends, "get_response", get_response),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            code = app.run_headless("count bugs", "json", 0, self.SCHEMA)
+        self.assertEqual(code, 0)
+        self.assertIn("read is not available now", histories[4])
+        self.assertEqual(json.loads(out.getvalue())["structured_output"]["bugs"], 2)
+
+    def test_forced_tool_becomes_named_openai_tool_choice(self):
+        """force_tool is sent as a named tool_choice; otherwise tool_choice stays auto."""
+        sent = []
+
+        def fake_request(payload, on_text=None):
+            sent.append(payload)
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+        spec = ("respond", "answer", {"type": "object", "properties": {}})
+        with (
+            mock.patch.object(backends, "BACKEND", "openai"),
+            mock.patch.object(backends, "_openai_request", fake_request),
+        ):
+            backends.get_response([], "sys", None, [spec], force_tool="respond")
+            backends.get_response([], "sys", None, [spec])
+        self.assertEqual(
+            sent[0]["tool_choice"],
+            {"type": "function", "function": {"name": "respond"}},
+        )
+        self.assertEqual(sent[1]["tool_choice"], "auto")
+
+    def _run_with_tools(self, replies, gate=None):
+        """Run headless with scripted replies; return code, output, offered tool names and prompts."""
+        replies = iter(replies)
+        offered, prompts = [], []
+
+        def get_response(messages, system_prompt, mlx_state, tools=None, **options):
+            offered.append([spec[0] for spec in tools or []])
+            prompts.append(system_prompt)
+            return next(replies)
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(backends, "get_response", get_response),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            code = app.run_headless(
+                "count bugs", "json", 0, self.SCHEMA, completion_gate=gate
+            )
+        return code, out.getvalue(), offered, prompts
+
+    def test_respond_only_prompt_note_and_refusals_leave_room_to_answer(self):
+        """Three identical refusals do not end the turn; the system prompt names respond only."""
+        (self._tmp / "a.py").write_text("bugs = 2\n")
+        read_call = '<tool_call>{"tool":"read","args":{"path":"a.py"}}</tool_call>'
+        answer = self.call({"bugs": 2, "files": ["a.py"]})
+        code, out, offered, prompts = self._run_with_tools([read_call] * 6 + [answer])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["structured_output"]["bugs"], 2)
+        self.assertEqual(offered[3], ["respond"])
+        self.assertNotIn(app.ANSWER_ONLY_SYSTEM_NOTE, prompts[2])
+        self.assertIn(app.ANSWER_ONLY_SYSTEM_NOTE, prompts[3])
+
+    def test_calls_already_in_the_batch_still_run(self):
+        """The third identical result does not refuse a later call generated in the same reply."""
+        (self._tmp / "a.py").write_text("bugs = 2\n")
+        read_call = '<tool_call>{"tool":"read","args":{"path":"a.py"}}</tool_call>'
+        glob_call = '<tool_call>{"tool":"glob","args":{"pat":"*.py"}}</tool_call>'
+        answer = self.call({"bugs": 2, "files": ["a.py"]})
+        histories = []
+        replies = iter([read_call, read_call, read_call + glob_call, answer])
+
+        def get_response(messages, system_prompt, mlx_state, tools=None, **options):
+            histories.append(json.dumps(messages))
+            return next(replies)
+
+        with (
+            mock.patch.object(backends, "get_response", get_response),
+            mock.patch("sys.stdout", io.StringIO()),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            code = app.run_headless("count bugs", "json", 0, self.SCHEMA)
+        self.assertEqual(code, 0)
+        self.assertNotIn("glob is not available now", histories[3])
+
+    def test_unmet_completion_gate_keeps_tools_available(self):
+        """Respond-only mode waits until the completion gate has its required evidence."""
+        (self._tmp / "a.py").write_text("bugs = 2\n")
+        read_call = '<tool_call>{"tool":"read","args":{"path":"a.py"}}</tool_call>'
+        glob_call = '<tool_call>{"tool":"glob","args":{"pat":"*.py"}}</tool_call>'
+        answer = self.call({"bugs": 2, "files": ["a.py"]})
+        gate = GateState(CompletionGate(required_tools=("glob",)))
+        code, _out, offered, _prompts = self._run_with_tools(
+            [read_call] * 3 + [glob_call, answer], gate
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("read", offered[3])
+        self.assertTrue(gate.requirements_met())
+
+    def test_forced_tool_drops_anthropic_web_search(self):
+        """While a tool is forced, the Anthropic backend does not add its server-side web search."""
+        sent = []
+
+        def fake_post(url, payload, headers):
+            sent.append(payload)
+            return {"content": [{"type": "text", "text": "ok"}]}
+
+        spec = ("respond", "answer", {"type": "object", "properties": {}})
+        with (
+            mock.patch.object(backends, "BACKEND", "anthropic"),
+            mock.patch.object(backends, "WEB_SEARCH", True),
+            mock.patch.object(backends, "STREAM", False),
+            mock.patch.object(backends, "_http_post", fake_post),
+        ):
+            backends.get_response([], "sys", None, [spec], force_tool="respond")
+            backends.get_response([], "sys", None, [spec])
+        names = [[t.get("name") for t in p["tools"]] for p in sent]
+        self.assertEqual(names[0], ["respond"])
+        self.assertIn("web_search", names[1])
 
     def test_non_object_schema_is_wrapped(self):
         _code, out, _ = self.run_headless(
