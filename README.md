@@ -55,7 +55,7 @@ wrencode
 ```
 
 The installer selects the latest **stable** GitHub release. To try the current
-release candidate, set `WRENCODE_VERSION=v0.4.0-rc3` on the installer command.
+release candidate, set `WRENCODE_VERSION=v0.4.0-rc4` on the installer command.
 Windows binaries and manual downloads are on the
 [releases page](https://github.com/almostly/wrencode/releases).
 
