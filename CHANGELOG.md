@@ -1,3 +1,15 @@
+## 0.4.0-rc4 (2026-12-05)
+
+### Fixed
+
+- **Agent loop**: an identical successful tool call that returns the same result
+  again gets a note telling the model to use what it has. From the third
+  repeat, an agent that owes a structured answer is offered only `respond`,
+  once any completion gate has its required evidence; calls to tools not
+  offered are refused instead of run, and OpenAI-format backends receive a
+  named `tool_choice` for `respond`. Refusals have their own budget, so the
+  model keeps a turn to answer.
+
 ## 0.4.0-rc3 (2026-12-03)
 
 ### Added
