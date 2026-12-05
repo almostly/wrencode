@@ -189,6 +189,15 @@ class GateState:
             except (ValueError, TypeError, AttributeError):
                 return
 
+    def requirements_met(self) -> bool:
+        """Return whether every required tool and memory operation has succeeded."""
+        with self.lock:
+            return (
+                set(self.gate.required_tools) <= self.tools
+                and set(self.gate.memory_reads) <= self.reads
+                and set(self.gate.memory_writes) <= self.writes
+            )
+
     def _validate_answer(self, workspace: Path, answer: Any) -> str:
         """Run the pinned application check with a strict verdict and a separate budget."""
         validator = self.gate.answer_validator

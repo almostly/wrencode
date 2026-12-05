@@ -2011,7 +2011,7 @@ def get_response(
         defs = _build_tool_schemas("anthropic", tools or [])
         if defs:
             defs[-1] = {**defs[-1], "cache_control": {"type": "ephemeral"}}
-        if WEB_SEARCH and BACKEND == "anthropic" and tools:
+        if WEB_SEARCH and BACKEND == "anthropic" and tools and not force_tool:
             defs = [
                 web_search_tool(MODEL),
                 *defs,

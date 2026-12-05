@@ -600,6 +600,8 @@ def get_response_cancellable(
     if answer_only and any(spec[0] == RESPOND_TOOL for spec in specs):
         specs = [spec for spec in specs if spec[0] == RESPOND_TOOL]
         options["force_tool"] = RESPOND_TOOL
+        # Text-tool backends read their tool list from the system prompt.
+        system_prompt += ANSWER_ONLY_SYSTEM_NOTE
     if ui._agent_tag():  # a parallel subagent: the batch owner watches for Escape
         ui.check_cancelled()
         return backends.get_response(
@@ -1961,6 +1963,10 @@ REPEATED_RESULT_HINT, REPEATED_RESULT_FORCE = 2, 3
 REPEATED_RESULT_FORCE_NOTE = (
     "\n\n(Only the respond tool is available now: give your final answer.)"
 )
+ANSWER_ONLY_SYSTEM_NOTE = (
+    "\n\nOnly the respond tool is available now. Any other tool call will be "
+    "refused: give your final answer through respond."
+)
 REPEATED_RESULT_NOTE = (
     "\n\n(This exact call has now returned the same result {n} times. Calling it "
     "again will return it again: use the result above, try a different call, or "
@@ -2024,6 +2030,7 @@ def run_agent_turn(
     # Per (name, args): hash of the last successful result and how often it repeated.
     seen_results: dict[str, tuple[int, int]] = {}
     answer_only = False
+    refusals = 0
     try:
         while True:
             if max_iters and iters >= max_iters:
@@ -2148,15 +2155,24 @@ def run_agent_turn(
             results: list[tuple[backends.ToolCall, str]] = []
             stop = False
             parallel: dict[int, str] = {}
+            # Respond-only mode applies to calls generated after it was announced;
+            # calls already in this batch were requested with the full tool list.
+            refusing = answer_only
             for i, tc in enumerate(tool_calls):
                 ui.check_cancelled()
-                if i not in parallel and (group := _parallel_task_group(tool_calls, i)):
+                refused = False
+                if (
+                    not refusing
+                    and i not in parallel
+                    and (group := _parallel_task_group(tool_calls, i))
+                ):
                     for g in group:
                         print_tool_action("task", tool_calls[g].input)
                     batch = [tool_calls[g] for g in group]
                     parallel.update(zip(group, _run_tasks_concurrently(batch)))
-                if answer_only and tc.name != RESPOND_TOOL:
+                if refusing and tc.name != RESPOND_TOOL:
                     # Not offered this turn: a model may still copy an earlier call.
+                    refused = True
                     result = (
                         f"error: {tc.name} is not available now. Only {RESPOND_TOOL} "
                         "is offered: give your final answer through it."
@@ -2191,10 +2207,21 @@ def run_agent_turn(
                     # shows the loader; a quick one draws nothing.
                     with thinking_spinner(f"running {tc.name}", TOOL_SPINNER_DELAY):
                         result = run_tool(tc.name, tc.input)
-                last_tool_error, repeated_tool_error_count, stop = _track_error(
-                    result, last_tool_error, repeated_tool_error_count
-                )
-                if result.startswith("error:"):
+                if refused:
+                    refusals += 1
+                    if refusals >= REPEATED_CALL_STOP:
+                        print(
+                            f"{YELLOW}Stopping: {refusals} calls to tools that were "
+                            f"not offered.{RESET}"
+                        )
+                        stop = True
+                else:
+                    last_tool_error, repeated_tool_error_count, stop = _track_error(
+                        result, last_tool_error, repeated_tool_error_count
+                    )
+                if refused:
+                    pass  # counted above; not an identical-error or loop signal
+                elif result.startswith("error:"):
                     # Same failing call again, even with other calls in between?
                     key = (
                         f"{tc.name}:{json.dumps(tc.input, sort_keys=True, default=str)}"
@@ -2219,7 +2246,14 @@ def run_agent_turn(
                     seen_results[key] = (digest, count)
                     if count >= REPEATED_RESULT_HINT:
                         result += REPEATED_RESULT_NOTE.format(n=count)
-                    if count >= REPEATED_RESULT_FORCE and _respond_schema() is not None:
+                    if (
+                        count >= REPEATED_RESULT_FORCE
+                        and _respond_schema() is not None
+                        and (
+                            _COMPLETION_GATE is None
+                            or _COMPLETION_GATE.requirements_met()
+                        )
+                    ):
                         if not answer_only:
                             print(
                                 f"{YELLOW}Same {tc.name} result {count} times: "
