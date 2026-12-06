@@ -66,10 +66,13 @@ class TestRegistryAndMailboxes(unittest.TestCase):
 
     def child(self, code):
         """Start a Python child that imports wrencode from this checkout."""
+        source = str(pathlib.Path(peers.__file__).resolve().parents[1])
+        path = os.pathsep.join(filter(None, [source, os.environ.get("PYTHONPATH")]))
         return subprocess.Popen(
             [sys.executable, "-c", textwrap.dedent(code)],
             stdout=subprocess.PIPE,
             text=True,
+            env={**os.environ, "PYTHONPATH": path},
         )
 
     def test_register_duplicate_close_and_private_files(self):
