@@ -19,7 +19,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
-from . import processes
+from . import otel, processes
 from .completion import CompletionGate
 from .custom_tools import CustomTool
 from .sampling import Sampling
@@ -273,11 +273,15 @@ class Agent:
         max_model_calls: int | None = None,
         cancel: Cancellation | None = None,
         session: str | None = None,
+        telemetry: bool | None = None,
     ) -> AgentResult:
         """Run synchronously; concurrent callers can use a ThreadPoolExecutor.
 
         A timeout raises TimeoutError. Model and tool failures return is_error
         and stop_reason. No conversation or trace is persisted automatically.
+        With telemetry (default: when opentelemetry-api is installed), the run is
+        emitted as OpenTelemetry spans under the caller's current span; tool
+        arguments and results are included only with trace="content".
         """
         if not prompt.strip():
             raise ValueError("prompt must not be empty")
@@ -293,8 +297,6 @@ class Agent:
             type(max_model_calls) is not int or max_model_calls < 1
         ):
             raise ValueError("max_model_calls must be a positive integer")
-        if cancel is not None and cancel.is_set():
-            raise AgentCancelled("agent run cancelled")
         session = session if session is not None else self.session
         if session is not None:
             from . import peers
@@ -314,7 +316,14 @@ class Agent:
         sampling.validate_backend(self.backend)
         if getattr(sys, "frozen", False):
             raise AgentError("Agent requires a Python installation of wrencode")
+        if telemetry is None:
+            telemetry = otel.available()
+        elif telemetry and not otel.available():
+            raise ValueError(
+                "telemetry requires opentelemetry-api (pip install 'wrencode[otel]')"
+            )
         payload = {
+            "telemetry": telemetry,
             "config": {
                 **asdict(self),
                 "workspace": str(self.workspace),
@@ -334,6 +343,57 @@ class Agent:
             f"import sys; sys.path.insert(0, {package_root!r}); "
             "from wrencode._worker import main; main()"
         )
+        started_ns = time.time_ns()
+        try:
+            if cancel is not None and cancel.is_set():
+                raise AgentCancelled("agent run cancelled")
+            data = self._spawn(payload, bootstrap, timeout, cancel)
+        except BaseException as exc:
+            if telemetry:
+                otel.emit(
+                    backend=self.backend,
+                    model=self.model,
+                    start_ns=started_ns,
+                    end_ns=time.time_ns(),
+                    data=None,
+                    error=type(exc).__name__,
+                )
+            raise
+        if telemetry:
+            otel.emit(
+                backend=self.backend,
+                model=self.model,
+                start_ns=started_ns,
+                end_ns=time.time_ns(),
+                data=data,
+            )
+        return AgentResult(
+            result=data["result"],
+            is_error=data["is_error"],
+            stop_reason=data["stop_reason"],
+            backend=data["backend"],
+            model=data["model"],
+            num_turns=data["num_turns"],
+            structured_output=data.get("structured_output"),
+            usage=data.get("usage", {}),
+            tool_trace=tuple(data.get("tool_trace", [])),
+            trace_dropped=data.get("trace_dropped", 0),
+            model_calls_started=data.get("model_calls_started", 0),
+            completion=data.get("completion", {}),
+            error=data.get("error", ""),
+            session=data.get("session", ""),
+            context_units=tuple(data.get("context_units", [])),
+            context_units_dropped=data.get("context_units_dropped", 0),
+        )
+
+    def _spawn(
+        self,
+        payload: dict[str, Any],
+        bootstrap: str,
+        timeout: float,
+        cancel: Cancellation | None,
+    ) -> dict[str, Any]:
+        """Run one worker process and return its validated JSON result."""
         with tempfile.TemporaryDirectory(prefix="wrencode-agent-") as temp:
             env = {
                 k: v
@@ -419,24 +479,17 @@ class Agent:
             data = json.loads(stdout)
             if proc.returncode not in {0, 1} or not isinstance(data, dict):
                 raise ValueError("invalid worker response")
-            return AgentResult(
-                result=data["result"],
-                is_error=data["is_error"],
-                stop_reason=data["stop_reason"],
-                backend=data["backend"],
-                model=data["model"],
-                num_turns=data["num_turns"],
-                structured_output=data.get("structured_output"),
-                usage=data.get("usage", {}),
-                tool_trace=tuple(data.get("tool_trace", [])),
-                trace_dropped=data.get("trace_dropped", 0),
-                model_calls_started=data.get("model_calls_started", 0),
-                completion=data.get("completion", {}),
-                error=data.get("error", ""),
-                session=data.get("session", ""),
-                context_units=tuple(data.get("context_units", [])),
-                context_units_dropped=data.get("context_units_dropped", 0),
-            )
+            required = {
+                "result",
+                "is_error",
+                "stop_reason",
+                "backend",
+                "model",
+                "num_turns",
+            }
+            if not required <= data.keys():
+                raise KeyError("worker result is missing fields")
+            return data
         except (ValueError, KeyError, TypeError) as err:
             raise AgentError(
                 "worker failed to return a valid result; diagnostics suppressed"

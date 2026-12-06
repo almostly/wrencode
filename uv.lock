@@ -1304,7 +1304,7 @@ dependencies = [
     { name = "httpx2" },
     { name = "jsonschema", version = "4.26.0", source = { registry = "https://pypi.org/simple" } },
     { name = "mcp-types" },
-    { name = "opentelemetry-api" },
+    { name = "opentelemetry-api", version = "1.45.1", source = { registry = "https://pypi.org/simple" } },
     { name = "pydantic" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "python-multipart" },
@@ -2083,8 +2083,32 @@ wheels = [
 
 [[package]]
 name = "opentelemetry-api"
+version = "1.41.1"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version > '3.9' and python_full_version < '3.10'",
+    "python_full_version <= '3.9'",
+]
+dependencies = [
+    { name = "importlib-metadata" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/fa/fc/b7564cbef36601aef0d6c9bc01f7badb64be8e862c2e1c3c5c3b43b53e4f/opentelemetry_api-1.41.1.tar.gz", hash = "sha256:0ad1814d73b875f84494387dae86ce0b12c68556331ce6ce8fe789197c949621", size = 71416, upload-time = "2026-04-24T13:15:38.262Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/29/59/3e7118ed140f76b0982ba4321bdaed1997a0473f9720de2d10788a577033/opentelemetry_api-1.41.1-py3-none-any.whl", hash = "sha256:a22df900e75c76dc08440710e51f52f1aa6b451b429298896023e60db5b3139f", size = 69007, upload-time = "2026-04-24T13:15:15.662Z" },
+]
+
+[[package]]
+name = "opentelemetry-api"
 version = "1.45.1"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version >= '3.14'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten'",
+    "python_full_version == '3.11.*'",
+    "python_full_version == '3.10.*'",
+]
 dependencies = [
     { name = "typing-extensions" },
 ]
@@ -2098,7 +2122,7 @@ name = "opentelemetry-instrumentation"
 version = "0.66b1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "opentelemetry-api" },
+    { name = "opentelemetry-api", version = "1.45.1", source = { registry = "https://pypi.org/simple" } },
     { name = "opentelemetry-semantic-conventions" },
     { name = "packaging" },
     { name = "wrapt" },
@@ -2113,7 +2137,7 @@ name = "opentelemetry-instrumentation-threading"
 version = "0.66b1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "opentelemetry-api" },
+    { name = "opentelemetry-api", version = "1.45.1", source = { registry = "https://pypi.org/simple" } },
     { name = "opentelemetry-instrumentation" },
     { name = "wrapt" },
 ]
@@ -2127,7 +2151,7 @@ name = "opentelemetry-sdk"
 version = "1.45.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "opentelemetry-api" },
+    { name = "opentelemetry-api", version = "1.45.1", source = { registry = "https://pypi.org/simple" } },
     { name = "opentelemetry-semantic-conventions" },
     { name = "typing-extensions" },
 ]
@@ -2141,7 +2165,7 @@ name = "opentelemetry-semantic-conventions"
 version = "0.66b1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "opentelemetry-api" },
+    { name = "opentelemetry-api", version = "1.45.1", source = { registry = "https://pypi.org/simple" } },
     { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/46/e4/dbbfb2a010c4db2224a5114638acede6fe563d33cc20fb1752cebcbe6298/opentelemetry_semantic_conventions-0.66b1.tar.gz", hash = "sha256:497ca63bf383723411e8eaf60c8779e9877633c936bb641080adab59d0eb6ec8", size = 150250, upload-time = "2026-10-06T17:33:14.073Z" }
@@ -4162,7 +4186,7 @@ dependencies = [
     { name = "httpx" },
     { name = "jsonschema", version = "4.26.0", source = { registry = "https://pypi.org/simple" } },
     { name = "mcp" },
-    { name = "opentelemetry-api" },
+    { name = "opentelemetry-api", version = "1.45.1", source = { registry = "https://pypi.org/simple" } },
     { name = "opentelemetry-instrumentation-threading" },
     { name = "opentelemetry-sdk" },
     { name = "pydantic" },
@@ -4798,6 +4822,10 @@ mlx = [
     { name = "mlx-lm", version = "0.29.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
     { name = "mlx-lm", version = "0.31.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
 ]
+otel = [
+    { name = "opentelemetry-api", version = "1.41.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
+    { name = "opentelemetry-api", version = "1.45.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
+]
 sandbox = [
     { name = "pydantic-monty", version = "1.6.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.10.*'" },
     { name = "pydantic-monty", version = "1.7.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -4821,6 +4849,7 @@ build = [
 ]
 dev = [
     { name = "commitizen", marker = "python_full_version >= '3.12'" },
+    { name = "opentelemetry-sdk", marker = "python_full_version >= '3.12'" },
     { name = "prek", marker = "python_full_version >= '3.12'" },
     { name = "pydocstyle", marker = "python_full_version >= '3.12'" },
     { name = "ruff", marker = "python_full_version >= '3.12'" },
@@ -4839,13 +4868,14 @@ requires-dist = [
     { name = "jsonschema", marker = "extra == 'custom-tools'", specifier = ">=4.23,<5" },
     { name = "jsonschema", marker = "extra == 'strands'", specifier = ">=4.23,<5" },
     { name = "mlx-lm", marker = "extra == 'mlx'" },
+    { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.27" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'history'" },
     { name = "pydantic-monty", marker = "python_full_version >= '3.10' and extra == 'sandbox'" },
     { name = "strands-agents", marker = "python_full_version >= '3.10' and extra == 'strands'", specifier = ">=1.69,<2" },
     { name = "torch", marker = "extra == 'transformers'" },
     { name = "transformers", marker = "extra == 'transformers'" },
 ]
-provides-extras = ["agent-sdk", "custom-tools", "encryption", "history", "mlx", "sandbox", "strands", "transformers"]
+provides-extras = ["agent-sdk", "custom-tools", "encryption", "history", "mlx", "otel", "sandbox", "strands", "transformers"]
 
 [package.metadata.requires-dev]
 build = [
@@ -4854,6 +4884,7 @@ build = [
 ]
 dev = [
     { name = "commitizen", marker = "python_full_version >= '3.12'", specifier = ">=4" },
+    { name = "opentelemetry-sdk", marker = "python_full_version >= '3.12'", specifier = ">=1.27" },
     { name = "prek", marker = "python_full_version >= '3.12'" },
     { name = "pydocstyle", marker = "python_full_version >= '3.12'", specifier = "==6.3.0" },
     { name = "ruff", marker = "python_full_version >= '3.12'", specifier = "==0.16.10" },

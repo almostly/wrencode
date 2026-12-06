@@ -136,7 +136,7 @@ from . import (
 )
 from . import sdk as agent_sdk
 from .sampling import Sampling
-from .tracing import ToolTrace
+from .tracing import TIMELINE, ToolTrace
 from .ui import BOLD, BRIGHT_CYAN, CYAN, DIM, GREEN, RED, RESET, YELLOW
 
 # -----------------------------------------------------------------------------------------------
@@ -2676,7 +2676,7 @@ def run_headless(
     _SAMPLING = sampling
     _INSTRUCTIONS = instructions
     _ALLOWED_TOOLS = None if allowed_tools is None else frozenset(allowed_tools)
-    _TRACE = recorder if trace != "off" else None
+    _TRACE = recorder if trace != "off" or TIMELINE.enabled else None
     ui.HEADLESS = True
     _OUTPUT_SCHEMA = schema
     _STRUCTURED_RESULT.clear()
@@ -2799,6 +2799,8 @@ def run_headless(
         if trace != "off":
             out["tool_trace"] = recorder.events
             out["trace_dropped"] = recorder.dropped
+        if TIMELINE.enabled:
+            out.update(TIMELINE.snapshot())
         if backends.USAGE.session_calls:
             out["usage"] = backends.USAGE.as_dict()
             if "cost_usd" in out["usage"]:
