@@ -92,6 +92,15 @@ class TestRegistryAndMailboxes(unittest.TestCase):
         self.session()
         self.assertTrue(peers.Registry(self.dir).record("default", "alpha")["live"])
 
+    def test_register_leaves_the_process_umask_alone(self):
+        """Registering never changes the umask, which other threads rely on."""
+        with mock.patch.object(
+            os, "umask", side_effect=AssertionError("umask changed")
+        ):
+            self.session()
+        record = peers.Registry(self.dir).record("default", "alpha")
+        self.assertEqual(stat.S_IMODE(os.stat(record["socket"]).st_mode), 0o600)
+
     def test_concurrent_registrations_have_one_winner(self):
         """Threads racing for one name end with exactly one registration."""
         barrier = threading.Barrier(8)

@@ -545,11 +545,12 @@ class Session:
             sock_path = self.registry.socket_path(self.namespace, self.name)
             sock_path.unlink(missing_ok=True)
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            old_mask = os.umask(0o177)
-            try:
-                server.bind(str(sock_path))
-            finally:
-                os.umask(old_mask)
+            # The umask is process-wide, so changing it here would strip permissions
+            # from files other threads create meanwhile. The socket's directory is
+            # private to this user, so it is unreachable until chmod narrows it.
+            _private_dir(sock_path.parent)
+            server.bind(str(sock_path))
+            sock_path.chmod(0o600)
             server.listen(16)
             server.settimeout(1.0)
             self._server = server
