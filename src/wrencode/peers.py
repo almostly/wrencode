@@ -507,6 +507,7 @@ class Session:
         self._lock = threading.Lock()
         self._lock_fd: int | None = None
         self._server: socket.socket | None = None
+        self._socket_path: pathlib.Path | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._record: dict[str, Any] = {}
@@ -545,14 +546,16 @@ class Session:
             sock_path = self.registry.socket_path(self.namespace, self.name)
             sock_path.unlink(missing_ok=True)
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            old_mask = os.umask(0o177)
-            try:
-                server.bind(str(sock_path))
-            finally:
-                os.umask(old_mask)
+            self._server = server
+            # The umask is process-wide, so changing it here would strip permissions
+            # from files other threads create meanwhile. The socket's directory is
+            # private to this user, so it is unreachable until chmod narrows it.
+            _private_dir(sock_path.parent)
+            server.bind(str(sock_path))
+            self._socket_path = sock_path
+            sock_path.chmod(0o600)
             server.listen(16)
             server.settimeout(1.0)
-            self._server = server
             self._record = {
                 "id": self.run_id,
                 "name": self.name,
@@ -580,8 +583,10 @@ class Session:
         """Close the socket and give up the name lock."""
         if self._server is not None:
             self._server.close()
-            pathlib.Path(self._record.get("socket", "")).unlink(missing_ok=True)
             self._server = None
+        if self._socket_path is not None:
+            self._socket_path.unlink(missing_ok=True)
+            self._socket_path = None
         if self._lock_fd is not None:
             os.close(self._lock_fd)
             self._lock_fd = None
