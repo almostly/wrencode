@@ -4,4 +4,4 @@
 with `wrencode` (the installed command) or `python -m wrencode`.
 """
 
-__version__ = "0.4.0-rc4"
+__version__ = "0.4.0"
