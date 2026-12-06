@@ -46,6 +46,10 @@ strands = ["jsonschema>=4.23,<5", "strands-agents>=1.69,<2; python_version >= '3
 history = ["psycopg[binary]"]
 # Authenticated encryption for locally persisted messages and shared notes.
 encryption = ["cryptography>=44"]
+# OpenTelemetry spans for api.Agent runs; bring your own SDK and exporter.
+otel = [
+    "opentelemetry-api>=1.27",
+]
 
 [dependency-groups]
 dev = [
@@ -55,6 +59,7 @@ dev = [
     "ruff==0.16.10",
     "ty>=0.0.84",
     "twine",
+    "opentelemetry-sdk>=1.27",
 ]
 build = ["pyinstaller>=6", "certifi"]
 

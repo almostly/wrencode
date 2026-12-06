@@ -176,3 +176,50 @@ For integrations that already call `app.run_headless`, keyword arguments
 `sampling`, `trace`, `allowed_tools` and `instructions` are available. That
 function still owns process-global state and must not run concurrently in one
 interpreter. Use `Agent` for independent workers.
+
+## OpenTelemetry
+
+With `pip install 'wrencode[otel]'`, each `Agent.run` is emitted as
+OpenTelemetry spans through your application's tracer provider, so any backend
+that accepts OTLP receives them: MLflow, AWS X-Ray, Logfire, Jaeger or Langfuse.
+wrencode installs only `opentelemetry-api`; configure the SDK and exporter
+yourself. Spans follow the OpenTelemetry semantic conventions for generative AI:
+
+- `invoke_agent wrencode`: the whole run, with total input and output tokens,
+  stop reason, turn count and cost where the price is known. It nests under the
+  caller's current span, so a span per task or test case groups its runs.
+- `chat {model}`: one per model request, with response model, finish reasons,
+  input, output and cache tokens, and cost.
+- `execute_tool {name}`: one per completed tool call, with its status. Tool
+  arguments and results are added only with `trace="content"`.
+
+```python
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+provider = TracerProvider()
+provider.add_span_processor(
+    BatchSpanProcessor(OTLPSpanExporter())
+)  # OTEL_EXPORTER_OTLP_* settings
+trace.set_tracer_provider(provider)
+
+with trace.get_tracer("my-app").start_as_current_span("case-42"):
+    result = agent.run("Classify the advisory", schema=schema)
+```
+
+The isolated worker never exports anything. It records the times of its model
+and tool calls and returns them with the result; the calling process creates
+the spans. Exporter endpoints and credentials therefore stay out of the worker,
+and the worker needs no network access beyond the model API. Telemetry is on
+by default when `opentelemetry-api` is installed and does nothing without a
+configured SDK; pass `telemetry=False` to turn it off for a run. A run that
+times out or is cancelled still emits its `invoke_agent` span, marked as an
+error. Model requests that fail before a response arrives have no `chat` span.
+Responses without usage leave the run's token totals unset rather than zero.
+A run keeps at most 2,000 `chat` and `execute_tool` spans; later ones are
+counted in `wrencode.timeline_dropped`, and the run's token totals still
+include them. A tool still running when a cancelled batch stops waiting for it
+has no span.
+The `wrencode` CLI does not emit spans.

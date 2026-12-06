@@ -16,6 +16,7 @@ import os
 import pathlib
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -27,6 +28,7 @@ from typing import Any, Literal
 from . import __version__, ui
 from .budgets import CallBudget
 from .sampling import Sampling
+from .tracing import TIMELINE
 from .transport import open_url
 from .ui import DIM, RED, RESET, YELLOW
 
@@ -791,8 +793,9 @@ class Usage:
         self.turn_cost = self.turn_seconds = 0.0
 
     def begin_call(self) -> None:
-        """Record the start time of the next model request."""
+        """Record the start time of the next model request, also for this thread alone."""
         self.call_started = time.monotonic()
+        _REQUEST.started = self.call_started
 
     def turn_rate(self) -> float:
         """Output tokens per second over this turn's timed requests, 0 when unknown."""
@@ -872,12 +875,43 @@ class Usage:
 
 
 USAGE = Usage()
+# Start time of the request in flight on this thread: parallel subagents overlap.
+_REQUEST = threading.local()
+
+
+def _finish_reasons(data: dict[str, Any]) -> list[str]:
+    """Stop reasons of a native response, whatever the backend's format."""
+    if BACKEND == "bedrock":
+        reason = data.get("stopReason")
+        return [reason] if isinstance(reason, str) else []
+    if BACKEND in ANTHROPIC_FORMAT_BACKENDS:
+        reason = data.get("stop_reason")
+        return [reason] if isinstance(reason, str) else []
+    choices = data.get("choices")
+    if not isinstance(choices, list):
+        return []
+    return [
+        c["finish_reason"]
+        for c in choices
+        if isinstance(c, dict) and isinstance(c.get("finish_reason"), str)
+    ]
 
 
 def _record_usage(data: dict[str, Any]) -> None:
     """Add a native response's usage block to USAGE, whatever the backend's format."""
     u = data.get("usage") or {}
+    call = {
+        "backend": BACKEND,
+        "request_model": MODEL,
+        "response_model": data.get("model")
+        if isinstance(data.get("model"), str)
+        else "",
+        "finish_reasons": _finish_reasons(data),
+    }
+    started = getattr(_REQUEST, "started", 0.0)
+    _REQUEST.started = 0.0
     if not isinstance(u, dict) or not u:
+        TIMELINE.model(started, **call)
         return
     if BACKEND == "bedrock":
         uncached = int(u.get("inputTokens") or 0)
@@ -907,7 +941,16 @@ def _record_usage(data: dict[str, Any]) -> None:
     cost = call_cost(price_for(), uncached, cache_read, cache_write, out)
     if cost is not None and searches:
         cost += searches * WEB_SEARCH_USD
-    seconds = time.monotonic() - USAGE.call_started if USAGE.call_started else 0.0
+    seconds = time.monotonic() - started if started else 0.0
+    TIMELINE.model(
+        started,
+        **call,
+        input_tokens=uncached + cache_read + cache_write,
+        output_tokens=out,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        cost_usd=cost,
+    )
     USAGE.call_started = 0.0
     USAGE.add(uncached, cache_read, cache_write, out, cost, seconds, searches)
 
@@ -2155,6 +2198,7 @@ def complete(
         )
     if CALL_BUDGET is not None:
         max_tokens = CALL_BUDGET.reserve(max_tokens)
+    USAGE.begin_call()  # compaction and synthesis requests are timed like turns
     if BACKEND == "bedrock":
         cmsgs: list[dict[str, Any]] = [
             {"role": "user", "content": [{"text": user_text}]}
