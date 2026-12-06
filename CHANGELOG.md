@@ -12,7 +12,9 @@
   exchange plain-text messages with `send_message`, gated by `message(<peer>)`
   permission rules and an accept, hold or refuse inbound policy. Each accepted
   message is stored durably before it is acknowledged and is delivered at least
-  once; a lock held for the session's lifetime keeps names unique.
+  once; a lock held for the session's lifetime keeps names unique. Peer
+  sessions need Unix domain sockets (macOS and Linux); on Windows a named
+  session raises `PeerError`.
   `AgentResult.context_units` records a hash, source and size for each piece of
   context a named run received.
 
