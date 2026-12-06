@@ -6,7 +6,8 @@
   umask, which removed permissions from files and directories other threads
   created at the same moment. The socket binds inside the private peers
   directory and is then set to `0600`. A registration that fails after binding
-  removes its socket.
+  removes its socket, and one whose listener thread cannot start releases
+  the session name.
 
 ## 0.4.0 (2026-12-06)
 
