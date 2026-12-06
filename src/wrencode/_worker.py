@@ -102,7 +102,10 @@ def main() -> None:
         if memory.get("key_file"):
             os.environ["WRENCODE_STORAGE_KEY_FILE"] = memory["key_file"]
     from . import app
+    from .tracing import TIMELINE
 
+    TIMELINE.enabled = bool(payload.get("telemetry"))
+    TIMELINE.content = TIMELINE.enabled and payload["trace"] == "content"
     if config.get("memory"):
         app._setup_memory()
     _register_custom_tools(config)
