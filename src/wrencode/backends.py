@@ -27,6 +27,7 @@ from typing import Any, Literal
 from . import __version__, ui
 from .budgets import CallBudget
 from .sampling import Sampling
+from .tracing import TIMELINE
 from .transport import open_url
 from .ui import DIM, RED, RESET, YELLOW
 
@@ -874,10 +875,37 @@ class Usage:
 USAGE = Usage()
 
 
+def _finish_reasons(data: dict[str, Any]) -> list[str]:
+    """Stop reasons of a native response, whatever the backend's format."""
+    if BACKEND == "bedrock":
+        reason = data.get("stopReason")
+        return [reason] if isinstance(reason, str) else []
+    if BACKEND in ANTHROPIC_FORMAT_BACKENDS:
+        reason = data.get("stop_reason")
+        return [reason] if isinstance(reason, str) else []
+    choices = data.get("choices")
+    if not isinstance(choices, list):
+        return []
+    return [
+        c["finish_reason"]
+        for c in choices
+        if isinstance(c, dict) and isinstance(c.get("finish_reason"), str)
+    ]
+
+
 def _record_usage(data: dict[str, Any]) -> None:
     """Add a native response's usage block to USAGE, whatever the backend's format."""
     u = data.get("usage") or {}
+    call = {
+        "backend": BACKEND,
+        "request_model": MODEL,
+        "response_model": data.get("model")
+        if isinstance(data.get("model"), str)
+        else "",
+        "finish_reasons": _finish_reasons(data),
+    }
     if not isinstance(u, dict) or not u:
+        TIMELINE.model(USAGE.call_started, **call)
         return
     if BACKEND == "bedrock":
         uncached = int(u.get("inputTokens") or 0)
@@ -908,6 +936,15 @@ def _record_usage(data: dict[str, Any]) -> None:
     if cost is not None and searches:
         cost += searches * WEB_SEARCH_USD
     seconds = time.monotonic() - USAGE.call_started if USAGE.call_started else 0.0
+    TIMELINE.model(
+        USAGE.call_started,
+        **call,
+        input_tokens=uncached + cache_read + cache_write,
+        output_tokens=out,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        cost_usd=cost,
+    )
     USAGE.call_started = 0.0
     USAGE.add(uncached, cache_read, cache_write, out, cost, seconds, searches)
 

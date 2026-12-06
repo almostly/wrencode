@@ -1,4 +1,4 @@
-"""Bounded, opt-in tool observations; content mode can contain sensitive data."""
+"""Bounded, opt-in tool observations and a run timeline; content mode can contain sensitive data."""
 
 from __future__ import annotations
 
@@ -6,6 +6,76 @@ import json
 import threading
 import time
 from typing import Any
+
+
+def _interval(started: float) -> tuple[int, int]:
+    """Wall-clock start and end in nanoseconds for an interval begun at a monotonic time."""
+    end = time.time_ns()
+    if not started:
+        return end, end
+    return end - int(max(0.0, time.monotonic() - started) * 1e9), end
+
+
+class Timeline:
+    """Model and tool events of one run with wall-clock times, for the caller to export.
+
+    Off unless enabled. Arguments and results are kept only when content is set.
+    """
+
+    def __init__(self, limit: int = 2000) -> None:
+        """Start disabled with an event bound."""
+        self.enabled = False
+        self.content = False
+        self.limit = limit
+        self.events: list[dict[str, Any]] = []
+        self.dropped = 0
+        self._lock = threading.Lock()
+
+    def _add(self, event: dict[str, Any]) -> None:
+        """Append one event within the bound."""
+        with self._lock:
+            if len(self.events) >= self.limit:
+                self.dropped += 1
+                return
+            self.events.append(event)
+
+    def model(self, started: float, **fields: Any) -> None:
+        """Record one completed model request begun at a monotonic time."""
+        if not self.enabled:
+            return
+        start, end = _interval(started)
+        self._add({"kind": "chat", "start_ns": start, "end_ns": end, **fields})
+
+    def tool(
+        self,
+        name: str,
+        started: float,
+        status: str,
+        agent: str,
+        args: dict[str, Any],
+        result: str,
+    ) -> None:
+        """Record one completed tool call begun at a monotonic time."""
+        if not self.enabled:
+            return
+        start, end = _interval(started)
+        event: dict[str, Any] = {
+            "kind": "tool",
+            "name": name,
+            "status": status,
+            "agent": agent,
+            "start_ns": start,
+            "end_ns": end,
+        }
+        if self.content:
+            event["arguments_json"] = json.dumps(args, ensure_ascii=False, default=str)[
+                :16000
+            ]
+            event["result"] = result[:16000]
+        self._add(event)
+
+
+TIMELINE = Timeline()
 
 
 class ToolTrace:
@@ -25,13 +95,14 @@ class ToolTrace:
         self, name: str, args: dict[str, Any], result: str, started: float, agent: str
     ) -> None:
         """Append a completion event, bounding content and preserving its truncation flag."""
-        if self.mode == "off":
-            return
         status = "returned"
         if result.startswith("error:"):
             status = "error"
         elif result.startswith("cancelled:"):
             status = "cancelled"
+        TIMELINE.tool(name, started, status, agent, args, result)
+        if self.mode == "off":
+            return
         event: dict[str, Any] = {
             "tool": name,
             "agent": agent,
