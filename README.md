@@ -54,8 +54,8 @@ curl -fsSL https://raw.githubusercontent.com/almostly/wrencode/main/install.sh |
 wrencode
 ```
 
-The installer selects the latest **stable** GitHub release. To try the current
-release candidate, set `WRENCODE_VERSION=v0.4.0-rc4` on the installer command.
+The installer selects the latest **stable** GitHub release, currently `v0.4.0`.
+To pin a release, set `WRENCODE_VERSION`, for example `WRENCODE_VERSION=v0.4.0`.
 Windows binaries and manual downloads are on the
 [releases page](https://github.com/almostly/wrencode/releases).
 

@@ -1,3 +1,23 @@
+## 0.4.0 (2026-12-06)
+
+### Added
+
+- **Agent API**: `Agent.run` emits OpenTelemetry spans following the GenAI
+  conventions (`invoke_agent`, `chat`, `execute_tool`) under the caller's
+  current span when `opentelemetry-api` is installed (`wrencode[otel]`), or
+  with `telemetry=True`. Tool arguments and results are included only with
+  `trace="content"`.
+- **Peers**: `Agent`, `Agent.run` and swarm members take an optional `session`
+  name. Named sessions on one machine find each other with `list_agents` and
+  exchange plain-text messages with `send_message`, gated by `message(<peer>)`
+  permission rules and an accept, hold or refuse inbound policy. Each accepted
+  message is stored durably before it is acknowledged and is delivered at least
+  once; a lock held for the session's lifetime keeps names unique. Peer
+  sessions need Unix domain sockets (macOS and Linux); on Windows a named
+  session raises `PeerError`.
+  `AgentResult.context_units` records a hash, source and size for each piece of
+  context a named run received.
+
 ## 0.4.0-rc4 (2026-12-05)
 
 ### Fixed
