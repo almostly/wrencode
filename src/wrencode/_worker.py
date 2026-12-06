@@ -51,9 +51,10 @@ def _register_custom_tools(config: dict[str, Any]) -> None:
         app.TOOLS[name] = (description, schema, runner(tool))
 
 
-def _failure(config: dict[str, Any], error: str) -> dict[str, Any]:
+def _failure(config: dict[str, Any], error: str, error_type: str) -> dict[str, Any]:
     """Build the normal output shape for a run that could not start."""
     return {
+        "error_type": error_type,
         "result": "",
         "is_error": True,
         "stop_reason": "error",
@@ -114,6 +115,8 @@ def main() -> None:
         )
         if memory.get("key_file"):
             os.environ["WRENCODE_STORAGE_KEY_FILE"] = memory["key_file"]
+    if config.get("peers_key_file"):
+        os.environ["WRENCODE_STORAGE_KEY_FILE"] = config["peers_key_file"]
     from . import app
     from .tracing import TIMELINE
 
@@ -154,9 +157,8 @@ def main() -> None:
             )
             session.register()
         except (peers.PeerError, ValueError) as err:
-            print(json.dumps(_failure(config, f"peer session: {err}")))
+            print(json.dumps(_failure(config, str(err), "peer_session")))
             raise SystemExit(1) from None
-        session.observe("system_prompt", instructions)
         session.observe("prompt", prompt)
         prompt += session.note(session.take_waiting())
         app._setup_peers(session)
@@ -176,11 +178,14 @@ def main() -> None:
                 api_base=config["api_base"],
                 completion_gate=gate,
             )
+        result = json.loads(output.getvalue())
+        if session is not None:
+            # Taken messages are consumed only by a completed run; otherwise they return.
+            session.finish(code == 0 and not result.get("is_error"))
     finally:
         if session is not None:
             app._setup_peers(None)
             session.close()
-    result = json.loads(output.getvalue())
     if session is not None:
         result.update(
             session=session.name,

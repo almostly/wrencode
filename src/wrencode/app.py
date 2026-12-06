@@ -2353,10 +2353,14 @@ def run_agent_turn(
                 if stop:
                     break
             # Every tool call needs a result, or the next request is rejected.
-            results += [
+            skipped_calls = [
                 (tc, "skipped: stopped after repeated errors")
                 for tc in tool_calls[len(results) :]
             ]
+            results += skipped_calls
+            if _PEERS is not None and not ui._agent_tag():
+                for tc, text in skipped_calls:
+                    _PEERS.observe("tool_result", text, tool=tc.name)
             # Messages that arrived during these calls join the last result as data.
             if (
                 _PEERS is not None
@@ -2702,6 +2706,8 @@ def run_headless(
                 _setup_memory()
             _MLX_STATE = backends.load_model()
             system_prompt = build_system_prompt()
+            if _PEERS is not None:
+                _PEERS.observe("system_prompt", system_prompt)
             if sampling is not None:
                 sampling.validate_backend(backends.BACKEND)
             if backends.BACKEND == backends.AGENT_SDK_BACKEND:
