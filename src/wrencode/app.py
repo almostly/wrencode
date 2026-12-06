@@ -2704,8 +2704,7 @@ def run_headless(
             out["tool_trace"] = recorder.events
             out["trace_dropped"] = recorder.dropped
         if TIMELINE.enabled:
-            out["timeline"] = TIMELINE.events
-            out["timeline_dropped"] = TIMELINE.dropped
+            out.update(TIMELINE.snapshot())
         if backends.USAGE.session_calls:
             out["usage"] = backends.USAGE.as_dict()
             if "cost_usd" in out["usage"]:

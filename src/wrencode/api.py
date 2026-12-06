@@ -271,8 +271,6 @@ class Agent:
             type(max_model_calls) is not int or max_model_calls < 1
         ):
             raise ValueError("max_model_calls must be a positive integer")
-        if cancel is not None and cancel.is_set():
-            raise AgentCancelled("agent run cancelled")
         sampling = sampling or Sampling()
         sampling.validate_backend(self.backend)
         if getattr(sys, "frozen", False):
@@ -302,6 +300,8 @@ class Agent:
         )
         started_ns = time.time_ns()
         try:
+            if cancel is not None and cancel.is_set():
+                raise AgentCancelled("agent run cancelled")
             data = self._spawn(payload, bootstrap, timeout, cancel)
         except BaseException as exc:
             if telemetry:

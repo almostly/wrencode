@@ -200,7 +200,9 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 provider = TracerProvider()
-provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))  # OTEL_EXPORTER_OTLP_* settings
+provider.add_span_processor(
+    BatchSpanProcessor(OTLPSpanExporter())
+)  # OTEL_EXPORTER_OTLP_* settings
 trace.set_tracer_provider(provider)
 
 with trace.get_tracer("my-app").start_as_current_span("case-42"):
@@ -215,4 +217,9 @@ by default when `opentelemetry-api` is installed and does nothing without a
 configured SDK; pass `telemetry=False` to turn it off for a run. A run that
 times out or is cancelled still emits its `invoke_agent` span, marked as an
 error. Model requests that fail before a response arrives have no `chat` span.
+Responses without usage leave the run's token totals unset rather than zero.
+A run keeps at most 2,000 `chat` and `execute_tool` spans; later ones are
+counted in `wrencode.timeline_dropped`, and the run's token totals still
+include them. A tool still running when a cancelled batch stops waiting for it
+has no span.
 The `wrencode` CLI does not emit spans.

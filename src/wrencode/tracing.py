@@ -29,6 +29,7 @@ class Timeline:
         self.limit = limit
         self.events: list[dict[str, Any]] = []
         self.dropped = 0
+        self.usage: dict[str, int] = {}
         self._lock = threading.Lock()
 
     def _add(self, event: dict[str, Any]) -> None:
@@ -40,11 +41,28 @@ class Timeline:
             self.events.append(event)
 
     def model(self, started: float, **fields: Any) -> None:
-        """Record one completed model request begun at a monotonic time."""
+        """Record one completed model request begun at a monotonic time; token totals ignore the bound."""
         if not self.enabled:
             return
         start, end = _interval(started)
+        with self._lock:
+            for key in ("input_tokens", "output_tokens"):
+                if fields.get(key) is not None:
+                    self.usage[key] = self.usage.get(key, 0) + int(fields[key])
         self._add({"kind": "chat", "start_ns": start, "end_ns": end, **fields})
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return a consistent copy of the events, drop count and token totals.
+
+        Tools still running after a cancelled batch's join can finish later; their
+        events are not in an earlier snapshot.
+        """
+        with self._lock:
+            return {
+                "timeline": list(self.events),
+                "timeline_dropped": self.dropped,
+                "timeline_usage": dict(self.usage),
+            }
 
     def tool(
         self,

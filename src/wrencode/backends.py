@@ -16,6 +16,7 @@ import os
 import pathlib
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -792,8 +793,9 @@ class Usage:
         self.turn_cost = self.turn_seconds = 0.0
 
     def begin_call(self) -> None:
-        """Record the start time of the next model request."""
+        """Record the start time of the next model request, also for this thread alone."""
         self.call_started = time.monotonic()
+        _REQUEST.started = self.call_started
 
     def turn_rate(self) -> float:
         """Output tokens per second over this turn's timed requests, 0 when unknown."""
@@ -873,6 +875,8 @@ class Usage:
 
 
 USAGE = Usage()
+# Start time of the request in flight on this thread: parallel subagents overlap.
+_REQUEST = threading.local()
 
 
 def _finish_reasons(data: dict[str, Any]) -> list[str]:
@@ -904,8 +908,10 @@ def _record_usage(data: dict[str, Any]) -> None:
         else "",
         "finish_reasons": _finish_reasons(data),
     }
+    started = getattr(_REQUEST, "started", 0.0)
+    _REQUEST.started = 0.0
     if not isinstance(u, dict) or not u:
-        TIMELINE.model(USAGE.call_started, **call)
+        TIMELINE.model(started, **call)
         return
     if BACKEND == "bedrock":
         uncached = int(u.get("inputTokens") or 0)
@@ -935,9 +941,9 @@ def _record_usage(data: dict[str, Any]) -> None:
     cost = call_cost(price_for(), uncached, cache_read, cache_write, out)
     if cost is not None and searches:
         cost += searches * WEB_SEARCH_USD
-    seconds = time.monotonic() - USAGE.call_started if USAGE.call_started else 0.0
+    seconds = time.monotonic() - started if started else 0.0
     TIMELINE.model(
-        USAGE.call_started,
+        started,
         **call,
         input_tokens=uncached + cache_read + cache_write,
         output_tokens=out,
@@ -2192,6 +2198,7 @@ def complete(
         )
     if CALL_BUDGET is not None:
         max_tokens = CALL_BUDGET.reserve(max_tokens)
+    USAGE.begin_call()  # compaction and synthesis requests are timed like turns
     if BACKEND == "bedrock":
         cmsgs: list[dict[str, Any]] = [
             {"role": "user", "content": [{"text": user_text}]}

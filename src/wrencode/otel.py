@@ -24,11 +24,6 @@ def available() -> bool:
         return False
 
 
-def _tokens(events: list[dict[str, Any]], key: str) -> int:
-    """Sum one token count over model events that report it."""
-    return sum(int(e.get(key) or 0) for e in events if e.get("kind") == "chat")
-
-
 def emit(
     *,
     backend: str,
@@ -56,10 +51,12 @@ def emit(
         },
     )
     if data is not None:
+        usage = data.get("timeline_usage") or {}
+        for key in ("input_tokens", "output_tokens"):
+            if key in usage:  # absent when no response reported usage
+                root.set_attribute(f"gen_ai.usage.{key}", int(usage[key]))
         root.set_attributes(
             {
-                "gen_ai.usage.input_tokens": _tokens(events, "input_tokens"),
-                "gen_ai.usage.output_tokens": _tokens(events, "output_tokens"),
                 "wrencode.stop_reason": str(data.get("stop_reason", "")),
                 "wrencode.num_turns": int(data.get("num_turns") or 0),
                 "wrencode.timeline_dropped": int(data.get("timeline_dropped") or 0),
