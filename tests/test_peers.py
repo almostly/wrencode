@@ -101,6 +101,19 @@ class TestRegistryAndMailboxes(unittest.TestCase):
         record = peers.Registry(self.dir).record("default", "alpha")
         self.assertEqual(stat.S_IMODE(os.stat(record["socket"]).st_mode), 0o600)
 
+    def test_failed_registration_removes_its_socket(self):
+        """A failure after bind closes the socket, frees the name and leaves no path."""
+        with (
+            mock.patch.object(
+                pathlib.Path, "chmod", side_effect=OSError("chmod failed")
+            ),
+            self.assertRaises(OSError),
+        ):
+            peers.Session("alpha", directory=self.dir).register()
+        path = peers.Registry(self.dir).socket_path("default", "alpha")
+        self.assertFalse(path.exists())
+        self.session()
+
     def test_concurrent_registrations_have_one_winner(self):
         """Threads racing for one name end with exactly one registration."""
         barrier = threading.Barrier(8)
