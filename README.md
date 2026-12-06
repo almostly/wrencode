@@ -126,6 +126,7 @@ wrencode itself still needs to be installed and configured.
 | Write a small tool or use a Strands decorator | [Custom tools](docs/custom-tools.md) |
 | Require evidence and verify the target runtime | [Completion gates](docs/completion-gates.md) |
 | Coordinate workers with explicit budgets | [Strands swarms](docs/swarm.md) |
+| Let named workers message each other | [Named sessions](docs/peers.md) |
 | Share notes, search embeddings, or encrypt stored messages | [Storage](docs/storage.md) |
 | Run a container beside a local or hosted model | [Containers](docs/container.md) |
 | Understand execution boundaries | [Security](docs/security.md) |

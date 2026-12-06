@@ -69,6 +69,7 @@ class SwarmTool:
     timeout: float = 120
     node_timeout: float = 45
     required_members: tuple[str, ...] = ()
+    peer_sessions: bool = False
 
     def __post_init__(self) -> None:
         """Reject unbounded execution and routes to unregistered members."""
@@ -79,6 +80,8 @@ class SwarmTool:
         object.__setattr__(self, "required_members", tuple(self.required_members))
         if set(self.required_members) - set(names):
             raise ValueError("required members must be registered")
+        if type(self.peer_sessions) is not bool:
+            raise ValueError("peer_sessions must be a boolean")
         if not 1 <= len(names) <= 16 or len(set(names)) != len(names):
             raise ValueError("a swarm needs 1-16 uniquely named members")
         for member in self.members:
