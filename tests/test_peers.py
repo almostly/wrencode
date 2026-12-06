@@ -114,6 +114,20 @@ class TestRegistryAndMailboxes(unittest.TestCase):
         self.assertFalse(path.exists())
         self.session()
 
+    def test_failed_listener_start_releases_the_name(self):
+        """A listener that cannot start frees the name and removes the socket."""
+        with (
+            mock.patch.object(
+                peers.threading.Thread, "start", side_effect=RuntimeError("no thread")
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            peers.Session("alpha", directory=self.dir).register()
+        path = peers.Registry(self.dir).socket_path("default", "alpha")
+        self.assertFalse(path.exists())
+        self.assertFalse(peers.Registry(self.dir).live("default", "alpha"))
+        self.session()
+
     def test_concurrent_registrations_have_one_winner(self):
         """Threads racing for one name end with exactly one registration."""
         barrier = threading.Barrier(8)

@@ -573,11 +573,12 @@ class Session:
                 self.registry.record_path(self.namespace, self.name),
                 json.dumps(self._record),
             )
+            self._thread = threading.Thread(target=self._serve, daemon=True)
+            self._thread.start()
         except BaseException:
+            self._thread = None
             self._release()
             raise
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
 
     def _release(self) -> None:
         """Close the socket and give up the name lock."""
