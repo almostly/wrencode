@@ -51,6 +51,20 @@ def _register_custom_tools(config: dict[str, Any]) -> None:
         app.TOOLS[name] = (description, schema, runner(tool))
 
 
+def _failure(config: dict[str, Any], error: str, error_type: str) -> dict[str, Any]:
+    """Build the normal output shape for a run that could not start."""
+    return {
+        "error_type": error_type,
+        "result": "",
+        "is_error": True,
+        "stop_reason": "error",
+        "num_turns": 0,
+        "backend": config["backend"],
+        "model": config["model"],
+        "error": error,
+    }
+
+
 def main() -> None:
     """Configure only this process, run the real loop, and emit its JSON result."""
     import sys
@@ -101,6 +115,8 @@ def main() -> None:
         )
         if memory.get("key_file"):
             os.environ["WRENCODE_STORAGE_KEY_FILE"] = memory["key_file"]
+    if config.get("peers_key_file"):
+        os.environ["WRENCODE_STORAGE_KEY_FILE"] = config["peers_key_file"]
     from . import app
     from .tracing import TIMELINE
 
@@ -125,22 +141,58 @@ def main() -> None:
 
         gate = GateState(CompletionGate.from_dict(config["completion_gate"]))
         instructions += gate.gate.description()
+    prompt = payload["prompt"]
+    session = None
+    if config.get("session"):
+        from . import peers
+
+        try:
+            session = peers.Session(
+                config["session"],
+                namespace=config["peers_namespace"],
+                directory=config["peers_dir"],
+                kind="api",
+                workspace=config["workspace"],
+                inbound=config["inbound"],
+            )
+            session.register()
+        except (peers.PeerError, ValueError) as err:
+            print(json.dumps(_failure(config, str(err), "peer_session")))
+            raise SystemExit(1) from None
+        session.observe("prompt", prompt)
+        prompt += session.note(session.take_waiting())
+        app._setup_peers(session)
     output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-        code = app.run_headless(
-            payload["prompt"],
-            "json",
-            payload["max_turns"],
-            payload["schema"],
-            sampling=Sampling(**payload["sampling"]),
-            allowed_tools=tuple(config["tools"]),
-            instructions=instructions,
-            trace=payload["trace"],
-            extensions=False,
-            api_base=config["api_base"],
-            completion_gate=gate,
+    try:
+        with contextlib.redirect_stdout(output):
+            code = app.run_headless(
+                prompt,
+                "json",
+                payload["max_turns"],
+                payload["schema"],
+                sampling=Sampling(**payload["sampling"]),
+                allowed_tools=tuple(config["tools"]),
+                instructions=instructions,
+                trace=payload["trace"],
+                extensions=False,
+                api_base=config["api_base"],
+                completion_gate=gate,
+            )
+        result = json.loads(output.getvalue())
+        if session is not None:
+            # Taken messages are consumed only by a completed run; otherwise they return.
+            session.finish(code == 0 and not result.get("is_error"))
+    finally:
+        if session is not None:
+            app._setup_peers(None)
+            session.close()
+    if session is not None:
+        result.update(
+            session=session.name,
+            context_units=session.units,
+            context_units_dropped=session.units_dropped,
         )
-    result = _redact(json.loads(output.getvalue()), config["api_key"])
+    result = _redact(result, config["api_key"])
     print(json.dumps(result, ensure_ascii=False))
     raise SystemExit(code)
 

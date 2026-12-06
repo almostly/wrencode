@@ -24,6 +24,11 @@ when code or tenants must be isolated.
   redirects on the same host only, and shows the full URL for approval. MCP servers
   do not get the backend keys, a project's cannot preload code through the
   environment, and an HTTP server's credentials never follow a redirect.
+- **Peer messages are data.** Named sessions talk over Unix sockets and mailboxes
+  that only your OS user can open. Incoming text is marked as from another session,
+  never approves a prompt and never runs a command; sending needs a
+  `message(<name>)` rule. Sender names are not authenticated between processes of
+  one user. See [named sessions](peers.md).
 - **File tools stay in the workspace.** Paths are resolved (symlinks followed) and
   must land inside the workspace root unless `WRENCODE_UNRESTRICTED_PATHS=1`;
   `glob` drops matches that lead outside. `grep` passes the pattern and path as

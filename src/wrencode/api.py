@@ -45,8 +45,11 @@ _TOOLS = frozenset(
         "memory_write",
         "memory_search",
         "verify_artifact",
+        "list_agents",
+        "send_message",
     }
 )
+_PEER_TOOLS = frozenset({"list_agents", "send_message"})
 
 
 class Cancellation(Protocol):
@@ -117,6 +120,9 @@ class AgentResult:
     model_calls_started: int = 0
     completion: dict[str, Any] = field(default_factory=dict)
     error: str = ""
+    session: str = ""
+    context_units: tuple[dict[str, Any], ...] = ()
+    context_units_dropped: int = 0
 
 
 @dataclass(frozen=True)
@@ -147,6 +153,10 @@ class Agent:
     )
 
     anthropic_workspace_id: str = ""
+    session: str | None = None
+    peers_namespace: str = "default"
+    peers_dir: str = ""
+    inbound: str = "accept"
 
     def __post_init__(self) -> None:
         """Normalize the workspace and freeze caller-supplied policy sequences."""
@@ -235,6 +245,22 @@ class Agent:
             from .transport import validate_endpoint
 
             validate_endpoint(self.api_base)
+        from . import peers
+
+        if self.session is not None:
+            peers.validate_name(self.session)
+        peers.validate_name(self.peers_namespace, "namespace")
+        if self.inbound not in peers.POLICIES:
+            raise ValueError("inbound must be accept, hold or refuse")
+        directory = (
+            pathlib.Path(self.peers_dir).expanduser().resolve()
+            if self.peers_dir
+            else peers.default_directory()
+        )
+        uses_peers = self.session is not None or bool(set(self.tools) & _PEER_TOOLS)
+        if uses_peers and directory.is_relative_to(root):
+            raise ValueError("peers directory must be outside the workspace")
+        object.__setattr__(self, "peers_dir", str(directory))
 
     def run(
         self,
@@ -247,6 +273,7 @@ class Agent:
         trace: str = "off",
         max_model_calls: int | None = None,
         cancel: Cancellation | None = None,
+        session: str | None = None,
         telemetry: bool | None = None,
     ) -> AgentResult:
         """Run synchronously; concurrent callers can use a ThreadPoolExecutor.
@@ -271,6 +298,25 @@ class Agent:
             type(max_model_calls) is not int or max_model_calls < 1
         ):
             raise ValueError("max_model_calls must be a positive integer")
+        session = session if session is not None else self.session
+        peers_key_file = ""
+        if session is not None:
+            from . import peers
+
+            peers.validate_name(session)
+            if pathlib.Path(self.peers_dir).is_relative_to(self.workspace):
+                raise ValueError("peers directory must be outside the workspace")
+            peers_key_file = self._peers_key_file()
+            record = peers.Registry(self.peers_dir).record(
+                self.peers_namespace, session
+            )
+            if record and record.get("live"):
+                raise peers.PeerError(
+                    f"session {session} is already running in namespace "
+                    f"{self.peers_namespace}; pass session= with another name"
+                )
+        elif set(self.tools) & _PEER_TOOLS:
+            raise ValueError("list_agents and send_message require a session name")
         sampling = sampling or Sampling()
         sampling.validate_backend(self.backend)
         if getattr(sys, "frozen", False):
@@ -283,7 +329,12 @@ class Agent:
             )
         payload = {
             "telemetry": telemetry,
-            "config": {**asdict(self), "workspace": str(self.workspace)},
+            "config": {
+                **asdict(self),
+                "workspace": str(self.workspace),
+                "session": session,
+                "peers_key_file": peers_key_file,
+            },
             "prompt": prompt,
             "schema": schema,
             "sampling": asdict(sampling),
@@ -303,6 +354,10 @@ class Agent:
             if cancel is not None and cancel.is_set():
                 raise AgentCancelled("agent run cancelled")
             data = self._spawn(payload, bootstrap, timeout, cancel)
+            if data.get("error_type") == "peer_session":
+                from .peers import PeerError
+
+                raise PeerError(data.get("error") or "peer session failed")
         except BaseException as exc:
             if telemetry:
                 otel.emit(
@@ -336,7 +391,25 @@ class Agent:
             model_calls_started=data.get("model_calls_started", 0),
             completion=data.get("completion", {}),
             error=data.get("error", ""),
+            session=data.get("session", ""),
+            context_units=tuple(data.get("context_units", [])),
+            context_units_dropped=data.get("context_units_dropped", 0),
         )
+
+    def _peers_key_file(self) -> str:
+        """Return the storage key a peer session uses, shared with memory when set."""
+        configured = os.environ.get("WRENCODE_STORAGE_KEY_FILE", "").strip()
+        memory_key = self.memory.key_file if self.memory is not None else ""
+        if not configured:
+            return memory_key
+        path = pathlib.Path(configured).expanduser().resolve(strict=True)
+        if path.is_relative_to(self.workspace):
+            raise ValueError("storage key file must be outside the workspace")
+        if memory_key and str(path) != memory_key:
+            raise ValueError(
+                "peer mailboxes and shared memory must use the same storage key file"
+            )
+        return str(path)
 
     def _spawn(
         self,

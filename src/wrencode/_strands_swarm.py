@@ -133,6 +133,8 @@ async def _run(config: Any, prompt: str, cancel: threading.Event) -> dict[str, A
             )
             worker = dataclasses.replace(
                 worker,
+                session=worker.session
+                or (member.name if config.peer_sessions else None),
                 memory=memory,
                 completion_gate=gate,
                 instructions=worker.instructions

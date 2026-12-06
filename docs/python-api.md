@@ -133,6 +133,8 @@ Enable their names in `tools` and grant explicit `custom(name)` permission rules
 See [custom tools](custom-tools.md) for examples, JSON contracts and execution limits.
 For fixed teams with independent providers, shared notes and bounded handoffs,
 see [Strands swarms](swarm.md).
+To let independent workers find and message each other by name, give them a
+`session=` and see [named sessions](peers.md).
 Use [completion gates](completion-gates.md) when successful tool use, shared-note
 exchange, application answer validators or target-runtime tests must be enforced
 before accepting an answer.
