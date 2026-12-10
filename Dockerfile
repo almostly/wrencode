@@ -1,5 +1,5 @@
 # Build the core with storage encryption, without model weights or development tools.
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS build
+FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS build
 COPY --from=ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb /uv /usr/local/bin/uv
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=never
 WORKDIR /build
@@ -10,7 +10,7 @@ RUN uv sync --locked --no-default-groups --no-editable --extra encryption
 FROM build AS agent-build
 RUN uv sync --locked --no-default-groups --no-editable --extra encryption --extra strands --extra sandbox
 
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
+FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS runtime
 LABEL org.opencontainers.image.title="wrencode" \
       org.opencontainers.image.description="A portable coding agent harness" \
       org.opencontainers.image.source="https://github.com/almostly/wrencode"
