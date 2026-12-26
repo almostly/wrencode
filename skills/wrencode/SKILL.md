@@ -33,8 +33,11 @@ provider, supply credentials, or authorize work beyond the user's request.
    headless mode, actions without an allow rule are declined rather than
    waiting for approval. `--yes` broadly auto-approves tools; do not add it just
    to get past a rejection. Use the existing authorized scope and narrow
-   permission rules. A strict read-only worker should use the Python API's
-   default `read`, `glob`, and `grep` tool set.
+   permission rules: `permissions.json` in the configuration directory
+   (`~/.wrencode`, or `WRENCODE_CONFIG_DIR`) takes
+   `{"projects": {"<resolved absolute project path>": {"allow": ["edit(cart.py)", "bash(python3 -m unittest -q)"]}}}`.
+   A strict read-only worker should use the Python API's default `read`,
+   `glob`, and `grep` tool set.
 4. Inspect the process exit code and JSON `is_error`, `stop_reason`, and
    `result`. With `--json-schema schema.json`, read `structured_output` too.
    A valid answer schema or `is_error: false` proves neither correctness nor

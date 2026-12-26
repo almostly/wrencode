@@ -257,6 +257,31 @@ project's allow rules once and asks; if the file changes, it asks again; adding
 a rule to it yourself does not accept the others. Its deny rules apply
 regardless.
 
+Both files are JSON. Your own file holds rules for everywhere at the top level
+and rules for one project under `projects`, keyed by the project's resolved
+absolute path (what `pwd -P` prints in the directory wrencode runs in):
+
+```json
+{
+  "allow": ["bash(git status)"],
+  "deny": ["write(.env)"],
+  "projects": {
+    "/home/me/shop": {
+      "allow": ["edit(cart.py)", "bash(python3 -m unittest -q)"],
+      "deny": []
+    }
+  }
+}
+```
+
+The project's shared `.wrencode/permissions.json` has only the top-level
+`allow` and `deny` lists. A script or another agent preparing a headless run
+can write your file directly; there is no command-line flag for adding a rule.
+Set `WRENCODE_CONFIG_DIR` to keep the file somewhere other than `~/.wrencode`.
+With the rules above, `wrencode -p "..." --verify "python3 -m unittest -q"` in
+`/home/me/shop` can edit `cart.py` and run that one command, and every other
+write or command is still declined.
+
 `/permissions` lists the rules in effect; `/permissions allow bash(git *)` and
 `/permissions deny write(.env)` add one for this project (`--user` for every
 project, `--project` to the shared file); `/permissions forget <rule>` removes

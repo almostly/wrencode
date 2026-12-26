@@ -1591,15 +1591,50 @@ def _tool_use(index: int, name: str, args: dict[str, Any]) -> dict[str, Any]:
     return {"type": "tool_use", "id": f"call_{index}", "name": name, "input": args}
 
 
+def _bare_tool_call(text: str) -> bool:
+    """Return whether a reply is nothing but tool calls written as untagged JSON.
+
+    Small models sometimes print {"name": "edit", "arguments": {...}} as their
+    whole message, optionally in a code fence. Nothing runs, and the model goes
+    on as if it had. Only a reply made up entirely of such objects counts, each
+    naming a known tool and giving its arguments, so prose that quotes a call
+    stays a final answer.
+    """
+    body = text.strip()
+    if fence := re.fullmatch(r"```[A-Za-z]*\s*(.*?)\s*```", body, re.DOTALL):
+        body = fence.group(1)
+    decoder = json.JSONDecoder()
+    pos = 0
+    while pos < len(body):
+        try:
+            obj, pos = decoder.raw_decode(body, pos)
+        except json.JSONDecodeError:
+            return False
+        if (
+            not isinstance(obj, dict)
+            or not {"args", "arguments", "parameters"} & obj.keys()
+            or not _call_payload(obj)
+        ):
+            return False
+        while pos < len(body) and body[pos].isspace():
+            pos += 1
+    return bool(body)
+
+
 def _garbled_tool_call(text: str, native: bool) -> str:
-    """Explain why a <tool_call> block in a reply wasn't run, or "" if there is none.
+    """Explain why a tool call written in a reply wasn't run, or "" if there is none.
 
     Native backends parse tool calls server-side, so any call left in the text
     went unrun; on the XML path an unparsed block means bad JSON or an unknown tool.
+    A reply that is only untagged tool-call JSON went unrun on either path.
     """
     m = re.search(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|\Z)", text, re.DOTALL)
     if not m:
-        return ""
+        if not _bare_tool_call(text):
+            return ""
+        if native:
+            return "it was written as text instead of through the function-calling interface"
+        return "it was written as bare JSON without the <tool_call> tags"
     body = m.group(1)
     try:
         obj, _ = json.JSONDecoder().raw_decode(body)
