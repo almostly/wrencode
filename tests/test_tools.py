@@ -673,6 +673,55 @@ class TestGarbledToolCalls(unittest.TestCase):
             "function-calling interface", app._garbled_tool_call(text, native=True)
         )
 
+    # The whole reply qwen3:4b gave on Ollama's native path instead of calling edit.
+    BARE_CALL = (
+        '{\n  "name": "edit",\n  "arguments": {\n    "path": "cart.py",\n'
+        '    "old": "return a - b",\n    "new": "return a + b"\n  }\n}'
+    )
+
+    def test_bare_json_call_is_explained(self):
+        self.assertIn(
+            "function-calling interface",
+            app._garbled_tool_call(self.BARE_CALL, native=True),
+        )
+        self.assertIn(
+            "<tool_call> tags", app._garbled_tool_call(self.BARE_CALL, native=False)
+        )
+        fenced = "```json\n" + self.BARE_CALL + "\n```"
+        self.assertTrue(app._garbled_tool_call(fenced, native=True))
+        two = self.BARE_CALL + "\n" + self.BARE_CALL
+        self.assertTrue(app._garbled_tool_call(two, native=True))
+
+    def test_bare_json_call_is_resent_not_final(self):
+        good = self.openai(
+            None,
+            [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read", "arguments": '{"path": "a.txt"}'},
+                }
+            ],
+        )
+        reason, msgs = self.loop(
+            "openai", [self.openai(self.BARE_CALL), good, self.openai("Read it.")]
+        )
+        self.assertEqual(reason, "done")
+        self.assertIn("Nothing was executed", msgs[2]["content"])
+        self.assertEqual(msgs[-1]["content"], "Read it.")
+
+    def test_json_that_is_not_a_bare_call_is_a_final_answer(self):
+        for text in (
+            'To fix it, call:\n{"name": "edit", "arguments": {"path": "a.py"}}',
+            self.BARE_CALL + "\nThat is the call I would make.",
+            '{"name": "fly", "arguments": {}}',
+            '{"name": "edit"}',
+            '{"file": "cart.py", "line": 20}',
+            '[{"name": "edit", "arguments": {}}]',
+            "",
+        ):
+            self.assertEqual(app._garbled_tool_call(text, native=True), "", text)
+
     def test_xml_unknown_tool(self):
         why = app._garbled_tool_call(
             '<tool_call>{"tool": "fly", "args": {}}</tool_call>', native=False
