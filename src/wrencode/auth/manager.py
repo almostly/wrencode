@@ -163,9 +163,34 @@ def command(args: list[str]) -> None:
     action = args[0]
     parser = argparse.ArgumentParser(prog=f"wrencode {action}", allow_abbrev=False)
     if action == "auth":
-        parser.add_argument("action", choices=["status"])
-        parser.parse_args(args[1:])
-        status()
+        parser.add_argument("action", choices=["status", "reset"])
+        parser.add_argument("provider", nargs="?", choices=["chatgpt"])
+        parser.add_argument("--account")
+        opts = parser.parse_args(args[1:])
+        if opts.action == "status":
+            if opts.provider or opts.account:
+                raise ValueError("wrencode auth status takes no provider or account")
+            status()
+            return
+        if opts.provider != "chatgpt":
+            raise ValueError("Use: wrencode auth reset chatgpt [--account NAME]")
+        account = storage.name(opts.account or "default")
+        if not sys.stdin.isatty():
+            raise ValueError("Resetting a registration requires a terminal")
+        print(
+            f"This removes the stored ChatGPT registration for {account}. The next "
+            "sign-in is not checked against the earlier account or storage choice."
+        )
+        if input(f"Type {account} to confirm: ").strip() != account:
+            raise ValueError("Reset cancelled")
+        revoked = chatgpt.reset(account)
+        print(f"Removed the ChatGPT registration for {account}.")
+        if not revoked:
+            print(
+                "The stored session could not be read, so its grant was not revoked. "
+                "Disconnect Wrencode in ChatGPT settings to end it."
+            )
+        print(f"Run wrencode login chatgpt --account {account} to register again.")
     elif action in {"login", "logout"}:
         parser.add_argument("provider", choices=SHORTCUTS)
         parser.add_argument("--account")

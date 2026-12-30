@@ -198,6 +198,30 @@ class TestConnections(Isolated):
             app.handle_slash_command("/connection mini", messages, None)
             self.assertEqual((app._SESSION_ID, messages), (mini, [first]))
 
+    def test_auth_reset_needs_a_terminal_and_the_account_name(self):
+        def run(answer, tty=True):
+            with (
+                patch.object(manager.sys.stdin, "isatty", return_value=tty),
+                patch("builtins.input", return_value=answer),
+                patch.object(auth, "reset", return_value=False) as reset,
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                try:
+                    manager.command(["auth", "reset", "chatgpt", "--account", "team"])
+                except ValueError as err:
+                    return reset.call_count, str(err)
+                return reset.call_args.args, out.getvalue()
+
+        self.assertEqual(run("team", tty=False)[0], 0)
+        self.assertEqual(run("yes"), (0, "Reset cancelled"))
+        called, said = run("team")
+        self.assertEqual(called, ("team",))
+        self.assertIn("was not revoked", said)
+        self.assertIn("wrencode login chatgpt --account team", said)
+        for bad in (["auth", "reset"], ["auth", "status", "chatgpt"]):
+            with self.assertRaises(ValueError):
+                manager.command(bad)
+
     def test_reject_destinations(self):
         for host in (
             "https://u:pw@example.org",
@@ -347,11 +371,35 @@ class TestSession(Isolated):
             with self.assertRaises(ValueError) as raised:
                 action()
             self.assertIn(str(path), str(raised.exception))
-            self.assertIn("login chatgpt --account default", str(raised.exception))
+            self.assertIn("auth reset chatgpt --account default", str(raised.exception))
         self.assertEqual(json.loads(path.read_text()), {"sealed": "not-a-token"})
-        path.unlink()
+        with patch.object(auth, "_request") as request:
+            self.assertFalse(auth.reset())  # nothing readable to revoke
+            request.assert_not_called()
+        self.assertFalse(path.exists())
         self.login()
         self.assertEqual(auth.access("default"), "secret-access")
+
+    def test_reset_revokes_a_readable_session_and_drops_the_binding(self):
+        self.login()
+        path = self.root / "auth" / "default.json"
+        with (
+            patch.object(auth, "_endpoint", return_value="revoke"),
+            patch.object(auth, "_request") as request,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(auth.reset())
+        self.assertEqual(request.call_args.args[1]["token"], "secret-refresh")
+        self.assertFalse(path.exists())
+        with self.assertRaises(ValueError):
+            auth.reset()  # nothing stored any more
+        with (
+            patch.object(
+                auth, "_browser", return_value=(self.grant, "issued", "nonce")
+            ),
+            patch.object(auth, "_identity", return_value="another"),
+        ):
+            auth.login()  # a different identity may register after a reset
 
     def test_refresh_rotates_once_and_logout_retains_binding(self):
         self.grant["expires_in"] = 1

@@ -265,8 +265,8 @@ def _locked(account: str) -> Generator[tuple[Path, str, dict[str, Any]], None, N
             # Stay closed: an unreadable record is never replaced automatically,
             # because that would skip the account and storage checks in login.
             raise ValueError(
-                f"{err} If the session cannot be recovered, delete {path} and "
-                f"run: wrencode login chatgpt --account {account}"
+                f"{err} If the session in {path} cannot be recovered, "
+                f"run: wrencode auth reset chatgpt --account {account}"
             ) from None
         yield path, host, record
 
@@ -365,6 +365,34 @@ def logout(account: str = "default") -> None:
             finally:
                 _clear(path, record)
     print(f"Signed out locally ({account}).")
+
+
+def reset(account: str = "default") -> bool:
+    """Remove one account's registration so the next sign-in starts over.
+
+    This is the deliberate way past a record that can no longer be read. It
+    drops the account and storage binding that login otherwise enforces, so
+    the caller confirms with the person first. A readable session is signed
+    out and its grant revoked before the record goes. Returns whether that
+    was possible; an unreadable record's grant cannot be revoked from here.
+    """
+    from .. import backends
+
+    try:
+        from filelock import FileLock
+    except ImportError:
+        raise ValueError(INSTALL) from None
+    path = backends.CONFIG_DIR / "auth" / (storage.name(account) + ".json")
+    if not path.exists():
+        raise ValueError(f"No ChatGPT registration is stored for {account}")
+    try:
+        logout(account)
+        revoked = True
+    except ValueError:
+        revoked = False
+    with FileLock(str(path.with_suffix(".lock")), timeout=10):
+        path.unlink(missing_ok=True)
+    return revoked
 
 
 def access(account: str, rejected: str = "") -> str:

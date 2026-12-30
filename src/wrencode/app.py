@@ -2731,6 +2731,7 @@ def print_help() -> None:
     print("login chatgpt [--account NAME] [--file-store]   Continue with ChatGPT")
     print("login openai|anthropic|openrouter [--account NAME]  store an API key")
     print("auth status | logout PROVIDER [--account NAME]")
+    print("auth reset chatgpt [--account NAME]")
     print("connect NAME --backend ID [--host URL] [--model ID] [--account NAME]")
     print("connections | disconnect NAME")
     print("doctor | config show | models | tools    inspect the current configuration")
