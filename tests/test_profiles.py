@@ -171,6 +171,15 @@ class TestModelProfile(unittest.TestCase):
         )
         self.assertIn(mock.call("large"), price.call_args_list)
 
+    def test_empty_reply_nudge_keeps_roles_alternating(self):
+        self.apply({"empty_responses": 2})
+        messages = [{"role": "user", "content": "read x"}]
+        replies = [self.reply(""), self.reply("done")]
+        with mock.patch.object(backends, "_http_post", side_effect=replies):
+            self.assertEqual(app.run_agent_turn(messages, "system", None), "done")
+        roles = [m["role"] for m in messages]
+        self.assertEqual(roles, ["user", "assistant", "user", "assistant"])
+
     def test_empty_and_malformed_retries_remain_bounded(self):
         self.apply({"empty_responses": 2, "malformed_calls": 0}, fallback_model="large")
         for reply, count, reason in [

@@ -83,6 +83,8 @@ def run_agent_turn(
                     raise
                 ui.print_system("⟳ Context limit hit, compacting and retrying")
                 retried_overflow = True
+                if backends.RUN is not None:
+                    backends.RUN.rejected(backends.USAGE)
                 app.auto_compact(messages, mlx_state)
                 iters -= 1
                 continue
@@ -158,6 +160,8 @@ def run_agent_turn(
                 ):
                     return "empty_response"
                 empty_nudges += 1
+                # Keep the roles alternating: Bedrock rejects two user turns in a row.
+                messages.append({"role": "assistant", "content": "(empty reply)"})
                 messages.append(
                     {
                         "role": "user",
