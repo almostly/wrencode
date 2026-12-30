@@ -40,6 +40,16 @@ class RunContext:
             raise CostLimitError("Estimated model cost limit reached")
         self.requests += 1
 
+    def rejected(self, usage: Any) -> None:
+        """Forget one request the provider refused for size before running it.
+
+        A prompt rejected as too long reports no usage because none was spent.
+        Without this, the compaction and retry that follow would be blocked as
+        if usage had gone missing. Other failures keep blocking the next call.
+        """
+        if self.max_cost is not None and self.requests > usage.session_calls:
+            self.requests -= 1
+
     def record(self, name: str, args: dict[str, Any], result: str) -> None:
         """Count top-level tool attempts and distinct successful file tool targets."""
         if name == "respond":

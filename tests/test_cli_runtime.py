@@ -117,6 +117,37 @@ class TestCliRuntime(unittest.TestCase):
         self.assertEqual((code, result["stop_reason"]), (1, "max_cost"))
         self.assertIn("usage", result["error"])
 
+    def test_cost_limit_allows_retry_after_size_rejection(self):
+        attempts = []
+
+        def reply(*args, **kwargs):
+            backends.USAGE.begin_call()
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("HTTP 400: prompt is too long")
+            backends.USAGE.add(10, 0, 0, 5, cost=0.01)
+            return "done"
+
+        with (
+            mock.patch.dict(os.environ, {"WRENCODE_PRICE": "1,2"}),
+            mock.patch.object(app, "auto_compact"),
+        ):
+            code, (result,) = self.execute(reply, max_cost=1, max_turns=3)
+        self.assertEqual((code, result["stop_reason"], self.calls), (0, "done", 2))
+
+    def test_cost_limit_still_blocks_after_other_failures(self):
+        from wrencode.runtime.context import CostLimitError, RunContext
+
+        run, usage = RunContext(max_cost=1), backends.Usage()
+        run.before_request(usage)
+        with self.assertRaises(CostLimitError):
+            run.before_request(usage)  # the first request never reported usage
+        run.rejected(usage)
+        run.before_request(usage)
+        usage.add(1, 0, 0, 1, cost=0.01)
+        run.rejected(usage)  # nothing outstanding: a recorded request stays counted
+        self.assertEqual(run.requests, 1)
+
     def test_inspection_no_secrets(self):
         for command in (["doctor"], ["tools"], ["config", "show"], ["models"]):
             with (
