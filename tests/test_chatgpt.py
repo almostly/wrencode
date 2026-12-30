@@ -159,6 +159,45 @@ class TestConnections(Isolated):
             app.handle_slash_command("/connection other", messages, None)
             self.assertEqual(messages, [second])
 
+    def test_slash_switch_resumes_latest_store_session(self):
+        class Store:
+            def __init__(self):
+                self.sessions, self.rows = {}, {}
+
+            def latest_session(self, workspace):
+                return self.sessions.get(workspace)
+
+            def new_session(self, workspace, backend, model):
+                self.sessions[workspace] = len(self.sessions) + 1
+                return self.sessions[workspace]
+
+            def save(self, session, messages):
+                self.rows[session] = list(messages)
+
+            def load(self, session):
+                return list(self.rows.get(session, []))
+
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+            manager.command(["connect", "other", "--backend", "ollama"])
+        first = {"role": "user", "content": "for mini"}
+        messages = []
+        store = Store()
+        with (
+            patch.object(backends, "load_model", return_value=None),
+            patch.object(app, "_STORE", store),
+            patch.object(app, "_SESSION_ID", store.new_session("start", "", "")),
+            redirect_stdout(io.StringIO()),
+        ):
+            app.handle_slash_command("/connection mini", messages, None)
+            mini = app._SESSION_ID
+            messages.append(first)
+            app.handle_slash_command("/connection other", messages, None)
+            self.assertEqual(messages, [])
+            self.assertNotEqual(app._SESSION_ID, mini)
+            app.handle_slash_command("/connection mini", messages, None)
+            self.assertEqual((app._SESSION_ID, messages), (mini, [first]))
+
     def test_reject_destinations(self):
         for host in (
             "https://u:pw@example.org",

@@ -255,7 +255,7 @@ threshold. **The final request can overshoot.** It uses reported usage and
 [configured rates](#token-usage-and-spend), disables HTTP retries and serializes
 delegates. Unknown pricing or an active fallback model fails setup. Missing
 usage blocks the next call, except after a prompt the provider rejects as too
-long, which is compacted and retried once. The threshold covers model requests including
+long with an HTTP 400, 413 or 422, which is compacted and retried once. The threshold covers model requests including
 compaction and delegates within the run. External tool charges are excluded.
 
 The text summary goes to stderr. JSON adds a `summary` with elapsed seconds,

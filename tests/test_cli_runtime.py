@@ -135,6 +135,18 @@ class TestCliRuntime(unittest.TestCase):
             code, (result,) = self.execute(reply, max_cost=1, max_turns=3)
         self.assertEqual((code, result["stop_reason"], self.calls), (0, "done", 2))
 
+    def test_cost_limit_blocks_retry_after_unconfirmed_size_failure(self):
+        def reply(*args, **kwargs):
+            backends.USAGE.begin_call()
+            raise RuntimeError("stream closed: prompt is too long")
+
+        with (
+            mock.patch.dict(os.environ, {"WRENCODE_PRICE": "1,2"}),
+            mock.patch.object(app, "auto_compact"),
+        ):
+            code, (result,) = self.execute(reply, max_cost=1, max_turns=3)
+        self.assertEqual((code, result["stop_reason"], self.calls), (1, "max_cost", 2))
+
     def test_cost_limit_still_blocks_after_other_failures(self):
         from wrencode.runtime.context import CostLimitError, RunContext
 

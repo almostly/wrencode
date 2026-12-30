@@ -1910,14 +1910,14 @@ def handle_slash_command(
         # Never carry one connection's messages to another provider.
         messages.clear()
         backends.USAGE = backends.Usage()
+        # Resume what this connection last saved, as launching with -c NAME does.
+        # Starting empty would overwrite a file history at the next save.
         if _STORE is not None:
-            _SESSION_ID = _STORE.new_session(
-                _history_workspace(), backends.BACKEND, backends.MODEL
+            workspace = _history_workspace()
+            _SESSION_ID = _STORE.latest_session(workspace) or _STORE.new_session(
+                workspace, backends.BACKEND, backends.MODEL
             )
-        else:
-            # The file holds this connection's one conversation, as -c NAME resumes
-            # it. Starting empty would overwrite it at the next save.
-            messages[:] = load_history()
+        messages[:] = load_history()
         ui.print_system(
             f"Using {alias} ({backends.MODEL}), "
             + (

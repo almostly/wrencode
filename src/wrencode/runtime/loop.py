@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
 from .. import backends, ui
+
+# A request the provider turned down before running it, as _http_post reports it.
+_SIZE_REJECTION = re.compile(r"HTTP (400|413|422)\b")
 
 
 def run_agent_turn(
@@ -83,7 +87,9 @@ def run_agent_turn(
                     raise
                 ui.print_system("⟳ Context limit hit, compacting and retrying")
                 retried_overflow = True
-                if backends.RUN is not None:
+                # Only a provider's own refusal of the request is known to be
+                # unbilled; any other failure that mentions context stays counted.
+                if backends.RUN is not None and _SIZE_REJECTION.match(str(err)):
                     backends.RUN.rejected(backends.USAGE)
                 app.auto_compact(messages, mlx_state)
                 iters -= 1
@@ -104,6 +110,8 @@ def run_agent_turn(
                 garbled_nudges += 1
                 if garbled_nudges > profile.malformed_calls:
                     return "malformed_tool_call"
+                # The dropped reply still takes its turn, so roles keep alternating.
+                messages.append({"role": "assistant", "content": "(invalid tool call)"})
                 messages.append(
                     {
                         "role": "user",

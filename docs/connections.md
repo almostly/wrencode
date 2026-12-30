@@ -171,9 +171,9 @@ fragments are rejected.
 modifying them. You can combine this with `--profile PATH`. Named connections
 use separate conversation history. In a running terminal, `/connection`
 lists choices. For Wrencode backends, `/connection NAME` leaves the current
-conversation behind and clears session auto-approval. With file history it
-resumes that connection's saved conversation, as `-c NAME` does; use `/clear`
-to start over. With the Postgres store it opens a new session. The workspace, project instructions, MCP configuration
+conversation behind and clears session auto-approval. It resumes that
+connection's latest saved conversation, as `-c NAME` does; use `/clear` to
+start over. The workspace, project instructions, MCP configuration
 and any enabled shared memory remain available.
 
 Names use lowercase letters, digits, hyphens and underscores and start with
