@@ -1,0 +1,434 @@
+"""Plan authorization, signed identity, renewal and stateless Responses execution."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
+
+from wrencode import app, backends, configure
+from wrencode.auth import chatgpt as auth
+from wrencode.auth import manager, storage
+from wrencode.providers import responses
+
+EXTRA = all(importlib.util.find_spec(m) for m in ("cryptography", "jwt", "filelock"))
+
+
+class Isolated(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        for context in (
+            patch.dict(os.environ, {"WRENCODE_WORKSPACE": tmp.name}, clear=True),
+            patch.multiple(manager, ACTIVE="", PENDING=""),
+            patch.object(auth, "ACCOUNT", "default"),
+            patch.multiple(
+                backends, **{k: v for k, v in vars(backends).items() if k.isupper()}
+            ),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+        backends.CONFIG_DIR = self.root
+        backends.CONFIG_FILE = self.root / "config.json"
+
+
+class TestConnections(Isolated):
+    def test_explicit_keyring_account_overrides_environment_without_copying_keys(self):
+        os.environ["ANTHROPIC_API_KEY"] = "ambient"
+        with (
+            patch.object(storage, "native_vault") as create_vault,
+            patch.object(manager.sys.stdin, "isatty", return_value=True),
+            patch.object(manager.getpass, "getpass", return_value="vault-key"),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            vault = create_vault.return_value
+            manager.command(["login", "anthropic", "--account", "work"])
+            vault.set_password.assert_called_once_with(
+                "wrencode.api.anthropic", "work", "vault-key"
+            )
+            vault.get_password.return_value = "vault-key"
+            manager.command(
+                ["connect", "work", "--backend", "anthropic", "--account", "work"]
+            )
+            manager.select("work")
+            self.assertEqual(backends.API_KEY, "vault-key")
+            self.assertEqual(configure._api_key_for_backend("anthropic"), "vault-key")
+            with patch.object(manager.claude, "status", return_value=(1, "signed out")):
+                manager.command(["auth", "status"])
+            manager.command(["logout", "anthropic", "--account", "work"])
+            vault.delete_password.assert_called_once_with(
+                "wrencode.api.anthropic", "work"
+            )
+            self.assertNotIn("vault-key", out.getvalue())
+            self.assertNotIn("ambient", out.getvalue())
+            self.assertNotIn(
+                "vault-key", (self.root / "connections" / "work.json").read_text()
+            )
+            vault.get_password.return_value = None
+            with self.assertRaises(ValueError):
+                manager.select("work")
+
+    def test_scoped_host_and_account(self):
+        os.environ.update(
+            MODEL="ambient",
+            OLLAMA_HOST="http://localhost:1111",
+            OPENAI_API_KEY="sk-test",
+        )
+        with redirect_stdout(io.StringIO()):
+            manager.command(
+                [
+                    "connect",
+                    "mini",
+                    "--backend",
+                    "ollama",
+                    "--host",
+                    "https://mini.example",
+                    "--model",
+                    "small",
+                ]
+            )
+            manager.command(
+                ["connect", "home", "--backend", "chatgpt", "--account", "personal"]
+            )
+        self.assertEqual(
+            manager.process(["-p", "hello", "-c", "mini"]), ["-p", "hello"]
+        )
+        configure.resolve_configuration()
+        self.assertEqual(backends.MODEL, "small")
+        self.assertEqual(backends.API_BASE, "https://mini.example/v1/chat/completions")
+        path = app.history_file_path()
+        manager.select("home")
+        self.assertEqual(auth.ACCOUNT, "personal")
+        self.assertEqual(backends.API_KEY, "")
+        self.assertNotEqual(path, app.history_file_path())
+        self.assertEqual(backends.ollama_host(), "http://localhost:1111")
+        self.assertNotIn(
+            "sk-test", (self.root / "connections" / "home.json").read_text()
+        )
+        self.assertFalse(backends.CONFIG_FILE.exists())
+
+    def test_slash_switch_drops_messages_and_rolls_back_failure(self):
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+        messages = [{"role": "user", "content": "private"}]
+        with patch.object(backends, "load_model", return_value=None):
+            app.handle_slash_command("/connection mini", messages, None)
+        self.assertFalse(messages)
+        messages.append({"role": "user", "content": "new"})
+        with (
+            patch.object(backends, "load_model", side_effect=ValueError("no account")),
+            self.assertRaises(ValueError),
+        ):
+            app.handle_slash_command("/connection chatgpt", messages, None)
+        self.assertEqual((manager.ACTIVE, backends.BACKEND), ("mini", "ollama"))
+        self.assertTrue(messages)
+
+    def test_reject_destinations(self):
+        for host in (
+            "https://u:pw@example.org",
+            "http://remote",
+            "https://mini/?token=secret",
+        ):
+            with self.assertRaises(ValueError):
+                manager.command(
+                    ["connect", "bad", "--backend", "ollama", "--host", host]
+                )
+        with self.assertRaises(ValueError):
+            manager.command(
+                [
+                    "connect",
+                    "bad",
+                    "--backend",
+                    "chatgpt",
+                    "--host",
+                    "https://example.org",
+                ]
+            )
+        with self.assertRaises(ValueError):
+            manager.select("../x")
+
+
+class TestOAuthProtocol(Isolated):
+    def test_callback_validation(self):
+        prefix = "/auth/callback?state=ok&code=c"
+        self.assertIsNone(auth._callback(prefix, "bad", ""))
+        self.assertEqual(auth._callback(prefix, "ok", "issued"), ("c", "issued"))
+        for path, client in (
+            (prefix, ""),
+            (prefix + "&client_id=dynamic_agent_client", ""),
+            (prefix + "&client_id=b", "a"),
+            (prefix + "&error=access_denied", "a"),
+            (prefix + "&code=other", "a"),
+        ):
+            with self.assertRaises(ValueError):
+                auth._callback(path, "ok", client)
+
+    def test_bearer_is_not_plan_permission(self):
+        with self.assertRaises(ValueError):
+            auth._credentials({"scope": "openid email", "access_token": "x"}, {})
+
+    def test_browser_loopback(self):
+        requests = []
+
+        def browser(url):
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            requests.append(params)
+
+            def visit():
+                callback = params["redirect_uri"][0]
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(
+                    callback
+                    + "?state="
+                    + params["state"][0]
+                    + "&code=ok&client_id=issued",
+                    timeout=5,
+                ) as response:
+                    response.read()
+
+            threading.Thread(target=visit, daemon=True).start()
+            return True
+
+        with (
+            patch.object(auth.webbrowser, "open", browser),
+            patch.object(auth, "_request", return_value={}) as exchange,
+        ):
+            _, client, nonce = auth._browser("", "host")
+        query = requests[0]
+        self.assertEqual((client, nonce), ("issued", query["nonce"][0]))
+        self.assertEqual(query["client_id"], [auth.DYNAMIC])
+        form = exchange.call_args.args[1]
+        self.assertEqual(form["client_id"], client)
+        self.assertEqual(form["redirect_uri"], query["redirect_uri"][0])
+        challenge = (
+            base64.urlsafe_b64encode(
+                hashlib.sha256(form["code_verifier"].encode()).digest()
+            )
+            .decode()
+            .rstrip("=")
+        )
+        self.assertEqual(query["code_challenge"], [challenge])
+
+
+@unittest.skipUnless(EXTRA, "requires chatgpt extra")
+class TestSession(Isolated):
+    def setUp(self):
+        super().setUp()
+        from cryptography.fernet import Fernet
+
+        box = patch.object(
+            storage, "cipher", return_value=Fernet(Fernet.generate_key())
+        )
+        box.start()
+        self.addCleanup(box.stop)
+        self.grant = {
+            "access_token": "secret-access",
+            "refresh_token": "secret-refresh",
+            "id_token": "id",
+            "scope": auth.SCOPE,
+            "expires_in": 3600,
+            "token_type": "Bearer",
+        }
+
+    def login(self):
+        with (
+            patch.object(
+                auth, "_browser", return_value=(self.grant, "issued", "nonce")
+            ),
+            patch.object(auth, "_identity", return_value="original"),
+        ):
+            auth.login()
+
+    def test_signed_identity(self):
+        import jwt
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+        jwk["kid"] = "test"
+        claims = {
+            "iss": auth.ISSUER,
+            "aud": "client",
+            "sub": "user",
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 600,
+            "nonce": "nonce",
+        }
+        token = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "test"})
+        with (
+            patch.object(auth, "_endpoint", return_value="jwks"),
+            patch.object(auth, "_request", return_value={"keys": [jwk]}),
+        ):
+            self.assertEqual(auth._identity(token, "client", "nonce"), "user")
+            for client, nonce in (("bad", "nonce"), ("client", "bad")):
+                with self.assertRaises(ValueError):
+                    auth._identity(token, client, nonce)
+
+    def test_refresh_rotates_once_and_logout_retains_binding(self):
+        self.grant["expires_in"] = 1
+        self.login()
+        self.assertNotIn("secret", (self.root / "auth" / "default.json").read_text())
+        rotated = {
+            **self.grant,
+            "refresh_token": "rotated",
+            "access_token": "next",
+            "expires_in": 3600,
+        }
+        with (
+            patch.object(auth, "_request", return_value=rotated) as request,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            self.assertEqual(
+                list(pool.map(auth.access, ["default", "default"])), ["next", "next"]
+            )
+            request.assert_called_once()
+            self.assertNotIn("scope", request.call_args.args[1])
+        with (
+            patch.object(auth, "_request", return_value={}) as revoke,
+            patch.object(auth, "_endpoint", return_value="url"),
+        ):
+            auth.logout()
+            self.assertEqual(revoke.call_args.args[1]["token"], "rotated")
+        with auth._locked("default") as (_, _, record):
+            self.assertEqual(record["client_id"], "issued")
+            self.assertNotIn("refresh_token", record)
+        with self.assertRaises(ValueError):
+            auth.access("default")
+
+    def test_invalid_identity_does_not_replace_account(self):
+        self.login()
+        with (
+            patch.object(
+                auth, "_browser", return_value=(self.grant, "issued", "nonce")
+            ),
+            patch.object(auth, "_identity", return_value="different"),
+            self.assertRaises(ValueError),
+        ):
+            auth.login()
+        self.assertEqual(auth.access("default"), "secret-access")
+
+    def test_transient_and_permanent_failures(self):
+        self.login()
+        with (
+            patch.object(auth, "_request", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            auth.access("default", "secret-access")
+        self.assertEqual(auth.access("default"), "secret-access")
+        with (
+            patch.object(auth, "_request", side_effect=auth.Expired),
+            self.assertRaises(auth.Expired),
+        ):
+            auth.access("default", "secret-access")
+        with self.assertRaises(ValueError):
+            auth.access("default")
+
+
+def stream(event):
+    return io.BytesIO(("data: " + json.dumps(event) + "\n\n").encode())
+
+
+class TestResponses(Isolated):
+    def test_real_loop_with_tool_and_usage(self):
+        (self.root / "example").write_text("answer")
+        os.environ.update(BACKEND="chatgpt", MODEL="model", WRENCODE_PRICE="1,2")
+        tool = {
+            "type": "function_call",
+            "namespace": "wrencode",
+            "call_id": "c",
+            "name": "read",
+            "arguments": '{"path":"example"}',
+        }
+        msg = {"type": "message", "content": [{"type": "output_text", "text": "done"}]}
+        replies = [
+            stream(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "output": [item],
+                        "usage": {"input_tokens": 11, "output_tokens": 5},
+                    },
+                }
+            )
+            for item in (tool, msg)
+        ]
+        with (
+            patch.object(auth, "access", return_value="secret"),
+            patch.object(responses, "open_url", side_effect=replies) as post,
+            redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            code = app.run_headless(
+                "read example",
+                "json",
+                required_tools=("read",),
+                extensions=False,
+                max_turns=3,
+            )
+        self.assertEqual(code, 0, (out.getvalue(), err.getvalue()))
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["completion"]["passed"])
+        self.assertEqual(result["usage"]["input_tokens"], 22)
+        self.assertNotIn("cost_usd", result)
+        self.assertNotIn("secret", out.getvalue() + err.getvalue())
+        request = post.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.openai.com/v1/responses")
+        body = json.loads(request.data)
+        self.assertTrue(body["stream"])
+        self.assertFalse(body["store"])
+        self.assertFalse(
+            {"temperature", "max_output_tokens", "previous_response_id"} & body.keys()
+        )
+        self.assertEqual(body["tools"][0]["type"], "namespace")
+        self.assertEqual(body["input"][-1]["call_id"], "c")
+        self.assertIn("answer", body["input"][-1]["output"])
+
+    def test_no_partial_success_or_api_key_fallback(self):
+        for event in (
+            {"type": "response.failed"},
+            {"type": "response.incomplete"},
+            {"type": "response.output_text.delta", "delta": "done"},
+        ):
+            with (
+                patch.object(auth, "access", return_value="secret"),
+                patch.object(responses, "open_url", return_value=stream(event)),
+                self.assertRaises(ValueError),
+            ):
+                responses.generate("id", "system", [], [])
+
+    def test_retry_401_once_and_filter_models(self):
+        data = {
+            "models": [
+                {"slug": "good", "visibility": "list"},
+                {"slug": "hidden", "visibility": "hide"},
+            ]
+        }
+        error = urllib.error.HTTPError("url", 401, "denied", {}, io.BytesIO())
+        with (
+            patch.object(auth, "access", side_effect=["old", "new"]) as access,
+            patch.object(
+                responses,
+                "open_url",
+                side_effect=[error, io.BytesIO(json.dumps(data).encode())],
+            ) as get,
+        ):
+            self.assertEqual(responses.models(), ["good"])
+            access.assert_called_with("default", rejected="old")
+            self.assertEqual(
+                get.call_args.args[0].get_header("Authorization"), "Bearer new"
+            )

@@ -1,0 +1,146 @@
+"""Exercise the CLI through the real loop with scripted provider responses."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import pathlib
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+from wrencode import app, backends, configure
+from wrencode.cli import commands
+from wrencode.profiles import ModelProfile
+
+
+class TestCliRuntime(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = pathlib.Path(root.name)
+        (self.root / "file").write_text("ok")
+        for patch in (
+            mock.patch.dict(os.environ, {"WRENCODE_WORKSPACE": root.name}),
+            mock.patch.object(configure, "resolve_configuration"),
+            mock.patch.object(backends, "load_model", return_value=None),
+            mock.patch.multiple(
+                backends,
+                BACKEND="local",
+                MODEL="fixture",
+                PROFILE=ModelProfile(),
+                API_KEY="secret",
+            ),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("WRENCODE_AUTO_APPROVE", None)
+        os.environ.pop("WRENCODE_PRICE", None)
+        self.read = '<tool_call>{"tool":"read","args":{"path":"file"}}</tool_call>'
+
+    def execute(self, replies, fmt="json", **options):
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                backends, "get_response", side_effect=replies
+            ) as provider,
+            redirect_stdout(out),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = app.run_headless("do it", fmt, extensions=False, **options)
+        self.calls = provider.call_count
+        return code, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_plain_gate_requires_proof(self):
+        code, (result,) = self.execute(
+            ["done", self.read, "really done"], required_tools=("read",)
+        )
+        self.assertEqual(
+            (code, result["num_turns"], result["summary"]["tool_calls"]), (0, 3, 1)
+        )
+        self.assertTrue(result["completion"]["passed"])
+        self.assertEqual(result["completion"]["successful_tools"], ["read"])
+        self.assertNotIn("tool_trace", result)
+
+    def test_gate_blocks_unavailable_tools_and_unsubstantiated_claims(self):
+        code, (result,) = self.execute([], required_tools=("missing",))
+        self.assertEqual((code, self.calls), (1, 0))
+        self.assertIn("missing", result["error"])
+        code, (result,) = self.execute(["done"] * 3, required_tools=("read",))
+        self.assertEqual((code, result["stop_reason"]), (1, "requirements_unmet"))
+        self.assertFalse(result["completion"]["passed"])
+
+    def test_structured_gate_requires_proof(self):
+        reply = '<tool_call>{"tool":"respond","args":{"ok":true}}</tool_call>'
+        code, (result,) = self.execute(
+            [reply, self.read, reply],
+            schema={"type": "object"},
+            required_tools=("read",),
+        )
+        self.assertEqual(
+            (code, result["structured_output"], self.calls), (0, {"ok": True}, 3)
+        )
+
+    def test_jsonl_and_shared_turn_budget(self):
+        with mock.patch.object(app, "run_verify", return_value=(False, "failed")):
+            code, events = self.execute(
+                [self.read, "done"], "jsonl", verify="check", max_turns=2
+            )
+        self.assertEqual(
+            [e["type"] for e in events],
+            [
+                "run.started",
+                "tool.started",
+                "tool.completed",
+                "verification.completed",
+                "run.completed",
+            ],
+        )
+        result = events[-1]["result"]
+        self.assertEqual((code, self.calls, result["stop_reason"]), (1, 2, "max_turns"))
+        self.assertEqual(result["summary"]["verification_attempts"], 1)
+
+    def test_unpriced_run_fails_before_request(self):
+        code, (result,) = self.execute([], max_cost=1)
+        self.assertEqual((code, self.calls), (1, 0))
+        self.assertIn("pricing", result["error"])
+
+    def test_missing_usage_prevents_second_request(self):
+        def reply(*args, **kwargs):
+            backends.USAGE.begin_call()
+            return self.read
+
+        with mock.patch.dict(os.environ, {"WRENCODE_PRICE": "1,2"}):
+            code, (result,) = self.execute(reply, max_cost=1, max_turns=3)
+        self.assertEqual((code, result["stop_reason"]), (1, "max_cost"))
+        self.assertIn("usage", result["error"])
+
+    def test_inspection_no_secrets(self):
+        for command in (["doctor"], ["tools"], ["config", "show"], ["models"]):
+            with (
+                redirect_stdout(io.StringIO()) as out,
+                mock.patch.object(
+                    configure, "list_models_for_backend", return_value=["fixture"]
+                ),
+            ):
+                self.assertEqual(commands.inspect_command(command), 0)
+            self.assertNotIn("secret", out.getvalue())
+            if command[0] == "config":
+                self.assertEqual(json.loads(out.getvalue())["model"], "fixture")
+
+    def test_options(self):
+        options = commands.run_options(
+            ["--require-tool=read", "--require-tool", "edit", "--max-cost", "0.1"]
+        )
+        self.assertEqual(options, {"required_tools": ("read", "edit"), "max_cost": 0.1})
+        for arg in (
+            "--max-cost=NaN",
+            "--max-cost=0",
+            "--require-tool",
+            "--verify",
+            "--require-tool=respond",
+        ):
+            with self.assertRaises(ValueError):
+                commands.run_options([arg])

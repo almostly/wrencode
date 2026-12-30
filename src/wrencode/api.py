@@ -6,6 +6,7 @@ operating-system users, files, networks or tenants. Use containers for that.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import math
 import os
@@ -15,17 +16,27 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 from . import otel, processes
 from .completion import CompletionGate
 from .custom_tools import CustomTool
+from .runtime.events import RunEvent
 from .sampling import Sampling
 
 if TYPE_CHECKING:
     from .swarm import SwarmTool
+
+# Private per-invocation channel. Keep the public run() and worker protocol
+# unchanged for non-streaming callers, including concurrent runs of one Agent.
+_EVENT_FD: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "wrencode_event_fd", default=None
+)
 
 _BACKENDS = frozenset(
     {"openai", "anthropic", "openrouter", "tinker", "openai-compatible", "ollama"}
@@ -123,6 +134,7 @@ class AgentResult:
     session: str = ""
     context_units: tuple[dict[str, Any], ...] = ()
     context_units_dropped: int = 0
+    summary: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -157,6 +169,7 @@ class Agent:
     peers_namespace: str = "default"
     peers_dir: str = ""
     inbound: str = "accept"
+    profile: str = ""
 
     def __post_init__(self) -> None:
         """Normalize the workspace and freeze caller-supplied policy sequences."""
@@ -179,6 +192,10 @@ class Agent:
         if not root.is_dir():
             raise ValueError("workspace must be a directory")
         object.__setattr__(self, "workspace", root)
+        if self.profile:
+            object.__setattr__(
+                self, "profile", str(pathlib.Path(self.profile).expanduser().resolve())
+            )
         for name in ("tools", "allow", "deny"):
             values = getattr(self, name)
             if isinstance(values, str):
@@ -262,6 +279,55 @@ class Agent:
             raise ValueError("peers directory must be outside the workspace")
         object.__setattr__(self, "peers_dir", str(directory))
 
+    def stream(
+        self,
+        prompt: str,
+        *,
+        cancel: Cancellation | None = None,
+        **options: Any,
+    ) -> Generator[RunEvent, None, None]:
+        """Yield live metadata and a final AgentResult using the options of run().
+
+        Closing this generator cancels the worker. Use contextlib.closing if a
+        consumer may stop early. Exceptions propagate with the same types as run().
+        """
+        stopped = threading.Event()
+
+        class StopSignal:
+            """Combine caller cancellation with a consumer closing the stream."""
+
+            def is_set(self) -> bool:
+                """Stop when either cancellation source is active."""
+                return stopped.is_set() or (cancel is not None and cancel.is_set())
+
+        def invoke() -> AgentResult:
+            """Run under the caller's tracing context, closing the pipe on all exits."""
+            token = _EVENT_FD.set(writer)
+            try:
+                return self.run(prompt, cancel=StopSignal(), **options)
+            finally:
+                _EVENT_FD.reset(token)
+                os.close(writer)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader, writer = os.pipe()
+            with os.fdopen(reader, encoding="utf-8", errors="replace") as channel:
+                try:
+                    future = pool.submit(contextvars.copy_context().run, invoke)
+                except BaseException:
+                    os.close(writer)
+                    raise
+                try:
+                    for line in channel:
+                        if line.endswith("\n") and line.startswith("wrencode-event "):
+                            yield RunEvent(**json.loads(line.split(" ", 1)[1]))
+                    result = future.result()
+                finally:
+                    stopped.set()
+        yield RunEvent(
+            "run.completed", name=result.model, status=result.stop_reason, result=result
+        )
+
     def run(
         self,
         prompt: str,
@@ -272,6 +338,7 @@ class Agent:
         timeout: float = 300,
         trace: str = "off",
         max_model_calls: int | None = None,
+        max_cost: float | None = None,
         cancel: Cancellation | None = None,
         session: str | None = None,
         telemetry: bool | None = None,
@@ -298,6 +365,13 @@ class Agent:
             type(max_model_calls) is not int or max_model_calls < 1
         ):
             raise ValueError("max_model_calls must be a positive integer")
+        if max_cost is not None and (
+            isinstance(max_cost, bool)
+            or not isinstance(max_cost, (int, float))
+            or not math.isfinite(max_cost)
+            or max_cost <= 0
+        ):
+            raise ValueError("max_cost must be positive and finite")
         session = session if session is not None else self.session
         peers_key_file = ""
         if session is not None:
@@ -341,6 +415,7 @@ class Agent:
             "max_turns": max_turns,
             "trace": trace,
             "max_model_calls": max_model_calls,
+            "max_cost": max_cost,
         }
         # -I avoids imports from the workspace, user site and PYTHONPATH. Insert
         # only this installation's trusted package directory (also for editable installs).
@@ -394,6 +469,7 @@ class Agent:
             session=data.get("session", ""),
             context_units=tuple(data.get("context_units", [])),
             context_units_dropped=data.get("context_units_dropped", 0),
+            summary=data.get("summary", {}),
         )
 
     def _peers_key_file(self) -> str:
@@ -444,13 +520,18 @@ class Agent:
                     "WRENCODE_NO_DOTENV": "1",
                 }
             )
+            if self.profile:
+                env["WRENCODE_PROFILE"] = self.profile
+            event_fd = _EVENT_FD.get()
+            if event_fd is not None:
+                payload["events"] = True
             proc = subprocess.Popen(
                 [sys.executable, "-I", "-c", bootstrap],
                 cwd=self.workspace,
                 env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=event_fd if event_fd is not None else subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 start_new_session=True,

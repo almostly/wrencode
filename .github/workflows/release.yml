@@ -59,11 +59,11 @@ jobs:
           echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
           uv cache clean cryptography
       - name: Install locked build tools
-        run: uv sync --locked --no-default-groups --group build --extra encryption --python 3.11
+        run: uv sync --locked --no-default-groups --group build --extra encryption --extra chatgpt --python 3.11
       - name: Verify static encryption linkage on Intel macOS
         if: matrix.os == 'macos-15-intel'
         run: |
-          uv run --frozen --no-default-groups --group build --extra encryption python - <<'PYTHON'
+          uv run --frozen --no-default-groups --group build --extra encryption --extra chatgpt python - <<'PYTHON'
           import subprocess
           from cryptography.hazmat.bindings import _rust
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -77,16 +77,16 @@ jobs:
         env:
           REQUESTED_TAG: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name) || '' }}
           PUBLISH_REQUESTED: ${{ inputs.publish || false }}
-        run: uv run --frozen --no-default-groups --group build --extra encryption python scripts/release_metadata.py
+        run: uv run --frozen --no-default-groups --group build --extra encryption --extra chatgpt python scripts/release_metadata.py
       - name: Build single-file binary
-        run: uv run --frozen --no-default-groups --group build --extra encryption pyinstaller --onefile --name wrencode --paths src src/wrencode/__main__.py
+        run: uv run --frozen --no-default-groups --group build --extra encryption --extra chatgpt pyinstaller --onefile --name wrencode --paths src src/wrencode/__main__.py
       - name: Verify the binary reports the version being released
         env:
           RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
         run: |
           ./dist/wrencode${{ matrix.bin_ext }} --version | grep -Fx "wrencode ${RELEASE_TAG#v}"
       - name: Exercise packaged native tools and encrypted memory
-        run: uv run --frozen --no-default-groups --group build --extra encryption python scripts/check_binary.py ./dist/wrencode${{ matrix.bin_ext }}
+        run: uv run --frozen --no-default-groups --group build --extra encryption --extra chatgpt python scripts/check_binary.py ./dist/wrencode${{ matrix.bin_ext }}
       - name: Rename and checksum the binary
         run: |
           mv "dist/wrencode${{ matrix.bin_ext }}" "dist/${{ matrix.artifact_name }}"

@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import threading
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Literal
+
+from .runtime.events import RunEvent
 
 
 def _interval(started: float) -> tuple[int, int]:
@@ -25,12 +28,49 @@ class Timeline:
     def __init__(self, limit: int = 2000) -> None:
         """Start disabled with an event bound."""
         self.enabled = False
+        self.publish: Callable[[RunEvent], None] | None = None
         self.content = False
         self.limit = limit
         self.events: list[dict[str, Any]] = []
         self.dropped = 0
         self.usage: dict[str, int] = {}
         self._lock = threading.Lock()
+
+    def started(
+        self, kind: Literal["model", "tool"], name: str, agent: str = ""
+    ) -> None:
+        """Publish progress without retaining extra timeline entries."""
+        if self.publish:
+            self.publish(
+                RunEvent(
+                    "tool.started" if kind == "tool" else "model.started", name, agent
+                )
+            )
+
+    def verification(self, started: float, passed: bool, phase: str) -> None:
+        """Share target verification outcomes without exposing verifier output."""
+        if not self.enabled and not self.publish:
+            return
+        start, end = _interval(started)
+        if self.publish:
+            self.publish(
+                RunEvent(
+                    "verification.completed",
+                    phase,
+                    duration=(end - start) / 1e9,
+                    passed=passed,
+                )
+            )
+        if self.enabled:
+            self._add(
+                {
+                    "kind": "verification",
+                    "name": phase,
+                    "passed": passed,
+                    "start_ns": start,
+                    "end_ns": end,
+                }
+            )
 
     def _add(self, event: dict[str, Any]) -> None:
         """Append one event within the bound."""
@@ -42,9 +82,22 @@ class Timeline:
 
     def model(self, started: float, **fields: Any) -> None:
         """Record one completed model request begun at a monotonic time; token totals ignore the bound."""
-        if not self.enabled:
+        if not self.enabled and not self.publish:
             return
         start, end = _interval(started)
+        if self.publish:
+            self.publish(
+                RunEvent(
+                    "model.completed",
+                    fields.get("request_model", ""),
+                    duration=(end - start) / 1e9,
+                    input_tokens=fields.get("input_tokens"),
+                    output_tokens=fields.get("output_tokens"),
+                    cost_usd=fields.get("cost_usd"),
+                )
+            )
+        if not self.enabled:
+            return
         with self._lock:
             for key in ("input_tokens", "output_tokens"):
                 if fields.get(key) is not None:
@@ -74,9 +127,21 @@ class Timeline:
         result: str,
     ) -> None:
         """Record one completed tool call begun at a monotonic time."""
-        if not self.enabled:
+        if not self.enabled and not self.publish:
             return
         start, end = _interval(started)
+        if self.publish:
+            self.publish(
+                RunEvent(
+                    "tool.completed",
+                    name,
+                    agent,
+                    duration=(end - start) / 1e9,
+                    status=status,
+                )
+            )
+        if not self.enabled:
+            return
         event: dict[str, Any] = {
             "kind": "tool",
             "name": name,

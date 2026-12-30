@@ -6,11 +6,13 @@ import hashlib
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .custom_tools import CustomTool
+from .tracing import TIMELINE
 from .verification import PythonVerification
 
 
@@ -124,7 +126,9 @@ class GateState:
         """Spend one shared attempt and retain the actual result while holding the lock."""
         assert self.gate.verification is not None
         self.attempts += 1
+        started = time.monotonic()
         result = self.gate.verification.verify(workspace)
+        TIMELINE.verification(started, result.get("passed") is True, phase)
         self.verification_history.append(
             {"phase": phase, "attempt": self.attempts, "verification": result}
         )

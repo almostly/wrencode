@@ -96,6 +96,16 @@ def emit(
                 start_time=event["start_ns"],
                 attributes=attributes,
             )
+        elif event.get("kind") == "verification":
+            span = tracer.start_span(
+                f"verify {event['name']}",
+                context=context,
+                kind=SpanKind.INTERNAL,
+                start_time=event["start_ns"],
+                attributes={"wrencode.verification.passed": event["passed"]},
+            )
+            if not event["passed"]:
+                span.set_status(Status(StatusCode.ERROR))
         elif event.get("kind") == "tool":
             attributes = {
                 "gen_ai.operation.name": "execute_tool",

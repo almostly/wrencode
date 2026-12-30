@@ -1,0 +1,14 @@
+{
+  "model": {
+    "context_window": 8192,
+    "tool_protocol": "native",
+    "compact_prompt": true,
+    "parallel_tools": false,
+    "tools": ["read", "edit"]
+  },
+  "recovery": {
+    "malformed_calls": 2,
+    "repeated_calls": 3,
+    "empty_responses": 2
+  }
+}

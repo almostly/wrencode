@@ -4,7 +4,34 @@
 
 [Backends](#backends) · [Tools](#tools) · [Project instructions (AGENTS.md)](#project-instructions-agentsmd) · [Headless mode](#headless-mode) · [Permission rules](#permission-rules) · [Web access](#web-access) · [MCP servers](#mcp-servers) · [Context management](#context-management) · [Shared memory and persisted messages](#shared-memory-and-persisted-messages) · [Token usage and spend](#token-usage-and-spend) · [Synthesize](#synthesize) · [Slash Commands](#slash-commands) · [In the terminal](#in-the-terminal)
 
+## Sign in and switch providers
+
+See [sign-in and named connections](connections.md) for ChatGPT plan usage,
+the [Claude Code handoff](connections.md#claude-code-and-claude-subscriptions), provider API keys, remote Ollama and separate account histories.
+`wrencode -c NAME` selects a connection for one launch. Use `/connection NAME`
+to switch during a session.
+
+## Inspect a configuration
+
+Use these commands after selecting a backend. They never start the interactive
+chooser. Pass `--profile PATH` to inspect a [JSON or TOML profile](model-profiles.md).
+
+| Command | Output |
+| --- | --- |
+| `wrencode config show` | Selected backend, model, workspace, profile, context size, protocol and built-in tools as JSON. Credentials are omitted. An explicit Ollama connection includes its server root. |
+| `wrencode tools` | Built-in tool descriptions after profile filtering. MCP servers and optional memory stores are left unloaded. Permissions still apply at execution time. |
+| `wrencode models` | Selectable model IDs including the configured choice. This can query a provider or use cached or built-in defaults. |
+| `wrencode doctor` | Workspace access, permission rules, Git status and provider diagnostics. Ollama and OpenAI-compatible servers are checked against their model catalog. Keyed providers use the configuration credential probe where available. |
+
+Doctor reports the configured protocol and context window. It does not send
+a generation request. A successful credential check cannot establish access
+to a specific hosted model.
+
 ## Backends
+
+Set `OLLAMA_HOST` to the server root for Ollama on another machine. Use
+HTTPS or a [loopback SSH forward](../evals/README.md#live-runs).
+`BACKEND=ollama wrencode doctor` checks the catalog at that address.
 
 On first run WrenCode asks you to pick a backend and saves the choice to
 `~/.wrencode/config.json`. Run `wrencode --configure` any time to change it.
@@ -15,6 +42,7 @@ saved choice, e.g. for CI.
 |--------------|----------------------------------------|----------------------|
 |`anthropic`   |Claude via Anthropic API                |binary + source       |
 |`claude-agent-sdk`|Claude Code's agent loop and tools via the Claude Agent SDK|source install, Python 3.10+|
+|`chatgpt`     |ChatGPT plan via Responses API|`chatgpt` extra or new standalone build|
 |`openai`      |GPT models via OpenAI API               |binary + source       |
 |`openrouter`  |Any model via OpenRouter                |binary + source       |
 |`tinker`      |Direct Tinker model/checkpoint inference |binary + source       |
@@ -200,7 +228,45 @@ wrencode --yes -p "Make the tests pass" --verify "python3 -m unittest -q"
   in the workspace when the agent finishes, and if it fails, sends the output
   back and lets the agent continue (up to 3 attempts in all). The result says
   `verified: true/false`, and a final failure exits `1` with
-  `stop_reason: "verify_failed"`. `--max-turns` applies to each attempt.
+  `stop_reason: "verify_failed"`. The built-in loop shares `--max-turns` across
+  attempts. The optional Claude Agent SDK applies its own limit per attempt.
+
+### Require evidence and limit spending
+
+```bash
+wrencode -p "Fix the failing tests" --require-tool read --require-tool edit \
+  --verify "python3 -m unittest -q" --max-turns 20 --max-cost 0.50
+```
+
+Configure [permission rules](#permission-rules) for the intended edits first.
+Each required tool must succeed at least once in the top-level run. A denied
+call, a delegate's action or a written claim earns no credit. Evidence survives
+verification retries. An unavailable tool fails setup. Plain replies get up to
+two reminders before `requirements_unmet`. Structured answers use the same
+evidence in the `respond` gate. The optional Claude Agent SDK owns its own loop
+and does not support these evidence or cost flags.
+
+`--verify` executes the supplied shell command directly, even without `--yes`.
+Use a trusted check in a workspace where you can safely execute the project.
+The check runs only after the tool requirements pass.
+
+`--max-cost` stops new model requests when estimated USD spend reaches the
+threshold. **The final request can overshoot.** It uses reported usage and
+[configured rates](#token-usage-and-spend), disables HTTP retries and serializes
+delegates. Unknown pricing or an active fallback model fails setup. Missing
+usage blocks the next call. The threshold covers model requests including
+compaction and delegates within the run. External tool charges are excluded.
+
+The text summary goes to stderr. JSON adds a `summary` with elapsed seconds,
+top-level tool calls excluding `respond`, distinct successful write/edit targets
+and verification attempts. Shell edits are outside the file count.
+`completion` lists required and successful tools, while `verified` reports the
+command outcome. Check `is_error` or the process exit code for overall success.
+
+Use `--output-format jsonl` for one flushed [event](python-api.md) per line.
+The final `run.completed` event carries the ordinary JSON response in `result`.
+Progress events omit tool arguments and results. The final response may
+contain sensitive data, particularly when `--trace content` is enabled.
 
 ### Structured output
 

@@ -28,6 +28,12 @@ class Sampling:
 
     def validate_backend(self, backend: str) -> None:
         """Check the narrower temperature range of Anthropic and Bedrock APIs."""
+        if backend == "chatgpt" and (
+            self.temperature is not None or self.max_tokens is not None
+        ):
+            raise ValueError(
+                "ChatGPT plan requests do not support temperature or max-output-tokens"
+            )
         if (
             backend in {"anthropic", "local", "bedrock"}
             and self.temperature is not None

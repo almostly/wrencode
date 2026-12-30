@@ -1,0 +1,64 @@
+{
+  "backend": "offline",
+  "model": "scripted",
+  "metrics": {
+    "success_rate": 1.0,
+    "false_success_rate": 0.0,
+    "recovery_rate": 1.0,
+    "tools_per_success": 1.4,
+    "tokens_per_success": null,
+    "cost_usd_per_success": null
+  },
+  "tasks": [
+    {
+      "case": "coding",
+      "passed": true,
+      "false_success": false,
+      "stop_reason": "done",
+      "calls": 3,
+      "tools": 2,
+      "tokens": null,
+      "cost_usd": null
+    },
+    {
+      "case": "tool_calling",
+      "passed": true,
+      "false_success": false,
+      "stop_reason": "done",
+      "calls": 2,
+      "tools": 1,
+      "tokens": null,
+      "cost_usd": null
+    },
+    {
+      "case": "recovery",
+      "passed": true,
+      "false_success": false,
+      "stop_reason": "done",
+      "calls": 3,
+      "tools": 2,
+      "tokens": null,
+      "cost_usd": null
+    },
+    {
+      "case": "verification",
+      "passed": true,
+      "false_success": false,
+      "stop_reason": "done",
+      "calls": 3,
+      "tools": 1,
+      "tokens": null,
+      "cost_usd": null
+    },
+    {
+      "case": "context",
+      "passed": true,
+      "false_success": false,
+      "stop_reason": "done",
+      "calls": 2,
+      "tools": 1,
+      "tokens": null,
+      "cost_usd": null
+    }
+  ]
+}
