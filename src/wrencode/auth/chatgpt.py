@@ -259,7 +259,16 @@ def _locked(account: str) -> Generator[tuple[Path, str, dict[str, Any]], None, N
         if not isinstance(host, str) or not host:
             raise ValueError("Invalid ChatGPT host registration")
     with FileLock(str(path.with_suffix(".lock")), timeout=10):
-        yield path, host, storage.load(path, host)
+        try:
+            record = storage.load(path, host)
+        except ValueError as err:
+            # Stay closed: an unreadable record is never replaced automatically,
+            # because that would skip the account and storage checks in login.
+            raise ValueError(
+                f"{err} If the session cannot be recovered, delete {path} and "
+                f"run: wrencode login chatgpt --account {account}"
+            ) from None
+        yield path, host, record
 
 
 def _credentials(tokens: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:

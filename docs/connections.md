@@ -67,6 +67,13 @@ explicitly opts into **plaintext tokens** in an owner-only file on first
 registration. Do not copy that file into a project, logs or support requests.
 A later login retains the original storage choice.
 
+A session record that cannot be read stays in place: sign-in, sign-out and
+requests fail with the reason and the record's path. This happens when the
+keyring entry was removed or the config directory was copied to another
+machine. Wrencode does not replace the record itself, because that would skip
+the account and storage checks. To register again, delete the named file and
+run `wrencode login chatgpt`.
+
 ## Claude Code and Claude subscriptions
 
 Use the [official Claude Code client](https://code.claude.com/docs/en/setup)
@@ -163,8 +170,10 @@ fragments are rejected.
 `--connection NAME` to override the default backend and model without
 modifying them. You can combine this with `--profile PATH`. Named connections
 use separate conversation history. In a running terminal, `/connection`
-lists choices. For Wrencode backends, `/connection NAME` starts a fresh conversation, clearing
-session auto-approval. The workspace, project instructions, MCP configuration
+lists choices. For Wrencode backends, `/connection NAME` leaves the current
+conversation behind and clears session auto-approval. With file history it
+resumes that connection's saved conversation, as `-c NAME` does; use `/clear`
+to start over. With the Postgres store it opens a new session. The workspace, project instructions, MCP configuration
 and any enabled shared memory remain available.
 
 Names use lowercase letters, digits, hyphens and underscores and start with

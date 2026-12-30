@@ -1907,13 +1907,25 @@ def handle_slash_command(
         state = manager.select(alias, load=True)
         close_agent_sdk_session()
         ui.SESSION_AUTO_APPROVE = False
+        # Never carry one connection's messages to another provider.
         messages.clear()
+        backends.USAGE = backends.Usage()
         if _STORE is not None:
             _SESSION_ID = _STORE.new_session(
                 _history_workspace(), backends.BACKEND, backends.MODEL
             )
-        backends.USAGE = backends.Usage()
-        ui.print_system(f"Using {alias} ({backends.MODEL}) in a new conversation")
+        else:
+            # The file holds this connection's one conversation, as -c NAME resumes
+            # it. Starting empty would overwrite it at the next save.
+            messages[:] = load_history()
+        ui.print_system(
+            f"Using {alias} ({backends.MODEL}), "
+            + (
+                f"resuming its saved conversation ({len(messages)} messages)"
+                if messages
+                else "in a new conversation"
+            )
+        )
         return "handled", state
     if cmd in {"/backend", "/configure"}:
         if manager.history_key():

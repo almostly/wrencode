@@ -138,6 +138,27 @@ class TestConnections(Isolated):
         self.assertEqual((manager.ACTIVE, backends.BACKEND), ("mini", "ollama"))
         self.assertTrue(messages)
 
+    def test_slash_switch_resumes_each_connection_history(self):
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+            manager.command(["connect", "other", "--backend", "ollama"])
+        first = {"role": "user", "content": "for mini"}
+        second = {"role": "user", "content": "for other"}
+        messages = []
+        with (
+            patch.object(backends, "load_model", return_value=None),
+            redirect_stdout(io.StringIO()),
+        ):
+            app.handle_slash_command("/connection mini", messages, None)
+            messages.append(first)
+            app.handle_slash_command("/connection other", messages, None)
+            self.assertEqual(messages, [])
+            messages.append(second)
+            app.handle_slash_command("/connection mini", messages, None)
+            self.assertEqual(messages, [first])
+            app.handle_slash_command("/connection other", messages, None)
+            self.assertEqual(messages, [second])
+
     def test_reject_destinations(self):
         for host in (
             "https://u:pw@example.org",
@@ -278,6 +299,20 @@ class TestSession(Isolated):
             for client, nonce in (("bad", "nonce"), ("client", "bad")):
                 with self.assertRaises(ValueError):
                     auth._identity(token, client, nonce)
+
+    def test_unreadable_record_stays_and_names_its_file(self):
+        self.login()
+        path = self.root / "auth" / "default.json"
+        path.write_text(json.dumps({"sealed": "not-a-token"}))
+        for action in (self.login, auth.logout, lambda: auth.access("default")):
+            with self.assertRaises(ValueError) as raised:
+                action()
+            self.assertIn(str(path), str(raised.exception))
+            self.assertIn("login chatgpt --account default", str(raised.exception))
+        self.assertEqual(json.loads(path.read_text()), {"sealed": "not-a-token"})
+        path.unlink()
+        self.login()
+        self.assertEqual(auth.access("default"), "secret-access")
 
     def test_refresh_rotates_once_and_logout_retains_binding(self):
         self.grant["expires_in"] = 1
