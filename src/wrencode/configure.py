@@ -443,13 +443,25 @@ def persist_backend_choice(cfg: dict[str, str]) -> None:
         merged.pop("anthropic_workspace_id", None)
     # Apply first: a choice the profile rejects is neither kept nor saved.
     before = {k: v for k, v in vars(backends).items() if k.isupper()}
-    try:
+
+    def apply() -> None:
+        """Set the backend globals from the merged choice, validating it."""
         backends.apply_backend(
             merged["backend"],
             merged.get("model", ""),
             merged.get("api_key", ""),
             anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
         )
+
+    try:
+        if override := os.environ.pop("MODEL", ""):
+            # MODEL would stand in for the choice and hide it from the profile
+            # check, so what is about to be saved is checked on its own first.
+            try:
+                apply()
+            finally:
+                os.environ["MODEL"] = override
+        apply()
     except BaseException:
         vars(backends).update(before)
         raise

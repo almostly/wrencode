@@ -240,6 +240,15 @@ class TestModelPicker(unittest.TestCase):
                     configure.switch_model_runtime("other")
                 self.assertEqual(backends.MODEL, "pinned")
                 self.assertEqual(json.loads(backends.CONFIG_FILE.read_text()), saved)
+                # MODEL must not hide the choice from the profile check.
+                os.environ["MODEL"] = "pinned"
+                with self.assertRaises(ValueError):
+                    configure.switch_model_runtime("other")
+                self.assertEqual(os.environ["MODEL"], "pinned")
+                self.assertEqual(json.loads(backends.CONFIG_FILE.read_text()), saved)
+                del os.environ["MODEL"]
+                backends.apply_backend(**backends.load_config())  # still starts
+                self.assertEqual(backends.MODEL, "pinned")
 
     def test_switch_model_direct_id(self):
         backends.apply_backend("anthropic", model="claude-haiku-4-5-20251001")
