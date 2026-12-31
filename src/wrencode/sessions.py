@@ -89,10 +89,11 @@ class FileStore:
 
     def __init__(self) -> None:
         """Remember what each session held when this process last read or wrote it."""
-        self._seen: dict[tuple[str, int], str | None] = {}
-        # And the conversation itself at that moment, so a save of one that has
-        # not changed since writes nothing.
-        self._held: dict[tuple[str, int], str] = {}
+        # One entry per session: the file's revision and the conversation's
+        # digest at that moment. They are only ever replaced together, in one
+        # assignment made after everything that can fail or be interrupted, so
+        # no interruption leaves a revision that belongs to other messages.
+        self._baseline: dict[tuple[str, int], tuple[str | None, str]] = {}
 
     @property
     def root(self) -> pathlib.Path:
@@ -147,8 +148,8 @@ class FileStore:
     def new_session(self, workspace: str, backend: str, model: str) -> int:
         """Return the next session number. Its file appears with its first message."""
         session_id = max(self._ids(workspace), default=0) + 1
-        self._seen[workspace, session_id] = None  # nothing is expected there yet
-        self._held[workspace, session_id] = _digest([])
+        empty = _digest([])
+        self._baseline[workspace, session_id] = (None, empty)  # no file expected yet
         return session_id
 
     def read(
@@ -176,8 +177,8 @@ class FileStore:
         revision: str | None,
     ) -> None:
         """Take these messages, read at this revision, as the session's baseline."""
-        self._seen[workspace, session_id] = revision
-        self._held[workspace, session_id] = _digest(messages)
+        content = _digest(messages)
+        self._baseline[workspace, session_id] = (revision, content)
 
     def load(self, session_id: int, workspace: str) -> list[dict[str, Any]]:
         """Read one conversation and adopt it; one not saved yet is empty."""
@@ -201,7 +202,8 @@ class FileStore:
         """
         key = (workspace, session_id)
         content = _digest(messages)
-        if self._held.get(key) == content:
+        known = self._baseline.get(key)
+        if known is not None and known[1] == content:
             return session_id
         path = self._path(workspace, session_id)
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -210,7 +212,7 @@ class FileStore:
             about = path.parent / "workspace.json"
             if not about.exists():
                 about.write_text(json.dumps(_describe(workspace)))
-            if key in self._seen and self._seen[key] != _revision(path):
+            if known is not None and known[0] != _revision(path):
                 if not messages:
                     return session_id  # nothing of ours to keep
                 try:
@@ -226,8 +228,8 @@ class FileStore:
                         f"session #{session_id} appeared while saving; try again"
                     )
             storage.save_messages(path, messages)
-            self._seen[workspace, session_id] = _revision(path)
-            self._held[workspace, session_id] = content
+            written = _revision(path)
+            self._baseline[workspace, session_id] = (written, content)
         return session_id
 
     def sessions(self, workspace: str, limit: int = 10) -> list[dict[str, Any]]:

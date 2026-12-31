@@ -1885,8 +1885,9 @@ def close_agent_sdk_session() -> None:
     """Close and discard the active Claude Agent SDK session."""
     global _AGENT_SDK_SESSION
     if _AGENT_SDK_SESSION is not None:
-        _AGENT_SDK_SESSION.close()
-        _AGENT_SDK_SESSION = None
+        # Let go of it first: a close that fails must not leave it in use.
+        session, _AGENT_SDK_SESSION = _AGENT_SDK_SESSION, None
+        session.close()
 
 
 # -----------------------------------------------------------------------------------------------
@@ -2016,7 +2017,13 @@ def handle_slash_command(
         messages[:] = resumed
         ui.SESSION_AUTO_APPROVE = False
         backends.USAGE = backends.Usage()
-        close_agent_sdk_session()
+        try:
+            close_agent_sdk_session()
+        except Exception as err:  # the switch is done; cleanup is not part of it
+            ui.print_system(
+                f"The earlier Claude Agent SDK session did not close cleanly: "
+                f"{ui.visible(str(err))}"
+            )
         ui.print_system(
             f"Using {alias} ({backends.MODEL}), "
             + (

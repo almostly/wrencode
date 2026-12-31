@@ -65,7 +65,7 @@ class TestProjectHistory(unittest.TestCase):
     def clear_sessions(self, *stores: sessions.FileStore, ws: str = "") -> None:
         """Remove a workspace's session files and what the stores remember of them."""
         for store in stores:
-            store._seen.clear()
+            store.__init__()  # forget what it read and wrote
             for path in store.directory(ws or self.workspace(store)).glob("*.json"):
                 if path.stem.isdigit():
                     path.unlink()
@@ -341,6 +341,16 @@ class TestProjectHistory(unittest.TestCase):
         """Fail a session read after its revision is taken, or the repair after it."""
         if failing == "repair_history":
             return mock.patch.object(backends, failing, side_effect=OSError("io"))
+        if failing == "digest":
+            digest = sessions._digest
+
+            def interrupted(messages):
+                # Ctrl-C lands while the other writer's view is being taken in.
+                if any(m.get("content") == "other" for m in messages):
+                    raise KeyboardInterrupt
+                return digest(messages)
+
+            return mock.patch.object(sessions, "_digest", interrupted)
         real = sessions.storage.load_messages
 
         def load_messages(path):
@@ -363,13 +373,16 @@ class TestProjectHistory(unittest.TestCase):
         other = sessions.FileStore()
         theirs = [*other.load(1, ws), said("other")]
         other.save(1, theirs, ws)
+        error = KeyboardInterrupt if failing == "digest" else OSError
         with (
             self.failing_read(failing),
             mock.patch.object(backends, "load_model", return_value=None),
-            self.assertRaises(OSError),
+            self.assertRaises(error),
         ):
             self.run_command(command, messages)
         self.assertEqual(messages, [said("start")])  # still the earlier view
+        app.save_history(messages)  # what the loop does on Ctrl-C: nothing to write
+        self.assertEqual(sessions.FileStore().load(1, ws), theirs)
         messages.append(said("mine"))
         with redirect_stdout(io.StringIO()) as out:
             app.save_history(messages)
@@ -379,7 +392,7 @@ class TestProjectHistory(unittest.TestCase):
         self.assertEqual(fresh.load(app._SESSION_ID, ws), [said("start"), said("mine")])
 
     def test_failed_resume_of_the_open_session_loses_neither_writer(self):
-        for failing in ("load_messages", "repair_history"):
+        for failing in ("load_messages", "repair_history", "digest"):
             with self.subTest(failing=failing):
                 self.reload_fails_then_edit("/resume 1", failing)
                 self.forget_sessions()
@@ -387,12 +400,59 @@ class TestProjectHistory(unittest.TestCase):
     def test_failed_connection_reload_loses_neither_writer(self):
         with redirect_stdout(io.StringIO()):
             manager.command(["connect", "mini", "--backend", "ollama"])
-        for failing in ("load_messages", "repair_history"):
+        for failing in ("load_messages", "repair_history", "digest"):
             with self.subTest(failing=failing):
                 self.reload_fails_then_edit("/connection mini", failing)
                 self.forget_sessions()
                 manager.ACTIVE = ""
                 backends.BACKEND, backends.MODEL = "ollama", "fixture"
+
+    def test_interrupted_save_does_not_trust_its_own_half_done_write(self):
+        first, second, ws = self.resumed_by_two()
+        mine = [said("seed"), said("mine")]
+        with (
+            mock.patch.object(sessions, "_revision", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            first.save(1, mine, ws)  # interrupted before anything is written
+        self.assertEqual(second.load(1, ws), [said("seed")])
+        self.assertEqual(first.save(1, mine, ws), 1)
+        # Interrupted after the file is written but before it is recorded: the
+        # next save keeps what is on disk and takes another number.
+        real, calls = sessions._revision, []
+
+        def late(path):
+            calls.append(path)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return real(path)
+
+        more = [*mine, said("more")]
+        with (
+            mock.patch.object(sessions, "_revision", late),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            first.save(1, more, ws)
+        self.assertEqual(first.save(1, [*more, said("again")], ws), 2)
+        self.assertEqual(second.load(1, ws), more)
+
+    def test_connection_switch_survives_a_failing_sdk_close(self):
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+        messages = self.start("one")
+        messages.append(said("before the switch"))
+        session = mock.Mock()
+        session.close.side_effect = RuntimeError("sdk gone")
+        with (
+            mock.patch.object(app, "_AGENT_SDK_SESSION", session),
+            mock.patch.object(backends, "load_model", return_value=None),
+        ):
+            printed = self.run_command("/connection mini", messages)
+            self.assertIsNone(app._AGENT_SDK_SESSION)  # let go of, not reused
+        self.assertEqual(messages, [])
+        self.assertEqual(manager.ACTIVE, "mini")
+        self.assertIn("did not close cleanly", printed)
+        self.assertIn("Using mini", printed)
 
     def forget_sessions(self) -> None:
         """Start the next case from an empty configuration directory."""
