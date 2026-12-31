@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -320,6 +321,85 @@ class TestProjectHistory(unittest.TestCase):
         )
         self.run_command("/quit", empty)
         self.assertEqual(self.start("two"), [said("x")])
+
+    def test_failed_reload_keeps_the_earlier_baseline(self):
+        first, second, ws = self.resumed_by_two()
+        theirs = [said("seed"), said("other")]
+        second.save(1, theirs, ws)
+        self.assertEqual(first.save(1, [said("seed")], ws), 1)  # unchanged: no write
+        with self.failing_read("load_messages"), self.assertRaises(OSError):
+            first.load(1, ws)
+        # The first view never took the other's messages, so its save must not
+        # be written over them.
+        mine = [said("seed"), said("mine")]
+        self.assertEqual(first.save(1, mine, ws), 2)
+        fresh = sessions.FileStore()
+        self.assertEqual(fresh.load(1, ws), theirs)
+        self.assertEqual(fresh.load(2, ws), mine)
+
+    def failing_read(self, failing: str):
+        """Fail a session read after its revision is taken, or the repair after it."""
+        if failing == "repair_history":
+            return mock.patch.object(backends, failing, side_effect=OSError("io"))
+        real = sessions.storage.load_messages
+
+        def load_messages(path):
+            # Only the read of the session being opened fails, not a listing.
+            if sys._getframe(1).f_code.co_name in {"read", "load"}:
+                raise OSError("io")
+            return real(path)
+
+        return mock.patch.object(sessions.storage, "load_messages", load_messages)
+
+    def reload_fails_then_edit(self, command: str, failing: str) -> None:
+        """Fail a reload of the open session in the loop, then type and save."""
+        messages = self.start("one")
+        if command.startswith("/connection"):  # be on that connection already
+            with mock.patch.object(backends, "load_model", return_value=None):
+                self.run_command(command, messages)
+        ws = app._history_workspace()
+        messages.append(said("start"))
+        app.save_history(messages)
+        other = sessions.FileStore()
+        theirs = [*other.load(1, ws), said("other")]
+        other.save(1, theirs, ws)
+        with (
+            self.failing_read(failing),
+            mock.patch.object(backends, "load_model", return_value=None),
+            self.assertRaises(OSError),
+        ):
+            self.run_command(command, messages)
+        self.assertEqual(messages, [said("start")])  # still the earlier view
+        messages.append(said("mine"))
+        with redirect_stdout(io.StringIO()) as out:
+            app.save_history(messages)
+        self.assertIn("both are kept", out.getvalue())
+        fresh = sessions.FileStore()
+        self.assertEqual(fresh.load(1, ws), theirs)
+        self.assertEqual(fresh.load(app._SESSION_ID, ws), [said("start"), said("mine")])
+
+    def test_failed_resume_of_the_open_session_loses_neither_writer(self):
+        for failing in ("load_messages", "repair_history"):
+            with self.subTest(failing=failing):
+                self.reload_fails_then_edit("/resume 1", failing)
+                self.forget_sessions()
+
+    def test_failed_connection_reload_loses_neither_writer(self):
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+        for failing in ("load_messages", "repair_history"):
+            with self.subTest(failing=failing):
+                self.reload_fails_then_edit("/connection mini", failing)
+                self.forget_sessions()
+                manager.ACTIVE = ""
+                backends.BACKEND, backends.MODEL = "ollama", "fixture"
+
+    def forget_sessions(self) -> None:
+        """Start the next case from an empty configuration directory."""
+        import shutil
+
+        shutil.rmtree(self.config / "sessions")
+        app._STORE = app._SESSION_ID = None
 
     def test_a_save_that_cannot_lock_is_reported_and_writes_nothing(self):
         first, second, ws = self.resumed_by_two()

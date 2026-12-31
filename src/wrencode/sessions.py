@@ -151,19 +151,39 @@ class FileStore:
         self._held[workspace, session_id] = _digest([])
         return session_id
 
-    def load(self, session_id: int, workspace: str) -> list[dict[str, Any]]:
-        """Read one conversation; one not saved yet is empty."""
-        path = self._path(workspace, session_id)
-        self._seen[workspace, session_id] = _revision(path)
-        messages = storage.load_messages(path)
-        self._held[workspace, session_id] = _digest(messages)
-        return messages
+    def read(
+        self, session_id: int, workspace: str
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Read one conversation and the revision it was read at, changing nothing.
 
-    def held(
-        self, session_id: int, messages: list[dict[str, Any]], workspace: str
+        What this store believes about the session moves only in `adopt`, once
+        the caller has the messages in hand. A read that fails part way, or a
+        caller that then keeps its earlier view, leaves the earlier baseline,
+        so its next save still sees that the file is no longer what it knew.
+        """
+        path = self._path(workspace, session_id)
+        while True:
+            revision = _revision(path)
+            messages = storage.load_messages(path)
+            if _revision(path) == revision:  # not replaced between the two reads
+                return messages, revision
+
+    def adopt(
+        self,
+        session_id: int,
+        workspace: str,
+        messages: list[dict[str, Any]],
+        revision: str | None,
     ) -> None:
-        """Take the conversation as it stands for unchanged, after a repair on load."""
+        """Take these messages, read at this revision, as the session's baseline."""
+        self._seen[workspace, session_id] = revision
         self._held[workspace, session_id] = _digest(messages)
+
+    def load(self, session_id: int, workspace: str) -> list[dict[str, Any]]:
+        """Read one conversation and adopt it; one not saved yet is empty."""
+        messages, revision = self.read(session_id, workspace)
+        self.adopt(session_id, workspace, messages, revision)
+        return messages
 
     def save(
         self, session_id: int, messages: list[dict[str, Any]], workspace: str

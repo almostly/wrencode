@@ -1337,13 +1337,17 @@ def load_history() -> list[dict[str, Any]]:
     if _STORE is None or _SESSION_ID is None:
         messages = storage.load_messages(history_file_path())
     elif isinstance(_STORE, sessions.FileStore):
-        messages = _STORE.load(_SESSION_ID, _history_workspace())
+        workspace = _history_workspace()
+        messages, revision = _STORE.read(_SESSION_ID, workspace)
+        backends.repair_history(messages)
+        # Only now does the store take this as what the session holds: a read
+        # or repair that fails must leave the earlier view's baseline alone.
+        # The repair is part of it, so it is not an edit to be saved back.
+        _STORE.adopt(_SESSION_ID, workspace, messages, revision)
+        return messages
     else:
         messages = _STORE.load(_SESSION_ID)
     backends.repair_history(messages)
-    if isinstance(_STORE, sessions.FileStore) and _SESSION_ID is not None:
-        # A repair is not an edit: leaving without a new message saves nothing.
-        _STORE.held(_SESSION_ID, messages, _history_workspace())
     return messages
 
 
@@ -2006,11 +2010,13 @@ def handle_slash_command(
             chatgpt._PINNED.clear()
             chatgpt._PINNED.update(pins)
             raise
-        close_agent_sdk_session()
-        ui.SESSION_AUTO_APPROVE = False
-        # Never carry one connection's messages to another provider.
+        # Never carry one connection's messages to another provider. The session
+        # was switched above, so the messages go with it before anything else
+        # can fail: an earlier view saved under the new session would replace it.
         messages[:] = resumed
+        ui.SESSION_AUTO_APPROVE = False
         backends.USAGE = backends.Usage()
+        close_agent_sdk_session()
         ui.print_system(
             f"Using {alias} ({backends.MODEL}), "
             + (
