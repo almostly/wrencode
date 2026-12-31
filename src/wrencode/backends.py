@@ -1973,8 +1973,9 @@ def save_config(cfg: dict[str, str]) -> None:
 
 def _catalog_model_ids(data: Any, collection: str, field: str) -> list[str]:
     """Validate a whole server catalog before returning printable model IDs."""
-    if not isinstance(data, dict) or not isinstance(data.get(collection), list):
-        raise ValueError("malformed model catalog")  # noqa: TRY004
+    valid = isinstance(data, dict) and isinstance(data.get(collection), list)
+    if not valid:
+        raise ValueError("malformed model catalog")
     ids = []
     for entry in data[collection]:
         model = entry.get(field) if isinstance(entry, dict) else None
