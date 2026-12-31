@@ -251,6 +251,90 @@ class TestProjectHistory(unittest.TestCase):
                 self.assertEqual(third.save(1, [], ws), 1)
                 self.assertEqual(seed.load(1, ws), [*mine, said("again")])
 
+    def resumed_by_two(self) -> tuple[sessions.FileStore, sessions.FileStore, str]:
+        """Open one saved session in two independent wrencodes."""
+        os.environ["WRENCODE_WORKSPACE"] = str(self.root / "one")
+        first, second = sessions.FileStore(), sessions.FileStore()
+        app._STORE = first
+        ws = self.workspace(first)
+        first.save(first.new_session(ws, "b", "m"), [said("seed")], ws)
+        for store in (first, second):
+            self.assertEqual(store.load(1, ws), [said("seed")])
+        return first, second, ws
+
+    def test_conflict_save_fails_closed_when_numbers_cannot_be_listed(self):
+        first, second, ws = self.resumed_by_two()
+        first.save(1, [said("seed"), said("A")], ws)
+        path = first.directory(ws) / "1.json"
+        before = path.read_bytes()
+        theirs = [said("seed"), said("B")]
+        with (
+            mock.patch.object(pathlib.Path, "iterdir", side_effect=OSError("denied")),
+            self.assertRaises(sessions.storage.StorageError) as raised,
+        ):
+            second.save(1, theirs, ws)
+        self.assertIn("not saved", str(raised.exception))
+        self.assertEqual(path.read_bytes(), before)  # A's work is untouched
+        self.assertEqual(
+            sorted(p.name for p in path.parent.glob("*.json")),
+            ["1.json", "workspace.json"],
+        )
+        self.assertEqual(second.save(1, theirs, ws), 2)  # the retry finds a number
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(first.load(2, ws), theirs)
+
+    def test_conflict_save_never_takes_a_number_that_is_in_use(self):
+        first, second, ws = self.resumed_by_two()
+        first.save(1, [said("seed"), said("A")], ws)
+        taken = first.directory(ws) / "2.json"
+        with mock.patch.object(second, "_unused", return_value=2):
+            taken.write_text(json.dumps([said("someone else")]))
+            with self.assertRaises(sessions.storage.StorageError):
+                second.save(1, [said("seed"), said("B")], ws)
+        self.assertEqual(json.loads(taken.read_text()), [said("someone else")])
+        self.assertEqual(second.save(1, [said("seed"), said("B")], ws), 3)
+
+    def test_leaving_an_unchanged_session_writes_nothing(self):
+        first, second, ws = self.resumed_by_two()
+        first.save(1, [said("seed"), said("A")], ws)
+        files = sorted(p.name for p in first.directory(ws).iterdir())
+        self.assertEqual(second.save(1, [said("seed")], ws), 1)  # untouched
+        self.assertEqual(sorted(p.name for p in first.directory(ws).iterdir()), files)
+        self.assertEqual(sessions.FileStore().latest_session(ws), 1)
+        self.assertEqual(first.load(1, ws), [said("seed"), said("A")])
+        # Through the loop: quit without typing, in a second wrencode.
+        messages = self.start("one")
+        self.assertEqual(messages, [said("seed"), said("A")])
+        other = sessions.FileStore()
+        other.load(1, ws)
+        other.save(1, [*messages, said("newer")], ws)
+        self.run_command("/quit", messages)
+        self.assertEqual(self.start("one"), [said("seed"), said("A"), said("newer")])
+        self.assertEqual(app._SESSION_ID, 1)
+        # And an untouched empty one, started beside a session that then saved.
+        empty = self.start("two")
+        other.save(
+            other.new_session(self.workspace(other), "b", "m"),
+            [said("x")],
+            self.workspace(other),
+        )
+        self.run_command("/quit", empty)
+        self.assertEqual(self.start("two"), [said("x")])
+
+    def test_a_save_that_cannot_lock_is_reported_and_writes_nothing(self):
+        first, second, ws = self.resumed_by_two()
+        path = first.directory(ws) / "1.json"
+        before = path.read_bytes()
+        locker = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        with (
+            mock.patch(locker, side_effect=OSError("timed out")),
+            self.assertRaises(sessions.storage.StorageError) as raised,
+        ):
+            second.save(1, [said("seed"), said("B")], ws)
+        self.assertIn("not saved", str(raised.exception))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(second.save(1, [said("seed"), said("B")], ws), 1)
+
     def test_the_loop_follows_a_session_moved_by_a_conflict(self):
         messages = self.start("one")
         messages.append(said("mine"))

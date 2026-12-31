@@ -30,24 +30,38 @@ from . import backends, storage
 def _locked(directory: pathlib.Path) -> Generator[None, None, None]:
     """Hold one workspace's lock across processes while a session is written."""
     with (directory / ".lock").open("a+") as handle:
-        if sys.platform == "win32":
-            import msvcrt
+        try:
+            if sys.platform == "win32":
+                import msvcrt
 
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
+                handle.seek(0)
+                msvcrt.locking(
+                    handle.fileno(), msvcrt.LK_LOCK, 1
+                )  # gives up after ~10 s
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX)
+        except OSError:
+            raise storage.StorageError(
+                "could not lock this project's sessions, so the conversation was "
+                "not saved; another wrencode may be saving, try again"
+            ) from None
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
                 handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
+            else:
                 fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _digest(messages: list[dict[str, Any]]) -> str:
+    """Identify a conversation's content, to tell whether it changed in memory."""
+    return hashlib.sha256(
+        json.dumps(messages, sort_keys=True, default=str).encode()
+    ).hexdigest()
 
 
 def _revision(path: pathlib.Path) -> str | None:
@@ -76,6 +90,9 @@ class FileStore:
     def __init__(self) -> None:
         """Remember what each session held when this process last read or wrote it."""
         self._seen: dict[tuple[str, int], str | None] = {}
+        # And the conversation itself at that moment, so a save of one that has
+        # not changed since writes nothing.
+        self._held: dict[tuple[str, int], str] = {}
 
     @property
     def root(self) -> pathlib.Path:
@@ -105,6 +122,23 @@ class FileStore:
                     continue
         return [session_id for _, session_id in sorted(found, reverse=True)]
 
+    def _unused(self, workspace: str) -> int:
+        """Return a number no session file has, or raise when that cannot be known.
+
+        Unlike `_ids`, a directory that cannot be read is an error here: a
+        partial listing would name a number that is already someone's session.
+        """
+        directory = self.directory(workspace)
+        taken = [
+            int(entry.stem)
+            for entry in directory.iterdir()
+            if entry.suffix == ".json" and entry.stem.isdigit()
+        ]
+        session_id = max(taken, default=0) + 1
+        while (directory / f"{session_id}.json").exists():
+            session_id += 1
+        return session_id
+
     def latest_session(self, workspace: str) -> int | None:
         """Return the most recently saved session for a workspace."""
         ids = self._ids(workspace)
@@ -114,40 +148,66 @@ class FileStore:
         """Return the next session number. Its file appears with its first message."""
         session_id = max(self._ids(workspace), default=0) + 1
         self._seen[workspace, session_id] = None  # nothing is expected there yet
+        self._held[workspace, session_id] = _digest([])
         return session_id
 
     def load(self, session_id: int, workspace: str) -> list[dict[str, Any]]:
         """Read one conversation; one not saved yet is empty."""
         path = self._path(workspace, session_id)
         self._seen[workspace, session_id] = _revision(path)
-        return storage.load_messages(path)
+        messages = storage.load_messages(path)
+        self._held[workspace, session_id] = _digest(messages)
+        return messages
+
+    def held(
+        self, session_id: int, messages: list[dict[str, Any]], workspace: str
+    ) -> None:
+        """Take the conversation as it stands for unchanged, after a repair on load."""
+        self._held[workspace, session_id] = _digest(messages)
 
     def save(
         self, session_id: int, messages: list[dict[str, Any]], workspace: str
     ) -> int:
         """Write a snapshot and return the session it went to.
 
-        That is another, new session when the file is no longer what this
-        process last read or wrote: a second wrencode took the number or saved
-        the same conversation meanwhile. Neither side's messages are replaced.
+        Nothing is written for a conversation that has not changed since this
+        process loaded or saved it, so leaving an untouched session never puts
+        an old copy in front of newer work.
+
+        The snapshot goes to another, new session when the file is no longer
+        what this process last read or wrote: a second wrencode took the number
+        or saved the same conversation meanwhile. Neither side's messages are
+        replaced. If a free number cannot be established, the save fails.
         """
+        key = (workspace, session_id)
+        content = _digest(messages)
+        if self._held.get(key) == content:
+            return session_id
         path = self._path(workspace, session_id)
-        if not messages and not path.exists():
-            return session_id  # starting wrencode and leaving writes nothing
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.parent.mkdir(mode=0o700, exist_ok=True)
         with _locked(path.parent):
             about = path.parent / "workspace.json"
             if not about.exists():
                 about.write_text(json.dumps(_describe(workspace)))
-            key = (workspace, session_id)
             if key in self._seen and self._seen[key] != _revision(path):
                 if not messages:
                     return session_id  # nothing of ours to keep
-                session_id = max(self._ids(workspace), default=0) + 1
+                try:
+                    session_id = self._unused(workspace)
+                except OSError as err:
+                    raise storage.StorageError(
+                        "another wrencode changed this session and a new one could "
+                        f"not be numbered ({err}); the conversation was not saved"
+                    ) from None
                 path = self._path(workspace, session_id)
+                if path.exists():  # never write over a session that is in use
+                    raise storage.StorageError(
+                        f"session #{session_id} appeared while saving; try again"
+                    )
             storage.save_messages(path, messages)
             self._seen[workspace, session_id] = _revision(path)
+            self._held[workspace, session_id] = content
         return session_id
 
     def sessions(self, workspace: str, limit: int = 10) -> list[dict[str, Any]]:

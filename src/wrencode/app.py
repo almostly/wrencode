@@ -1341,6 +1341,9 @@ def load_history() -> list[dict[str, Any]]:
     else:
         messages = _STORE.load(_SESSION_ID)
     backends.repair_history(messages)
+    if isinstance(_STORE, sessions.FileStore) and _SESSION_ID is not None:
+        # A repair is not an edit: leaving without a new message saves nothing.
+        _STORE.held(_SESSION_ID, messages, _history_workspace())
     return messages
 
 
