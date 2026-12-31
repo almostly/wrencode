@@ -445,6 +445,7 @@ def persist_backend_choice(cfg: dict[str, str]) -> None:
     before = {k: v for k, v in vars(backends).items() if k.isupper()}
 
     def apply() -> None:
+        """Set the backend globals from the merged choice, validating it."""
         backends.apply_backend(
             merged["backend"],
             merged.get("model", ""),
