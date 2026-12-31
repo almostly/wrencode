@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import shutil
 import sys
 import time
@@ -38,6 +39,48 @@ class ModelDiscovery:
     models: list[str]
     reachable: bool
     error: str = ""
+
+
+def catalog_endpoint(address: str) -> str:
+    """Display only a valid endpoint's scheme, host, port and path."""
+    try:
+        parsed = urllib.parse.urlsplit(address)
+        authority = parsed.netloc.rsplit("@", 1)[-1]
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or "%" in authority
+            or any(char.isspace() or ord(char) < 32 for char in address)
+        ):
+            return "(invalid endpoint)"
+        # Accessing port validates it, including out-of-range values.
+        _ = parsed.port
+        return urllib.parse.urlunsplit((parsed.scheme, authority, parsed.path, "", ""))
+    except ValueError:
+        return "(invalid endpoint)"
+
+
+def catalog_error(error: str) -> str:
+    """Summarize known failures without echoing possibly credential-bearing text."""
+    lowered = error.lower()
+    for phrase, summary in (
+        ("connection refused", "connection refused"),
+        ("timed out", "connection timed out"),
+        ("timeout", "connection timed out"),
+        ("name or service not known", "hostname could not be resolved"),
+        ("nodename nor servname", "hostname could not be resolved"),
+        ("name resolution", "hostname could not be resolved"),
+        ("certificate verify failed", "TLS certificate verification failed"),
+        ("invalid ipv6", "invalid endpoint URL"),
+        ("invalid url", "invalid endpoint URL"),
+        ("port could not be cast", "invalid endpoint port"),
+        ("port out of range", "invalid endpoint port"),
+    ):
+        if phrase in lowered:
+            return summary
+    if status := re.search(r"\bHTTP [45]\d{2}\b", error):
+        return status.group()
+    return "catalog request failed" if error else ""
 
 
 # -----------------------------------------------------------------------------------------------
@@ -326,8 +369,9 @@ def fetch_ollama_models() -> list[str]:
     discovery = discover_ollama_models()
     if not discovery.reachable:
         print(
-            f"{YELLOW}Could not reach Ollama at {backends.ollama_host()}: "
-            f"{discovery.error}{RESET}"
+            f"{YELLOW}Could not reach Ollama at "
+            f"{catalog_endpoint(backends.ollama_host())}: "
+            f"{catalog_error(discovery.error)}{RESET}"
         )
     return discovery.models or [backends.BACKEND_SPECS["ollama"]["model"]]
 

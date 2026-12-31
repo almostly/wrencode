@@ -50,18 +50,37 @@ def run_options(args: list[str]) -> dict[str, Any]:
 
 def _catalog_next_steps(backend: str, discovery: configure.ModelDiscovery) -> list[str]:
     """Explain a failed catalog check and give one server-appropriate next step."""
-    address = (
+    address = configure.catalog_endpoint(
         backends.ollama_host()
         if backend == "ollama"
         else backends._openai_compatible_base()
     )
     label = "Ollama" if backend == "ollama" else "OpenAI-compatible server"
     if not discovery.reachable:
-        detail = f": {discovery.error}" if discovery.error else ""
+        detail = (
+            f": {configure.catalog_error(discovery.error)}" if discovery.error else ""
+        )
         lines = [f"Could not reach {label} at {address}{detail}"]
-        hostname = urllib.parse.urlsplit(address).hostname
-        if backend == "ollama" and hostname in {"localhost", "127.0.0.1", "::1"}:
-            lines.append("Next step: start Ollama with ollama serve.")
+        endpoint = urllib.parse.urlsplit(address)
+        if not endpoint.hostname:
+            setting = (
+                "OLLAMA_HOST" if backend == "ollama" else "OPENAI_COMPATIBLE_BASE_URL"
+            )
+            lines.append(
+                f"Next step: correct the server address in {setting} or the connection."
+            )
+        elif backend == "ollama" and endpoint.hostname in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }:
+            if endpoint.port == 11434:
+                lines.append("Next step: start Ollama with ollama serve.")
+            else:
+                lines.append(
+                    f"Next step: check the tunnel or port at {address}; "
+                    "if using a local server, start Ollama with ollama serve."
+                )
         else:
             lines.append(
                 f"Next step: check the server on {address} and the network connection."
@@ -70,7 +89,11 @@ def _catalog_next_steps(backend: str, discovery: configure.ModelDiscovery) -> li
     lines = (
         [f"{label} reported no models."]
         if not discovery.models
-        else [f"Selected model {backends.MODEL} was not reported by {label}."]
+        else (
+            [f"No model selected for {label}."]
+            if not backends.MODEL
+            else [f"Selected model {backends.MODEL} was not reported by {label}."]
+        )
     )
     if discovery.models:
         lines.append(f"Installed models: {', '.join(discovery.models)}")
@@ -80,7 +103,7 @@ def _catalog_next_steps(backend: str, discovery: configure.ModelDiscovery) -> li
     elif not discovery.models:
         lines.append(f"Next step: load a model on the server at {address}.")
     else:
-        lines.append("Next step: set MODEL to a model ID reported by the server.")
+        lines.append("Next step: set MODEL to one of the model IDs reported above.")
     return lines
 
 
@@ -117,8 +140,12 @@ def inspect_command(args: list[str]) -> int:
             print(f"{name:18} {description.splitlines()[0]}")
         return 0
     if command == "models":
-        if backend == "ollama":
-            discovery = configure.discover_ollama_models()
+        if backend in {"ollama", "openai-compatible"}:
+            discovery = (
+                configure.discover_ollama_models()
+                if backend == "ollama"
+                else configure.discover_openai_compatible_models()
+            )
             if not discovery.models:
                 for line in _catalog_next_steps(backend, discovery):
                     print(line, file=sys.stderr)
@@ -175,9 +202,9 @@ def inspect_command(args: list[str]) -> int:
             discovery.reachable
             and bool(models)
             and (
-                (backend == "openai-compatible" and not backends.MODEL)
-                or backends.MODEL in models
-                or backends.MODEL + ":latest" in models
+                (backend == "openai-compatible" and len(models) == 1)
+                if not backends.MODEL
+                else (backends.MODEL in models or backends.MODEL + ":latest" in models)
             )
         )
         print(f"Catalog reachable  {discovery.reachable}   Model listed  {found}")

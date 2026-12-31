@@ -20,12 +20,17 @@ chooser. Pass `--profile PATH` to inspect a [JSON or TOML profile](model-profile
 | --- | --- |
 | `wrencode config show` | Selected backend, model, workspace, profile, context size, protocol and built-in tools as JSON. Credentials are omitted. An explicit Ollama connection includes its server root. |
 | `wrencode tools` | Built-in tool descriptions after profile filtering. MCP servers and optional memory stores are left unloaded. Permissions still apply at execution time. |
-| `wrencode models` | For Ollama, only server-reported model IDs, one per line; an empty or unreachable catalog leaves stdout empty, explains the failure on stderr and exits 1. Other backends list selectable IDs including the configured choice, possibly from cached or built-in defaults. |
-| `wrencode doctor` | Workspace access, permission rules, Git status and provider diagnostics. Ollama and OpenAI-compatible checks distinguish unreachable, empty and missing-model catalogs and print next steps. Success requires an accessible workspace and a reported selected model (`name` also matches `name:latest`); OpenAI-compatible servers with no selected model pass with any nonempty catalog. Keyed providers use the configuration credential probe where available. |
+| `wrencode models` | For Ollama and OpenAI-compatible servers, only server-reported model IDs, one per line; an empty or unreachable catalog leaves stdout empty, explains the failure on stderr and exits 1. Other backends list selectable IDs including the configured choice, possibly from cached or built-in defaults. |
+| `wrencode doctor` | Workspace access, permission rules, Git status and provider diagnostics. Ollama and OpenAI-compatible checks distinguish unreachable, empty and missing-model catalogs and print next steps. Success requires an accessible workspace and a reported selected model (`name` also matches `name:latest`); OpenAI-compatible servers with no selected model pass only with exactly one reported model, matching startup. With several models, doctor exits 1, lists them and asks you to set `MODEL` to one of them. Keyed providers use the configuration credential probe where available. |
 
 Doctor reports the configured protocol and context window. It does not send
 a generation request. A successful credential check cannot establish access
 to a specific hosted model.
+
+Catalog failure diagnostics omit endpoint userinfo, query strings and fragments,
+and summarize errors without echoing raw exception text. For loopback Ollama
+addresses on ports other than 11434, check the tunnel or port before starting a
+local server; port 11434 failures recommend `ollama serve`.
 
 ## Backends
 
