@@ -94,7 +94,7 @@ Wrencode in ChatGPT settings to end it.
 Each registration has its own conversation history. A reset, or a first
 sign-in for an account name, starts a new one, so a different ChatGPT account
 signed in under the same name never receives the earlier conversation. The
-earlier history file stays under `~/.wrencode/history`.
+earlier conversations stay on disk under `~/.wrencode/sessions`.
 
 A wrencode session that was already open when its account was reset keeps
 saving to its own history and stops sending requests. Restart it, or reopen
@@ -200,8 +200,8 @@ modifying them. You can combine this with `--profile PATH`. Named connections
 use separate conversation history. In a running terminal, `/connection`
 lists choices. For Wrencode backends, `/connection NAME` leaves the current
 conversation behind and clears session auto-approval. It resumes that
-connection's latest saved conversation, as `-c NAME` does; use `/clear` to
-start over. The workspace, project instructions, MCP configuration
+connection's latest saved conversation in this project, as `-c NAME` does;
+use `/new` to start another. The workspace, project instructions, MCP configuration
 and any enabled shared memory remain available.
 
 Names use lowercase letters, digits, hyphens and underscores and start with

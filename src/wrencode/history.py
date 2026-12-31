@@ -4,7 +4,7 @@ Either a server you point at with WRENCODE_DATABASE_URL, or an embedded PGlite
 (Postgres compiled to WebAssembly, run by Node.js) kept under ~/.wrencode/pglite.
 Sessions are per workspace. A session holds the current message list exactly as
 the backend format needs it, replaced whole on each save: the same snapshot
-semantics as the history.json file it supersedes, which stays the fallback when
+semantics as the session files (wrencode.sessions), which stay the fallback when
 psycopg (or Node, for the embedded engine) isn't available.
 """
 
@@ -293,7 +293,7 @@ class Store:
     PGlite runs a single backend and only its first connection is fully set up (later
     ones get no parameter status, which crashes psycopg's C loaders), so the store
     holds one connection and reconnects only when it drops. A second wrencode that
-    can't get the connection within a few seconds falls back to history.json.
+    can't get the connection within a few seconds falls back to the session files.
     """
 
     def __init__(self, dsn: str, server: EmbeddedPGlite | None = None) -> None:
@@ -727,7 +727,7 @@ class Mirror:
 def open_store() -> Store | None:
     """Open the history store or return None to use JSON history instead.
 
-    The history store, or None when history.json should be used instead.
+    The history store, or None when the session files should be used instead.
 
     None without psycopg (the default install). With psycopg but no reachable database,
     UNAVAILABLE_REASON says why, for a note at startup.

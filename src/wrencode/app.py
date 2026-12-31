@@ -131,6 +131,7 @@ from . import (
     permissions,
     processes,
     sandbox,
+    sessions,
     synthesize,
     ui,
     web,
@@ -1257,20 +1258,26 @@ def _parse_response(
 # -----------------------------------------------------------------------------------------------
 # History management
 # -----------------------------------------------------------------------------------------------
-# The Postgres store and the session the interactive loop is in, when the
-# [history] extra is installed (see wrencode_history); otherwise history.json.
-_STORE: history.Store | None = None
+# The store and the session the interactive loop is in: Postgres with the
+# [history] extra (see wrencode_history), otherwise one file per conversation
+# under sessions/ (see wrencode.sessions). Without a store, a single file.
+_STORE: history.Store | sessions.FileStore | None = None
 _SESSION_ID: int | None = None
 
 
 def _history_workspace() -> str:
-    """Keep Postgres sessions partitioned by explicitly selected connection."""
+    """Partition sessions by project folder and by explicitly selected connection."""
     key = manager.history_key()
     return str(workspace_root()) + ("#connection=" + key if key else "")
 
 
 def history_file_path() -> pathlib.Path:
-    """Resolve WRENCODE_HISTORY_FILE or history.json under the configuration directory."""
+    """Resolve the single history file used when no session store is open.
+
+    That is WRENCODE_HISTORY_FILE for a run that sets it. The other two answers
+    are where earlier versions kept every project's conversation; they are
+    never loaded on their own any more, only through /resume legacy.
+    """
     if key := manager.history_key():
         return backends.CONFIG_DIR / "history" / (key + ".json")
     if p := os.environ.get("WRENCODE_HISTORY_FILE"):
@@ -1278,14 +1285,55 @@ def history_file_path() -> pathlib.Path:
     return backends.CONFIG_DIR / "history.json"
 
 
+def _open_history_store() -> history.Store | sessions.FileStore | None:
+    """Pick where conversations live: Postgres, per-project files, or one named file."""
+    store = history.open_store()
+    if store is not None:
+        return store
+    if os.environ.get("WRENCODE_HISTORY_FILE") and not manager.history_key():
+        return None  # an explicit single file, as before
+    return sessions.FileStore()
+
+
+def _start_history() -> list[dict[str, Any]]:
+    """Open the store and continue this workspace's latest conversation."""
+    global _STORE, _SESSION_ID
+    _STORE = _open_history_store()
+    _SESSION_ID = None
+    if _STORE is not None:
+        ws = _history_workspace()
+        _SESSION_ID = _STORE.latest_session(ws) or _STORE.new_session(
+            ws, backends.BACKEND, backends.MODEL
+        )
+    return load_history()
+
+
+def _in_files() -> bool:
+    """Whether the open store keeps sessions as files, numbered per workspace."""
+    return isinstance(_STORE, sessions.FileStore)
+
+
+def _legacy_history() -> pathlib.Path | None:
+    """Return the earlier shared history file, when there is one worth offering."""
+    if not _in_files() or os.environ.get("WRENCODE_HISTORY_FILE"):
+        return None
+    path = history_file_path()
+    try:
+        return path if path.stat().st_size > 2 else None
+    except OSError:
+        return None
+
+
 def load_history() -> list[dict[str, Any]]:
     """Load saved messages, propagating encryption failures before repairing tool calls."""
     from . import storage
 
-    if _STORE is not None and _SESSION_ID is not None:
-        messages = _STORE.load(_SESSION_ID)
-    else:
+    if _STORE is None or _SESSION_ID is None:
         messages = storage.load_messages(history_file_path())
+    elif isinstance(_STORE, sessions.FileStore):
+        messages = _STORE.load(_SESSION_ID, _history_workspace())
+    else:
+        messages = _STORE.load(_SESSION_ID)
     backends.repair_history(messages)
     return messages
 
@@ -1294,7 +1342,11 @@ def save_history(messages: list[dict[str, Any]]) -> None:
     """Persist a snapshot without hiding encryption errors or overwriting unreadable data."""
     from . import storage
 
-    if _STORE is not None and _SESSION_ID is not None:
+    if _STORE is None or _SESSION_ID is None:
+        storage.save_messages(history_file_path(), messages)
+    elif isinstance(_STORE, sessions.FileStore):
+        _STORE.save(_SESSION_ID, messages, _history_workspace())
+    else:
         try:
             _STORE.save(_SESSION_ID, messages)
         except storage.StorageError:
@@ -1303,8 +1355,6 @@ def save_history(messages: list[dict[str, Any]]) -> None:
             print(
                 f"{YELLOW}Could not save history to Postgres: {ui.visible(str(err))}{RESET}"
             )
-        return
-    storage.save_messages(history_file_path(), messages)
 
 
 def _transcript(messages: list[dict[str, Any]], budget_chars: int) -> str:
@@ -1833,6 +1883,8 @@ def handle_slash_command(
     backend/model changed and the in-process model must be reloaded.
     """
     cmd = ui.SLASH_ALIASES.get(cmd, cmd)
+    if cmd == "/new":  # the name that says what it does; /clear is the older one
+        cmd = "/clear"
     if backends.BACKEND == backends.AGENT_SDK_BACKEND and cmd in {"/clear", "/compact"}:
         session = agent_sdk_session()
         if cmd == "/clear":
@@ -1848,13 +1900,19 @@ def handle_slash_command(
     if cmd == "/clear":
         global _SESSION_ID
         ui.SESSION_AUTO_APPROVE = False  # "allow all" ends with the conversation
-        messages.clear()
         if _STORE is not None:  # the old session stays in the store; start a new one
+            if _in_files():  # Postgres saved it turn by turn already
+                save_history(messages)
+            messages.clear()
             _SESSION_ID = _STORE.new_session(
                 _history_workspace(), backends.BACKEND, backends.MODEL
             )
-            ui.print_system(f"Cleared (new session #{_SESSION_ID})")
+            ui.print_system(
+                f"Cleared (new session #{_SESSION_ID}). The previous one is kept: "
+                "/sessions lists them."
+            )
         else:
+            messages.clear()
             save_history(messages)
             ui.print_system("Cleared")
         return "handled", configure._MLX_UNCHANGED
@@ -2574,7 +2632,9 @@ def _status_line(messages: list[dict[str, Any]]) -> str:
             parts.append("resuming the Claude Agent SDK session (/clear starts fresh)")
     else:
         chats = sum(1 for m in messages if m.get("role") == "user")
-        if _STORE is not None:
+        if _in_files():
+            parts.append(f"session #{_SESSION_ID}, {chats} chats")
+        elif _STORE is not None:
             parts.append(f"session #{_SESSION_ID}, {chats} chats")
             parts.append(
                 f"history in Postgres, mirrored to {_STORE.mirror.label}"
@@ -2582,7 +2642,7 @@ def _status_line(messages: list[dict[str, Any]]) -> str:
                 else "history in Postgres"
             )
         elif chats:
-            parts.append(f"{chats} chats restored from history.json")
+            parts.append(f"{chats} chats restored from {history_file_path().name}")
     if permissions.ACTIVE is not None and (n := len(permissions.ACTIVE.rules())):
         parts.append(f"{n} permission rule{'s' if n != 1 else ''}")
     if mcp.ACTIVE is not None and (m := len(mcp.ACTIVE.tools())):
@@ -2618,24 +2678,38 @@ def _session_line(r: dict[str, Any], mark: bool = True) -> str:
 
 
 def _history_command(cmd: str, messages: list[dict[str, Any]]) -> None:
-    """/sessions, /resume [id], /search <text> and /sync, over the Postgres history store."""
+    """/sessions, /resume [id], /search <text> and /sync, over the open session store."""
     global _SESSION_ID
     if _STORE is None:
         ui.print_system(
-            "History is in history.json. For sessions and search, install the Postgres "
-            "store: pip install 'wrencode[history]' (see README, History)."
+            "WRENCODE_HISTORY_FILE keeps this run's conversation in one file. "
+            "Unset it for per-project sessions and search."
         )
         return
     ws = _history_workspace()
     word, _, arg = cmd.partition(" ")
     arg = arg.strip()
+    legacy = _legacy_history()
     if word == "/sessions":
-        for r in _STORE.sessions(ws):
+        rows = _STORE.sessions(ws)
+        for r in rows:
             ui.print_system(_session_line(r))
+        if not rows:
+            ui.print_system("No saved conversations for this project yet.")
         ui.print_system(
             "/resume <id> continues one; /search <text> finds one by its words."
         )
+        if legacy is not None:
+            ui.print_system(
+                f"An earlier conversation shared by every project is kept in {legacy}. "
+                "/resume legacy copies it into this project."
+            )
     elif word == "/sync":
+        if _in_files():
+            ui.print_system(
+                "Mirroring needs the Postgres store: pip install 'wrencode[history]'."
+            )
+            return
         if _STORE.mirror is None:
             ui.print_system(
                 "No mirror configured. Set WRENCODE_MIRROR_URL to a second Postgres to "
@@ -2651,6 +2725,24 @@ def _history_command(cmd: str, messages: list[dict[str, Any]]) -> None:
             )
         else:
             ui.print_system(f"Mirrored {queued} sessions to {_STORE.mirror.label}")
+    elif word == "/resume" and arg == "legacy":
+        from . import storage
+
+        if legacy is None:
+            ui.print_system("There is no earlier shared conversation to bring in.")
+            return
+        # A copy, as a session of its own: the file stays where it was, and
+        # nothing of it reaches a project that did not ask for it.
+        earlier = storage.load_messages(legacy)
+        backends.repair_history(earlier)
+        save_history(messages)
+        _SESSION_ID = _STORE.new_session(ws, backends.BACKEND, backends.MODEL)
+        messages[:] = earlier
+        save_history(messages)
+        chats = sum(1 for m in messages if m.get("role") == "user")
+        ui.print_system(
+            f"Copied the earlier conversation into session #{_SESSION_ID} ({chats} chats)"
+        )
     elif word == "/resume":
         rows = _STORE.sessions(ws, limit=1000)
         if not arg and sys.stdin.isatty():  # like Claude Code's /resume: pick one
@@ -2756,7 +2848,7 @@ def print_help() -> None:
     print("synthesize diff|log ...  diff = divergences only; log = decision timeline")
     print("synthesize --out FILE    write the result to FILE; --all skips the picker\n")
     print(
-        "Slash commands: /backend /connection /model /c /compact /sessions /resume /search /sync /q"
+        "Slash commands: /backend /connection /model /new /c /compact /sessions /resume /search /sync /q"
     )
     print(
         "Environment overrides: BACKEND, MODEL, and the backend's API key "
@@ -2770,7 +2862,7 @@ def print_help() -> None:
 
 def main() -> None:
     """Entry point — initialize the agent and run the interactive loop."""
-    global _MLX_STATE
+    global _MLX_STATE, _STORE, _SESSION_ID
     args = sys.argv[1:]
     try:
         args = manager.process(args)
@@ -2914,23 +3006,21 @@ def main() -> None:
     _MLX_STATE = mlx_state  # expose to the task() subagent tool
     _setup_memory()
     system_prompt = build_system_prompt()
-    global _STORE, _SESSION_ID
-    _STORE = history.open_store()
-    if _STORE is not None:
-        ws = _history_workspace()
-        _SESSION_ID = _STORE.latest_session(ws) or _STORE.new_session(
-            ws, backends.BACKEND, backends.MODEL
-        )
-    messages = load_history()
+    messages = _start_history()
     _setup_permissions(interactive=sys.stdin.isatty())
     _setup_mcp(interactive=sys.stdin.isatty())
     print(_status_line(messages))
     for path in find_agents_files():
         print(f"{DIM}Loaded {_display_path(pathlib.Path(path))}{RESET}")
-    if _STORE is None and history.UNAVAILABLE_REASON:
+    if history.UNAVAILABLE_REASON and (_STORE is None or _in_files()):
         print(
             f"{YELLOW}Postgres history unavailable ({ui.visible(history.UNAVAILABLE_REASON)}); "
-            f"using history.json{RESET}"
+            f"using {'session files' if _in_files() else history_file_path().name}{RESET}"
+        )
+    if (legacy := _legacy_history()) is not None and not messages:
+        print(
+            f"{DIM}An earlier conversation shared by every project is kept in "
+            f"{_display_path(legacy)}. /resume legacy copies it into this project.{RESET}"
         )
     print(f"{DIM}type / for commands · esc cancels a turn · /q quits{RESET}")
 
@@ -2992,6 +3082,7 @@ def main() -> None:
     close_agent_sdk_session()
     if _STORE is not None:
         _STORE.close()
+    _STORE = _SESSION_ID = None
 
 
 if __name__ == "__main__":

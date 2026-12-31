@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-from wrencode import app, backends, configure
+from wrencode import app, backends, configure, history
 from wrencode.auth import chatgpt as auth
 from wrencode.auth import manager, storage
 from wrencode.providers import responses
@@ -609,6 +609,41 @@ class TestSession(Isolated):
                 self.assertNotEqual(app.history_file_path(), mine)
                 self.assertEqual(json.loads(mine.read_text()), [first])
                 self.assertEqual(auth.access("default"), "secret-access")
+
+    def test_session_files_follow_the_registration(self):
+        first = {"role": "user", "content": "for the first account"}
+        with (
+            patch.object(history, "open_store", return_value=None),
+            patch.multiple(app, _STORE=None, _SESSION_ID=None),
+            patch.object(responses, "models", return_value=["gpt-test"]),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.login()
+            backends.BACKEND = "chatgpt"
+            messages = app._start_history()
+            mine = app._history_workspace()
+            messages.append(first)
+            app.save_history(messages)
+            self.other()
+            # Still open: saves stay with the first registration's sessions.
+            messages.append(first)
+            app.save_history(messages)
+            self.assertEqual(app._history_workspace(), mine)
+            app.handle_slash_command("/connection chatgpt", messages, None)
+            self.assertEqual(messages, [])
+            self.assertNotEqual(app._history_workspace(), mine)
+            self.assertEqual(app._STORE.sessions(app._history_workspace()), [])
+            self.assertEqual(app._STORE.load(1, mine), [first, first])
+            # A restart as the new registration lists nothing of the first one.
+            auth._PINNED.clear()
+            manager.ACTIVE = ""
+            self.assertEqual(app._start_history(), [])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                app.handle_slash_command("/sessions", [], None)
+                app.handle_slash_command("/search first", [], None)
+            self.assertNotIn("for the first account", out.getvalue())
 
     def test_damaged_marker_never_restores_earlier_history(self):
         backends.BACKEND = "chatgpt"

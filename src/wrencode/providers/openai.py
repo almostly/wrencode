@@ -87,7 +87,7 @@ def _defang_tool_tags(text: str) -> str:
 def messages_for_chat(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Coerce history into OpenAI chat format.
 
-    History is shared across backends (~/.wrencode/history.json), so turns saved by
+    A conversation can continue on another backend, so turns saved by
     Anthropic/Bedrock backends carry content-block lists that OpenAI-compatible APIs
     reject. tool_use/toolUse blocks become assistant tool_calls and their results
     become role "tool" messages; other blocks are flattened to text. Native OpenAI
