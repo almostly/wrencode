@@ -35,7 +35,7 @@ jobs:
         with:
           node-version: "22"
       - name: Install locked development tools and extras
-        run: uv sync --locked --python 3.12 --extra sandbox --extra history --extra agent-sdk --extra encryption --extra strands
+        run: uv sync --locked --python 3.12 --extra sandbox --extra history --extra agent-sdk --extra encryption --extra strands --extra chatgpt
       - name: Hooks (ruff, docstrings, ty)
         run: uv run --frozen prek run --all-files --show-diff-on-failure
       - name: Prepare local target-runtime verification image

@@ -62,12 +62,55 @@ For organization-scoped Anthropic keys, pass
 workspace selection is not inherited, so separate workers can select different
 workspaces without sharing mutable provider configuration.
 
+Pass `Agent(profile="path/to/profile.toml", ...)` to select an explicit
+[model profile](model-profiles.md). The path resolves at construction time.
+
 Each run gets an empty conversation and temporary configuration/home directory.
 It does not load workspace `.env`, `AGENTS.md`, saved conversations, MCP servers,
 or ambient shared memory. Pass application instructions and optional
 `SharedMemory` configuration explicitly. No model weights
 are started or managed by this API. Existing CLI memory and MCP features remain
 available through their existing interfaces.
+
+## Live events
+
+Use `Agent.stream` with the same keyword arguments as `Agent.run`. Iteration
+starts a worker and yields `wrencode.api.RunEvent` instances. Progress is
+available with tracing and OpenTelemetry disabled.
+
+```python
+from contextlib import closing
+
+with closing(reader.stream("Read report.txt", max_turns=8)) as events:
+    for event in events:
+        if event.type == "tool.started":
+            print("Calling", event.name)
+        elif event.type == "tool.completed":
+            print(event.name, event.status, event.duration)
+        elif event.type == "verification.completed":
+            print(event.name, event.passed)
+        elif event.type == "run.completed":
+            result = event.result
+            print(result.stop_reason, result.result)
+```
+
+| Event | Fields |
+| --- | --- |
+| `run.started` | `name` gives the configured model |
+| `model.started`, `model.completed` | `name` gives the requested model. Completion includes duration and optional `input_tokens`, `output_tokens`, `cost_usd` |
+| `tool.started`, `tool.completed` | `name` and `agent` identify the tool and delegate. Completion adds duration and `status` |
+| `verification.completed` | `name` gives the verification phase. `passed` and duration cover one runtime check |
+| `run.completed` | `result` holds the full `AgentResult`, including failures. `status` gives its stop reason |
+
+Durations are in seconds. Progress events omit prompts, arguments and results.
+The final result may contain sensitive data, especially with `trace="content"`.
+Parallel calls may interleave. Calls rejected before dispatch can produce a
+completion without a start. A failed request may have no completion.
+
+Consume events promptly as the pipe can fill and block the worker. The run
+timeout remains active throughout. Closing the generator stops an active
+worker. As with `run`, timeout, cancellation and startup exceptions propagate
+to the caller. A run interrupted by an exception has no final event.
 
 ## Tools and results
 
@@ -100,6 +143,16 @@ have their own turn limits. The worker timeout applies to the whole run.
 `max_model_calls` optionally caps provider requests across the loop, delegates
 and compaction helpers; when set, HTTP retries are disabled. The result reports
 `model_calls_started`. This does not count networking inside custom tools.
+
+`max_cost` is an optional positive USD threshold for one metered model with
+known pricing and no fallback. The worker checks estimated cost before each
+request. The last request can overshoot the threshold. Incomplete usage
+prevents further requests. This excludes work billed outside the model loop,
+including custom tools and separately configured agents.
+
+`result.summary` contains `tool_calls`, `files_written`, `verification_attempts`
+and `duration_seconds` for the headless run. File counts cover distinct write
+and edit targets. Commands can make other changes.
 
 Pass a `threading.Event` as `cancel` to stop an active run. Cancellation raises
 `AgentCancelled` after process cleanup. Deadlines and cancellation may take up
@@ -194,6 +247,7 @@ yourself. Spans follow the OpenTelemetry semantic conventions for generative AI:
   input, output and cache tokens, and cost.
 - `execute_tool {name}`: one per completed tool call, with its status. Tool
   arguments and results are added only with `trace="content"`.
+- A `verify {phase}` span reports whether each runtime check passed.
 
 ```python
 from opentelemetry import trace

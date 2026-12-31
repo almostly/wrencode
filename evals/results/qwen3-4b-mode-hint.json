@@ -1,0 +1,65 @@
+{
+  "profile_sha256": "bf5c39808eb8a747a821af17ba7ec6372f35044e86a48b92475ae9cb2039652d",
+  "backend": "ollama",
+  "model": "qwen3:4b",
+  "metrics": {
+    "success_rate": 0.2,
+    "false_success_rate": 0.0,
+    "recovery_rate": 0.0,
+    "tools_per_success": 1.0,
+    "tokens_per_success": 14040.0,
+    "cost_usd_per_success": null
+  },
+  "tasks": [
+    {
+      "case": "coding",
+      "passed": false,
+      "false_success": false,
+      "stop_reason": "max_tokens",
+      "calls": 3,
+      "tools": 0,
+      "tokens": 2709,
+      "cost_usd": null
+    },
+    {
+      "case": "tool_calling",
+      "passed": false,
+      "false_success": false,
+      "stop_reason": "max_tokens",
+      "calls": 3,
+      "tools": 0,
+      "tokens": 2511,
+      "cost_usd": null
+    },
+    {
+      "case": "recovery",
+      "passed": false,
+      "false_success": false,
+      "stop_reason": "max_tokens",
+      "calls": 3,
+      "tools": 0,
+      "tokens": 2535,
+      "cost_usd": null
+    },
+    {
+      "case": "verification",
+      "passed": true,
+      "false_success": false,
+      "stop_reason": "done",
+      "calls": 4,
+      "tools": 1,
+      "tokens": 3732,
+      "cost_usd": null
+    },
+    {
+      "case": "context",
+      "passed": false,
+      "false_success": false,
+      "stop_reason": "max_tokens",
+      "calls": 3,
+      "tools": 0,
+      "tokens": 2553,
+      "cost_usd": null
+    }
+  ]
+}

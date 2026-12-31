@@ -9,44 +9,121 @@
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license" />
 </p>
 
-**An agent harness you can read and run yourself.** Connect a local or hosted
-model, give it tools, and control what it can execute. Use wrencode in your
-terminal or embed independent agents in a Python application. The core uses
-only the Python standard library; optional integrations install separately.
+**Run coding agents with local or hosted models. Define what counts as done. Verify the result.**
+
+Wrencode is a terminal coding assistant and an embeddable Python runtime.
+Its core uses only the Python standard library. Choose the tools a model can
+use, set a budget and require evidence before accepting its answer.
+
+## Choose a connection
+
+Use your ChatGPT plan for eligible requests through OpenAI's sign-in preview.
+From a checkout, install the optional sign-in support and authorize Wrencode
+in your browser.
 
 ```bash
-wrencode                              # choose a provider and model on first run
-wrencode -p "Explain this project's entry points" --max-turns 8
-git diff | wrencode -p "Review this diff" --output-format json --max-turns 8
+python3 -m pip install -e '.[chatgpt]'
+wrencode login chatgpt
+wrencode -c chatgpt
 ```
 
-## The idea
+Already signed in to Claude Code? Run `wrencode -c claude doctor` to check
+your account, then `wrencode -c claude` to open the installed client.
+[Claude Code](docs/connections.md#claude-code-and-claude-subscriptions)
+manages subscription access and permissions in its own session.
 
-A model proposes a tool call. The harness checks permissions, runs the tool,
-and returns its result to the model. That loop continues until the task ends
-or a configured limit is reached.
+[Named connections](docs/connections.md) let you switch between ChatGPT,
+API keys, Bedrock and remote Ollama. Check [ChatGPT usage](https://chatgpt.com/settings/usage)
+to manage your plan and credit limits.
+
+## Try a verified run
+
+From a source checkout, run `python3 examples/verified_run.py` without a model
+or API key. The scripted model says “Done.” before reading the file. Wrencode
+rejects that answer, waits for a successful read and runs a real shell check.
+
+[Terminal replay](assets/verified-run.cast) · Play locally with
+`asciinema play assets/verified-run.cast`. Playback is slowed for readability.
+
+```text
+● Done.
+Waiting for successful tool calls: read
+● read answer.txt
+● The value is 42.
+verify `grep -qx 42 answer.txt`: passed
+```
+
+With a model configured, try this from the checkout. The command checks the
+docstring tests independently of the model's answer.
+
+```bash
+wrencode doctor
+wrencode -p "Read tests/test_docstrings.py and explain what it checks" \
+  --require-tool read --verify "python3 -m unittest tests.test_docstrings" \
+  --max-turns 8 --output-format json
+```
+
+A successful `read` proves that a read occurred. To require a particular
+file or validate the answer itself, use an [application validator](docs/completion-gates.md).
+Only pass trusted commands to `--verify`. They run in your workspace.
 
 ```text
 request → model → permission check → tool → result → model
-                    ↓ denied                         ↓ done
-                 feedback                    completion checks
+            ↓ final answer                           ↑
+       required steps → verification ── failure ─────┘
+                             ↓ pass
+                         result + evidence
 ```
 
-You choose the model and the execution policy. Add your own Python tools,
-require a structured answer, or make completion depend on a test or an
-application-owned validator. A model saying “done” does not prove its work is
-correct; the checks you configure define what must be verified.
+## Embed a worker
 
-- **Local or hosted models.** Anthropic, OpenAI, OpenRouter, Tinker, Ollama,
-  and OpenAI-compatible servers such as vLLM and llama.cpp.
-- **Tools you control.** Files, shell commands, MCP, plain Python functions,
-  Strands tools, and optional Monty execution for restricted Python snippets.
-- **Agents you can compose.** Separate provider configurations, explicit tool
-  policies, shared notes, bounded swarms, and completion gates.
+After [installing from source](#get-started), stream progress from a worker
+with read-only file tools. Each run has its own process and configuration.
+
+```python
+import os
+from pathlib import Path
+from wrencode.api import Agent
+
+reader = Agent(
+    "openai", os.environ["MODEL"], Path("."), api_key=os.environ["OPENAI_API_KEY"]
+)
+for event in reader.stream("Explain the entry points", max_turns=8, max_model_calls=8):
+    if event.type == "tool.completed":
+        print(event.name, event.status)
+    elif event.type == "run.completed":
+        result = event.result
+        if result.is_error:
+            raise RuntimeError(result.stop_reason)
+        print(result.result)
+```
+
+See [Python workers](docs/python-api.md) for cancellation, structured
+answers, telemetry and custom tools.
+
+## Evaluate a local model
+
+Run `python3 -m evals.runner --ollama "$MODEL"` with an installed model.
+Compare the same tasks with a [small-model profile](docs/model-profiles.md)
+by adding [`--profile evals/small.json`](evals/small.json). Profiles control prompt size, tool exposure,
+retry limits and optional fallback.
+
+The [offline baseline](evals/baseline.json) uses scripted replies to check
+the runtime. It covers coding, tool calls, recovery, verification and context.
+Live runs measure model performance separately.
+
+| Scripted tasks passed | False successes | Recovery | Tool calls per success |
+| --- | --- | --- | --- |
+| 5 of 5 | 0 of 5 | 1 of 1 | 1.4 |
+
+Run `python3 -m evals.runner` to reproduce the baseline. The
+[evaluation guide](evals/README.md) explains how to compare models, token
+usage and cost.
 
 ## Get started
 
-For the terminal, the installer downloads a standalone binary and checks its
+The new profile, evidence and streaming examples use the source checkout.
+For the released terminal client, the installer downloads a standalone binary and checks its
 release checksum. No Python installation is needed:
 
 ```bash
@@ -71,37 +148,6 @@ Then run `wrencode --configure`, or set `BACKEND`, `MODEL`, and the matching
 provider key through your environment. Keep keys out of prompts and source
 files. See [installation](docs/installation.md) and
 [provider configuration](docs/cli.md#backends).
-
-## Use it in Python
-
-Each `Agent` has its own model, credentials, workspace, and tool policy. This
-example uses the default read-only file tools:
-
-```python
-import os
-from pathlib import Path
-from wrencode.api import Agent
-
-reader = Agent(
-    backend="openai",
-    model=os.environ["MODEL"],
-    api_key=os.environ["OPENAI_API_KEY"],
-    workspace=Path("."),
-)
-result = reader.run(
-    "Explain the entry points and cite the files you read.",
-    max_turns=8,
-    max_model_calls=8,
-    timeout=120,
-)
-if result.is_error:
-    raise RuntimeError(result.stop_reason)
-print(result.result)
-```
-
-Give another `Agent` a different backend to use OpenRouter or Anthropic beside
-it. [Python workers](docs/python-api.md) covers structured results, cancellation,
-sampling, traces, and provider-specific settings.
 
 ## Use it from Claude Code
 
@@ -133,7 +179,7 @@ wrencode itself still needs to be installed and configured.
 | Find your way through the source | [Code map](docs/architecture.md) |
 | Run checks or prepare a release | [Development](docs/development.md) |
 
-The CLI loop lives in [`app.py`](src/wrencode/app.py); applications start with
+The turn loop lives in [`runtime/loop.py`](src/wrencode/runtime/loop.py); applications start with
 [`api.py`](src/wrencode/api.py). Supporting modules separate provider transport,
 permissions, tools, storage, and verification. Process-backed workers isolate
 Python configuration; use a container or separate OS identity when execution

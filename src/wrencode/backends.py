@@ -26,170 +26,33 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from . import __version__, ui
+from .auth import chatgpt
 from .budgets import CallBudget
+from .profiles import ModelProfile, load_profile
+from .providers import anthropic, catalog, openai, responses
+from .providers.catalog import (
+    AGENT_SDK_BACKEND,
+    ANTHROPIC_FORMAT_BACKENDS,
+    ANTHROPIC_KEY_BACKENDS,
+    API_BACKENDS,
+    BACKEND_SPECS,
+    KEYED_KINDS,
+    LOCAL_ML_BACKENDS,
+)
+from .providers.messages import flatten_content
+from .runtime.context import RunContext
 from .sampling import Sampling
 from .tracing import TIMELINE
 from .transport import open_url
 from .ui import DIM, RED, RESET, YELLOW
 
-# Per-backend defaults. "kind" controls how a backend is treated:
-#   api         - hosted HTTP API, needs an API key
-#   local-proxy - Anthropic-compatible server already running on localhost
-#   local-ml    - in-process model weights (mlx / transformers); source install only,
-#                 since the standalone binary can't bundle the ML stack
-#   agent-sdk   - Claude Agent SDK: Claude Code's own agent loop and tools, billed
-#                 to an Anthropic API key; source install with claude-agent-sdk
-BACKEND_SPECS: dict[str, dict[str, str]] = {
-    "anthropic": {
-        "kind": "api",
-        "model": "claude-opus-5-5",
-        "key_env": "ANTHROPIC_API_KEY",
-        "api_base": "https://api.anthropic.com/v1/messages",
-        "label": "Anthropic Claude (API key)",
-    },
-    "claude-agent-sdk": {
-        "kind": "agent-sdk",
-        "model": "claude-opus-5-5",
-        "key_env": "ANTHROPIC_API_KEY",
-        # One-shot helpers (/compact summaries, synthesize) use the Messages API.
-        "api_base": "https://api.anthropic.com/v1/messages",
-        "label": "Claude Agent SDK — Claude Code's agent loop (API key, source install)",
-    },
-    "openai": {
-        "kind": "api",
-        "model": "gpt-4o-mini",
-        "key_env": "OPENAI_API_KEY",
-        "api_base": "https://api.openai.com/v1/chat/completions",
-        "label": "OpenAI GPT (API key)",
-    },
-    "openrouter": {
-        "kind": "api",
-        "model": "anthropic/claude-3-haiku",
-        "key_env": "OPENROUTER_API_KEY",
-        "api_base": "https://openrouter.ai/api/v1/chat/completions",
-        "label": "OpenRouter — any model (API key)",
-    },
-    "tinker": {
-        "kind": "api",
-        "model": "thinkingmachines/Inkling-2-Mini",
-        "key_env": "TINKER_API_KEY",
-        "api_base": "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1/chat/completions",
-        "label": "Tinker — direct model and checkpoint inference (API key)",
-    },
-    "nanogpt": {
-        "kind": "api",
-        "model": "z-ai/glm-5.3-flash",
-        "key_env": "NANOGPT_API_KEY",
-        "api_base": "https://nano-gpt.com/api/v1/chat/completions",
-        "label": "NanoGPT — any model (API key)",
-    },
-    "bedrock": {
-        # AWS Bedrock via the model-agnostic Converse API — works across Claude,
-        # Llama, Nova, Mistral, OpenAI GPT-OSS, etc. through one request/parse
-        # path. Auth is AWS SigV4 (not a bearer key), so credentials come from
-        # the AWS environment, not saved config.
-        "kind": "aws",
-        "model": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        "label": "AWS Bedrock — any model via Converse (AWS credentials)",
-    },
-    "local": {
-        "kind": "local-proxy",
-        "model": "gpt-oss-20b",
-        "key_env": "LOCAL_API_KEY",
-        "label": "Local proxy (Anthropic-compatible server on localhost)",
-    },
-    "ollama": {
-        "kind": "local-proxy",
-        "model": "llama3.2",
-        "label": "Ollama (local models via `ollama serve`)",
-    },
-    "openai-compatible": {
-        # Any server speaking OpenAI chat completions: vLLM, llama.cpp's
-        # llama-server, Hugging Face Inference Providers, LM Studio, etc.
-        # URL from OPENAI_COMPATIBLE_BASE_URL; an empty model means "use the
-        # server's only model" (resolved in load_model).
-        "kind": "local-proxy",
-        "model": "",
-        "key_env": "OPENAI_COMPATIBLE_API_KEY",
-        "label": "OpenAI-compatible server (vLLM, llama.cpp, Hugging Face, ...)",
-    },
-    "transformers": {
-        "kind": "local-ml",
-        "model": "deburky/gpt-oss-claude-code",
-        "label": "HuggingFace Transformers (CPU/GPU, source install)",
-    },
-    "mlx": {
-        "kind": "local-ml",
-        "model": "deburky/gpt-oss-claude-mlx",
-        "label": "Apple Silicon via MLX (source install)",
-    },
-}
+BACKEND_MODELS = catalog.BACKEND_MODELS
+SERVER_BLOCKS = anthropic.SERVER_BLOCKS
+describe_server_block = anthropic.describe_server_block
+_stream_anthropic = anthropic.stream
+_to_openai_messages = openai.messages_for_chat
+_defang_tool_tags = openai._defang_tool_tags
 
-# Offline/fallback model lists used only when a live /models fetch fails.
-# Anthropic, OpenAI, OpenRouter, NanoGPT, and Ollama are fetched from the
-# provider when a key (or local server) is available.
-BACKEND_MODELS: dict[str, list[str]] = {
-    "anthropic": [
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-haiku-5-5",
-    ],
-    "openai": [
-        "gpt-4o-mini",
-    ],
-    "openrouter": [
-        "anthropic/claude-3-haiku",
-        "anthropic/claude-3.5-sonnet",
-        "openai/gpt-4o-mini",
-        "google/gemini-flash-1.5",
-        "meta-llama/llama-3.1-8b-instruct",
-    ],
-    "tinker": [
-        "thinkingmachines/Inkling-2-Mini",
-        "thinkingmachines/Inkling-2-Small",
-    ],
-    "nanogpt": [
-        "z-ai/glm-5.3-flash",
-        "z-ai/glm-5.3",
-        "z-ai/glm-5.3-flash-uncensored",
-        "z-ai/glm-5.3-uncensored",
-    ],
-    "local": ["gpt-oss-20b"],
-    "transformers": ["deburky/gpt-oss-claude-code"],
-    "mlx": ["deburky/gpt-oss-claude-mlx"],
-    "bedrock": [
-        # Converse is model-agnostic, but wrencode is a TOOL-USING agent and
-        # tool-call support varies by family. Verified end-to-end on AWS (text +
-        # tool use): Claude and Amazon Nova — the recommended choices. The "us."
-        # prefix is a cross-region inference profile; match it to your AWS_REGION's
-        # geo, or type any custom Converse model id at the prompt.
-        "us.anthropic.claude-haiku-4-5-20251001-v1:0",  # verified (default)
-        "us.anthropic.claude-sonnet-4-5-20250929-v1:0",  # verified
-        "us.amazon.nova-pro-v1:0",  # verified
-        # Experimental — chat works but tool use is unreliable, so the agent loop
-        # may stall: Llama emits no tool_use; GPT-OSS is flaky on tools.
-        "openai.gpt-oss-20b-1:0",
-        "us.meta.llama3-3-70b-instruct-v1:0",
-        # TODO: no verified tool-using non-Claude/Nova family yet. Mistral Large
-        # 2407 was dropped (invalid Bedrock model id); revisit if a Converse
-        # tool-capable Mistral/other id is confirmed.
-    ],
-}
-API_BACKENDS: frozenset[str] = frozenset(
-    name for name, spec in BACKEND_SPECS.items() if spec["kind"] == "api"
-)
-LOCAL_ML_BACKENDS: frozenset[str] = frozenset(
-    name for name, spec in BACKEND_SPECS.items() if spec["kind"] == "local-ml"
-)
-# Backends whose responses use the Anthropic Messages format (content blocks,
-# tool_use, usage). Bedrock speaks the model-agnostic Converse API instead, so
-# it has its own format/parse path (see _bedrock_converse_call).
-ANTHROPIC_FORMAT_BACKENDS: frozenset[str] = frozenset({"anthropic", "claude-agent-sdk"})
-AGENT_SDK_BACKEND = "claude-agent-sdk"
-# Backends authenticated with an Anthropic API key (and optional workspace id).
-ANTHROPIC_KEY_BACKENDS: frozenset[str] = frozenset({"anthropic", AGENT_SDK_BACKEND})
-# Backend kinds that need an API key prompted, saved, and verified.
-KEYED_KINDS: frozenset[str] = frozenset({"api", "agent-sdk"})
 # Prefer native schemas on OpenRouter and Ollama; text-only models can explicitly
 # opt into the older XML-in-text protocol without changing the other providers.
 _COMPAT_NATIVE_BACKENDS: frozenset[str] = (
@@ -204,8 +67,20 @@ OPENAI_FORMAT_BACKENDS: frozenset[str] = (
 )
 # Parsed by _parse_native_response, with Anthropic and Bedrock's native formats.
 NATIVE_TOOL_BACKENDS: frozenset[str] = (
-    frozenset({"anthropic", "bedrock"}) | OPENAI_FORMAT_BACKENDS
+    frozenset({"anthropic", "bedrock", "chatgpt"}) | OPENAI_FORMAT_BACKENDS
 )
+_DEFAULT_OPENAI_FORMAT = OPENAI_FORMAT_BACKENDS
+PROFILE = ModelProfile()
+OLLAMA_OVERRIDE = ""
+
+
+def ollama_host() -> str:
+    """Resolve the selected connection before falling back to the environment."""
+    return (
+        OLLAMA_OVERRIDE or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    ).rstrip("/")
+
+
 # Backends whose replies can be streamed over server-sent events: the Anthropic
 # Messages API and OpenAI-style chat completions. Bedrock's Converse stream is
 # a binary event stream and the local proxy is left whole.
@@ -213,6 +88,7 @@ STREAMING_BACKENDS: frozenset[str] = frozenset(
     {
         "anthropic",
         "openai",
+        "chatgpt",
         "nanogpt",
         "openai-compatible",
         "openrouter",
@@ -224,7 +100,7 @@ STREAMING_BACKENDS: frozenset[str] = frozenset(
 # is kind "aws" so it isn't in API_BACKENDS, but it's still a network call, and
 # openai-compatible servers are often hosted (Hugging Face) or remote.
 HOSTED_BACKENDS: frozenset[str] = API_BACKENDS | frozenset(
-    {"bedrock", "openai-compatible"}
+    {"bedrock", "openai-compatible", "chatgpt"}
 )
 
 CONFIG_DIR = pathlib.Path(
@@ -289,6 +165,8 @@ def apply_backend(
     model: str = "",
     api_key: str = "",
     anthropic_workspace_id: str = "",
+    *,
+    connection: dict[str, Any] | None = None,
 ) -> None:
     """Set the module-level backend globals from a backend name plus overrides.
 
@@ -298,10 +176,32 @@ def apply_backend(
     imports are deferred to load_model().
     """
     global BACKEND, MODEL, API_KEY, API_BASE, AWS_REGION, LOCAL_PORT
-    global ANTHROPIC_WORKSPACE_ID
+    global ANTHROPIC_WORKSPACE_ID, PROFILE, CONTEXT_TOKENS
+    global OPENAI_FORMAT_BACKENDS, NATIVE_TOOL_BACKENDS, OLLAMA_OVERRIDE
     spec = BACKEND_SPECS[backend]
+    path = os.environ.get("WRENCODE_PROFILE", "")
+    profile = load_profile(path)
+    selected = (
+        (model or profile.name or spec["model"])
+        if connection is not None
+        else (os.environ.get("MODEL") or model or profile.name or spec["model"])
+    )
+    native = _DEFAULT_OPENAI_FORMAT
+    if backend in {"ollama", "openrouter", "openai-compatible"}:
+        if profile.tool_protocol == "native":
+            native = native.union({backend})
+        elif profile.tool_protocol == "xml":
+            native = native.difference({backend})
+    native_tools = native.union({"anthropic", "bedrock", "chatgpt"})
+    if path:
+        profile.validate(backend, selected, backend in native_tools)
+    OLLAMA_OVERRIDE = (connection or {}).get("host", "")
+    PROFILE = profile
+    OPENAI_FORMAT_BACKENDS = native
+    NATIVE_TOOL_BACKENDS = native_tools
+    CONTEXT_TOKENS = profile.context_window or _DEFAULT_CONTEXT
     BACKEND = backend
-    MODEL = os.environ.get("MODEL") or model or spec["model"]
+    MODEL = selected
     ANTHROPIC_WORKSPACE_ID = (
         (os.environ.get("ANTHROPIC_WORKSPACE_ID") or anthropic_workspace_id or "")
         if backend in ANTHROPIC_KEY_BACKENDS
@@ -325,7 +225,7 @@ def apply_backend(
         API_KEY = ""
         API_BASE = ""
     elif backend == "ollama":
-        base = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+        base = ollama_host()
         API_KEY = "ollama"  # Ollama ignores the key; kept non-empty for the loader
         API_BASE = f"{base}/v1/chat/completions"
     elif backend == "openai-compatible":
@@ -364,7 +264,8 @@ CLAUDE_EFFORT: EffortLevel | None = _EFFORT_LEVELS.get(
 HTTP_TIMEOUT = float(os.environ.get("WRENCODE_HTTP_TIMEOUT", "600"))
 # The model's context window, in tokens: drives auto-compaction and how much of a
 # transcript `synthesize` sends. Set it for local models with small windows.
-CONTEXT_TOKENS = int(os.environ.get("WRENCODE_CONTEXT_TOKENS", "128000"))
+_DEFAULT_CONTEXT = int(os.environ.get("WRENCODE_CONTEXT_TOKENS", "128000"))
+CONTEXT_TOKENS = _DEFAULT_CONTEXT
 HTTP_RETRIES = int(os.environ.get("WRENCODE_HTTP_RETRIES", "2"))
 # Stream replies token by token where the API can (Anthropic and OpenAI-format
 # backends); WRENCODE_STREAM=0 waits for whole replies instead.
@@ -399,45 +300,6 @@ def web_search_tool(model: str) -> dict[str, Any]:
 
 
 WEB_SEARCH_USD = 0.01  # $10 per 1,000 searches
-
-
-# -----------------------------------------------------------------------------------------------
-# Message formatting
-# -----------------------------------------------------------------------------------------------
-def flatten_content(content: Any) -> str:
-    """Flatten a content list to plain string (Anthropic or Bedrock Converse blocks)."""
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    parts: list[str] = []
-    for block in content:
-        if not isinstance(block, dict):
-            continue
-        btype = block.get("type")
-        if btype == "text":
-            parts.append(block["text"])
-        elif btype == "tool_use":
-            parts.append(
-                f'<tool_call>{{"tool": "{block["name"]}", "args": {json.dumps(block["input"])}}}</tool_call>'
-            )
-        elif btype == "tool_result":
-            parts.append(f"Tool result: {block.get('content', '')}")
-        # Bedrock Converse blocks have no "type" key.
-        elif "text" in block:
-            parts.append(block["text"])
-        elif "toolUse" in block:
-            tu = block["toolUse"]
-            parts.append(
-                f'<tool_call>{{"tool": "{tu.get("name", "")}", "args": {json.dumps(tu.get("input", {}))}}}</tool_call>'
-            )
-        elif "toolResult" in block:
-            tr = block["toolResult"]
-            txt = " ".join(
-                c.get("text", "") for c in tr.get("content", []) if isinstance(c, dict)
-            )
-            parts.append(f"Tool result: {txt}")
-    return "\n".join(parts)
 
 
 # -----------------------------------------------------------------------------------------------
@@ -702,7 +564,7 @@ def _price_from_rates(rates: Any, source: str) -> Price | None:
         nums = [float(x) for x in rates]
     except (TypeError, ValueError):
         return None
-    if len(nums) < 2 or len(nums) > 4 or any(n < 0 for n in nums):
+    if len(nums) < 2 or len(nums) > 4 or any(not 0 <= n < float("inf") for n in nums):
         return None
     inp, out = nums[0], nums[1]
     read = nums[2] if len(nums) > 2 else inp
@@ -721,6 +583,8 @@ def price_for(model: str = "", backend: str = "") -> Price | None:
     """
     model = model or MODEL
     backend = backend or BACKEND
+    if backend == "chatgpt":
+        return None
     if env := os.environ.get("WRENCODE_PRICE", "").strip():
         return _price_from_rates(env.split(","), "WRENCODE_PRICE")
     saved = _catalog_prices().get(f"{backend}/{model}")
@@ -792,10 +656,13 @@ class Usage:
         self.turn_out = self.turn_calls = self.turn_unpriced = self.turn_searches = 0
         self.turn_cost = self.turn_seconds = 0.0
 
-    def begin_call(self) -> None:
+    def begin_call(self, request_model: str = "") -> None:
         """Record the start time of the next model request, also for this thread alone."""
+        if RUN is not None:
+            RUN.before_request(self)
         self.call_started = time.monotonic()
         _REQUEST.started = self.call_started
+        TIMELINE.started("model", request_model or MODEL)
 
     def turn_rate(self) -> float:
         """Output tokens per second over this turn's timed requests, 0 when unknown."""
@@ -875,6 +742,7 @@ class Usage:
 
 
 USAGE = Usage()
+RUN: RunContext | None = None
 # Start time of the request in flight on this thread: parallel subagents overlap.
 _REQUEST = threading.local()
 
@@ -897,12 +765,28 @@ def _finish_reasons(data: dict[str, Any]) -> list[str]:
     ]
 
 
-def _record_usage(data: dict[str, Any]) -> None:
+def is_refusal(data: dict[str, Any] | None) -> bool:
+    """Do not retry empty replies explicitly marked as refused or filtered."""
+    if not data:
+        return False
+    if data.get("stop_reason") == "refusal" or data.get("stopReason") in (
+        "content_filtered",
+        "guardrail_intervened",
+    ):
+        return True
+    return any(
+        choice.get("finish_reason") == "content_filter"
+        or choice.get("message", {}).get("refusal")
+        for choice in data.get("choices") or []
+    )
+
+
+def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
     """Add a native response's usage block to USAGE, whatever the backend's format."""
     u = data.get("usage") or {}
     call = {
         "backend": BACKEND,
-        "request_model": MODEL,
+        "request_model": request_model or MODEL,
         "response_model": data.get("model")
         if isinstance(data.get("model"), str)
         else "",
@@ -914,11 +798,13 @@ def _record_usage(data: dict[str, Any]) -> None:
         TIMELINE.model(started, **call)
         return
     if BACKEND == "bedrock":
+        counted = ("inputTokens", "outputTokens")
         uncached = int(u.get("inputTokens") or 0)
         cache_read = int(u.get("cacheReadInputTokens") or 0)
         cache_write = int(u.get("cacheWriteInputTokens") or 0)
         out = int(u.get("outputTokens") or 0)
-    elif BACKEND in ANTHROPIC_FORMAT_BACKENDS:
+    elif BACKEND in ANTHROPIC_FORMAT_BACKENDS or BACKEND == "local":
+        counted = ("input_tokens", "output_tokens")
         uncached = int(u.get("input_tokens") or 0)  # excludes the cached tokens
         cache_read = int(u.get("cache_read_input_tokens") or 0)
         cache_write = int(u.get("cache_creation_input_tokens") or 0)
@@ -930,6 +816,7 @@ def _record_usage(data: dict[str, Any]) -> None:
             else 0
         )
     else:  # OpenAI chat format: prompt_tokens includes the cached ones
+        counted = ("prompt_tokens", "completion_tokens")
         details = u.get("prompt_tokens_details") or {}
         cache_read = (
             int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
@@ -938,9 +825,13 @@ def _record_usage(data: dict[str, Any]) -> None:
         cache_write = 0
         out = int(u.get("completion_tokens") or 0)
     searches = locals().get("searches", 0)
-    cost = call_cost(price_for(), uncached, cache_read, cache_write, out)
+    cost = call_cost(price_for(request_model), uncached, cache_read, cache_write, out)
     if cost is not None and searches:
         cost += searches * WEB_SEARCH_USD
+    if any(type(u.get(key)) is not int or u[key] < 0 for key in counted):
+        # A usage block without both token counts cannot be priced: reading the
+        # gap as zero would let a cost limit pass spending it never saw.
+        cost = None
     seconds = time.monotonic() - started if started else 0.0
     TIMELINE.model(
         started,
@@ -1030,6 +921,8 @@ def usage_line(warn_at: float = 0.0) -> str:
 
 def price_note() -> str:
     """Where the active model's price comes from, or how to set one."""
+    if BACKEND == "chatgpt":
+        return f"Using ChatGPT plan · {chatgpt.USAGE}"
     price = price_for()
     if price is None:
         return (
@@ -1167,11 +1060,13 @@ class NativeToolArgumentsError(ValueError):
     """Reject an entire native tool batch before any call can be executed."""
 
 
-def _parse_native_response(data: dict[str, Any]) -> tuple[str, list[ToolCall]]:
+def _parse_native_response(
+    data: dict[str, Any], request_model: str = ""
+) -> tuple[str, list[ToolCall]]:
     """Parse a native (Anthropic / Bedrock Converse / OpenAI) response into text + tool calls."""
     _warn_if_truncated(data)
     _log_usage_debug(data)
-    _record_usage(data)
+    _record_usage(data, request_model)
     if BACKEND == "bedrock":
         blocks = data.get("output", {}).get("message", {}).get("content", [])
         text = "\n".join(b["text"] for b in blocks if "text" in b).strip()
@@ -1242,7 +1137,7 @@ def _append_assistant(
         messages.append({"role": "assistant", "content": kept})
     elif BACKEND in ANTHROPIC_FORMAT_BACKENDS:
         messages.append({"role": "assistant", "content": raw_data.get("content", [])})
-    elif BACKEND in OPENAI_FORMAT_BACKENDS:
+    elif BACKEND == "chatgpt" or BACKEND in OPENAI_FORMAT_BACKENDS:
         messages.append(raw_data["choices"][0]["message"])  # preserve tool_calls
     else:  # XML path
         blocks: list[dict[str, Any]] = [{"type": "text", "text": text}] if text else []
@@ -1357,7 +1252,7 @@ def _append_tool_results(
     results: list[tuple[ToolCall, str]],
 ) -> None:
     """Append tool results to message history in the correct format."""
-    if BACKEND in OPENAI_FORMAT_BACKENDS:
+    if BACKEND == "chatgpt" or BACKEND in OPENAI_FORMAT_BACKENDS:
         messages.extend(
             {"role": "tool", "tool_call_id": tc.id, "content": r} for tc, r in results
         )
@@ -1497,175 +1392,11 @@ def _http_stream(
     raise AssertionError("unreachable")
 
 
-def _stream_anthropic(
-    events: Iterator[dict[str, Any]],
-    on_text: Callable[[str], None],
-    on_block: Callable[[dict[str, Any]], None] | None = None,
-) -> dict[str, Any]:
-    """Assemble a streamed Messages reply into the shape a plain request returns.
-
-    Text deltas go to `on_text` as they arrive. Every block is kept whole, with
-    tool inputs parsed from their JSON deltas and thinking blocks carrying their
-    signature, so the message can go back into history unchanged. Server-side
-    tool blocks (a web search and its results) are passed to `on_block` as each
-    completes, so they can be shown in order.
-    """
-    message: dict[str, Any] = {"role": "assistant", "content": []}
-    blocks: list[dict[str, Any]] = message["content"]
-    partial: dict[int, str] = {}
-    for event in events:
-        kind = event.get("type")
-        if kind == "message_start":
-            message.update(event.get("message") or {})
-            message["content"] = blocks
-        elif kind == "content_block_start":
-            block = dict(event.get("content_block") or {})
-            if block.get("type") in ("tool_use", "server_tool_use"):
-                partial[int(event.get("index", len(blocks)))] = ""
-            blocks.append(block)
-        elif kind == "content_block_delta":
-            index = int(event.get("index", len(blocks) - 1))
-            while index >= len(blocks):
-                blocks.append({"type": "text", "text": ""})
-            block = blocks[index]
-            delta = event.get("delta") or {}
-            dtype = delta.get("type")
-            if dtype == "text_delta":
-                text = str(delta.get("text", ""))
-                block["text"] = block.get("text", "") + text
-                if text:
-                    on_text(text)
-            elif dtype == "input_json_delta":
-                partial[index] = partial.get(index, "") + str(
-                    delta.get("partial_json", "")
-                )
-            elif dtype == "thinking_delta":
-                block["thinking"] = block.get("thinking", "") + str(
-                    delta.get("thinking", "")
-                )
-            elif dtype == "signature_delta":
-                block["signature"] = str(delta.get("signature", ""))
-        elif kind == "content_block_stop":
-            index = int(event.get("index", -1))
-            if index in partial:
-                raw = partial.pop(index)
-                if raw.strip():  # otherwise the input came whole with the block start
-                    try:
-                        blocks[index]["input"] = json.loads(raw)
-                    except ValueError:
-                        blocks[index]["input"] = {}
-                elif not isinstance(blocks[index].get("input"), dict):
-                    blocks[index]["input"] = {}
-            if (
-                on_block is not None
-                and 0 <= index < len(blocks)
-                and str(blocks[index].get("type", "")) in SERVER_BLOCKS
-            ):
-                on_block(blocks[index])
-        elif kind == "message_delta":
-            message.update({k: v for k, v in (event.get("delta") or {}).items()})
-            usage = event.get("usage") or {}
-            message["usage"] = {**message.get("usage", {}), **usage}
-        elif kind == "error":
-            err = event.get("error") or {}
-            raise RuntimeError(
-                f"stream error: {err.get('type', '')}: {err.get('message', '')}"
-            )
-    for index, raw in partial.items():  # a stream cut before the block closed
-        if raw.strip():
-            with contextlib.suppress(ValueError):
-                blocks[index]["input"] = json.loads(raw)
-    # A text block opened but never written to (around a tool call, or a cut
-    # stream) must not go back to the API: it rejects empty text blocks.
-    message["content"] = [
-        b for b in blocks if b.get("type") != "text" or str(b.get("text", "")).strip()
-    ]
-    return message
-
-
-# Blocks a server-side tool leaves in a reply: what Claude searched and what came back.
-SERVER_BLOCKS: frozenset[str] = frozenset({"server_tool_use", "web_search_tool_result"})
-
-
-def describe_server_block(block: dict[str, Any]) -> str:
-    """Describe server-side search activity, omitting internal filtering code.
-
-    One line for a server-side tool block: the search, or how many results; '' for the
-    code the search runs to filter its results, which is noise.
-    """
-    kind = block.get("type")
-    if kind == "server_tool_use":
-        if block.get("name") != "web_search":
-            return ""
-        query = (block.get("input") or {}).get("query", "")
-        return f"web_search {json.dumps(query, ensure_ascii=False)}"
-    content = block.get("content")
-    if isinstance(content, dict):  # an error
-        return f"search failed: {content.get('error_code', 'error')}"
-    results = [c for c in (content or []) if isinstance(c, dict) and c.get("url")]
-    titles = ", ".join(str(c.get("title") or c["url"])[:40] for c in results[:3])
-    more = f" (+{len(results) - 3})" if len(results) > 3 else ""
-    return f"{len(results)} results: {titles}{more}" if results else "no results"
-
-
 def _stream_openai(
     events: Iterator[dict[str, Any]], on_text: Callable[[str], None]
 ) -> dict[str, Any]:
-    """Assemble streamed chat-completion chunks into one choice with its usage."""
-    text = ""
-    reasoning = ""
-    calls: dict[int, dict[str, Any]] = {}
-    finish = None
-    usage: dict[str, Any] = {}
-    for chunk in events:
-        if chunk.get("error"):
-            err = chunk["error"]
-            raise RuntimeError(
-                f"stream error: {err.get('message', err) if isinstance(err, dict) else err}"
-            )
-        if isinstance(chunk.get("usage"), dict):
-            usage = chunk["usage"]
-        for choice in chunk.get("choices") or []:
-            delta = choice.get("delta") or {}
-            if BACKEND == "tinker" and isinstance(delta.get("reasoning_content"), str):
-                reasoning += delta["reasoning_content"]
-            piece = delta.get("content")
-            if piece:
-                text += piece
-                on_text(piece)
-            for tc in delta.get("tool_calls") or []:
-                if "index" in tc:
-                    i = int(tc["index"])
-                elif tc.get("id") and all(c["id"] != tc["id"] for c in calls.values()):
-                    i = len(calls)  # servers that send whole calls without an index
-                else:
-                    i = max(calls, default=0)
-                call = calls.setdefault(
-                    i,
-                    {
-                        "id": "",
-                        "type": "function",
-                        "function": {"name": "", "arguments": ""},
-                    },
-                )
-                if tc.get("id"):
-                    call["id"] = tc["id"]
-                fn = tc.get("function") or {}
-                if fn.get("name"):
-                    call["function"]["name"] += fn["name"]
-                if fn.get("arguments"):
-                    call["function"]["arguments"] += fn["arguments"]
-            if choice.get("finish_reason"):
-                finish = choice["finish_reason"]
-    message: dict[str, Any] = {"role": "assistant", "content": text or None}
-    if reasoning:
-        message["reasoning_content"] = reasoning
-    if calls:
-        message["tool_calls"] = [calls[i] for i in sorted(calls)]
-    return {
-        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-        "usage": usage,
-    }
+    """Assemble streamed chat completions with provider-specific reasoning fields."""
+    return openai.stream(events, on_text, keep_reasoning=BACKEND == "tinker")
 
 
 # -----------------------------------------------------------------------------------------------
@@ -1825,119 +1556,37 @@ def _to_converse_message(m: dict[str, Any]) -> dict[str, Any]:
     return {"role": m["role"], "content": content}
 
 
-def _defang_tool_tags(text: str) -> str:
-    """Escape literal tool-call tags so quoted text cannot become a tool request."""
-    return text.replace("<tool_call>", "<tool-call>").replace(
-        "</tool_call>", "</tool-call>"
-    )
-
-
-def _to_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Coerce history into OpenAI chat format.
-
-    History is shared across backends (~/.wrencode/history.json), so turns saved by
-    Anthropic/Bedrock backends carry content-block lists that OpenAI-compatible APIs
-    reject. tool_use/toolUse blocks become assistant tool_calls and their results
-    become role "tool" messages; other blocks are flattened to text. Native OpenAI
-    turns pass through. Tool calls left without a result are dropped, since the API
-    requires every tool_call id to be answered. Literal <tool_call> tags left in text
-    (from XML-backend turns) are defanged: GLM models treat them as template tokens
-    and NanoGPT fails the request with a 503.
-    """
-    out: list[dict[str, Any]] = []
-    for m in messages:
-        content = m.get("content")
-        msg = m
-        if isinstance(content, str) and "tool_call>" in content:
-            msg = {**m, "content": _defang_tool_tags(content)}
-        if content is None or isinstance(content, str):
-            out.append(msg)
-            continue
-        texts: list[str] = []
-        calls: list[dict[str, Any]] = []
-        results: list[dict[str, Any]] = []
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "tool_use" or "toolUse" in block:
-                tu = block.get("toolUse", block)
-                calls.append(
-                    {
-                        "id": tu.get("id") or tu.get("toolUseId", ""),
-                        "type": "function",
-                        "function": {
-                            "name": tu.get("name", ""),
-                            "arguments": json.dumps(tu.get("input", {})),
-                        },
-                    }
-                )
-            elif block.get("type") == "tool_result" or "toolResult" in block:
-                tr = block.get("toolResult", block)
-                body = tr.get("content", "")
-                if not isinstance(body, str):
-                    body = flatten_content(body)
-                body = _defang_tool_tags(body)
-                results.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tr.get("tool_use_id")
-                        or tr.get("toolUseId", ""),
-                        "content": body,
-                    }
-                )
-            else:
-                texts.append(flatten_content([block]))
-        text = _defang_tool_tags("\n".join(t for t in texts if t))
-        if m["role"] == "assistant":
-            msg: dict[str, Any] = {"role": "assistant", "content": text}
-            if calls:
-                msg["tool_calls"] = calls
-            out.append(msg)
-        else:
-            out.extend(results)
-            if text:
-                out.append({"role": m["role"], "content": text})
-
-    # Keep only tool_calls answered by the tool messages directly after them, and
-    # only tool messages answering the assistant turn before them.
-    fixed: list[dict[str, Any]] = []
-    i = 0
-    while i < len(out):
-        m = out[i]
-        if m["role"] == "tool":  # orphan: no preceding assistant tool_calls
-            fixed.append({"role": "user", "content": f"Tool result: {m['content']}"})
-            i += 1
-            continue
-        if m["role"] == "assistant" and m.get("tool_calls"):
-            j = i + 1
-            while j < len(out) and out[j]["role"] == "tool":
-                j += 1
-            answered = {t["tool_call_id"] for t in out[i + 1 : j]}
-            calls = [c for c in m["tool_calls"] if c["id"] in answered]
-            kept = {c["id"] for c in calls}
-            msg = {k: v for k, v in m.items() if k != "tool_calls"}
-            if calls:
-                msg["tool_calls"] = calls
-            fixed.append(msg)
-            for t in out[i + 1 : j]:
-                if t["tool_call_id"] in kept:
-                    fixed.append(t)
-                else:
-                    fixed.append(
-                        {"role": "user", "content": f"Tool result: {t['content']}"}
-                    )
-            i = j
-            continue
-        fixed.append(m)
-        i += 1
-    return fixed
-
-
 # -----------------------------------------------------------------------------------------------
 # Inference
 # -----------------------------------------------------------------------------------------------
 def _openai_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Apply provider-specific fields without silently losing output-token limits."""
+    if (
+        PROFILE.reasoning is not None
+        and BACKEND == "ollama"
+        and payload.get("messages")
+    ):
+        first, *rest = payload["messages"]
+        if first.get("role") == "system":
+            mode = "/think" if PROFILE.reasoning else "/no_think"
+            payload = {
+                **payload,
+                "messages": [
+                    {**first, "content": first["content"] + "\n" + mode},
+                    *rest,
+                ],
+            }
+    if PROFILE.reasoning is not None and BACKEND == "openai-compatible":
+        payload = {
+            **payload,
+            "chat_template_kwargs": {"enable_thinking": PROFILE.reasoning},
+        }
+    if payload.get("tools") == [] and PROFILE.tools is not None:
+        payload = dict(payload)
+        del payload["tools"]
+        payload.pop("tool_choice", None)
+    if PROFILE.parallel_tools is not None and payload.get("tools"):
+        payload = {**payload, "parallel_tool_calls": PROFILE.parallel_tools}
     if BACKEND != "tinker":
         return payload
     result = dict(payload)
@@ -1968,6 +1617,7 @@ def get_response(
     on_block: Callable[[dict[str, Any]], None] | None = None,
     sampling: Sampling | None = None,
     force_tool: str | None = None,
+    request_model: str = "",
 ) -> str:
     """Generate a response from the configured backend given the message history.
 
@@ -1986,18 +1636,33 @@ def get_response(
         CLAUDE_MAX_TOKENS if BACKEND in ANTHROPIC_FORMAT_BACKENDS else MAX_TOKENS
     )
     max_tokens = sampling.max_tokens or default_tokens
+    if PROFILE.context_window:
+        max_tokens = min(max_tokens, PROFILE.context_window // 4)
     if CALL_BUDGET is not None:
         max_tokens = CALL_BUDGET.reserve(max_tokens)
     flat = [
         {"role": m["role"], "content": flatten_content(m["content"])} for m in messages
     ]
-    USAGE.begin_call()  # _record_usage reads the clock when the reply is parsed
+    USAGE.begin_call(
+        request_model
+    )  # _record_usage reads the clock when the reply is parsed
 
+    if BACKEND == "chatgpt":
+        return json.dumps(
+            responses.generate(
+                MODEL,
+                system_prompt,
+                messages,
+                tools or [],
+                on_text,
+                required=bool(force_tool),
+            )
+        )
     # OpenAI - native function calling
     if BACKEND in OPENAI_FORMAT_BACKENDS:
         data = _openai_request(
             {
-                "model": MODEL,
+                "model": request_model or MODEL,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     *_to_openai_messages(messages),
@@ -2015,8 +1680,8 @@ def get_response(
         )
         return json.dumps(data)  # return raw for agent loop to parse natively
 
-    # Explicit legacy mode for text-only OpenRouter / Ollama models.
-    if BACKEND in {"openrouter", "ollama"}:
+    # Explicit XML mode for text-only compatible models.
+    if BACKEND in {"openrouter", "ollama", "openai-compatible"}:
         data = _openai_request(
             {
                 "model": MODEL,
@@ -2054,7 +1719,13 @@ def get_response(
         defs = _build_tool_schemas("anthropic", tools or [])
         if defs:
             defs[-1] = {**defs[-1], "cache_control": {"type": "ephemeral"}}
-        if WEB_SEARCH and BACKEND == "anthropic" and tools and not force_tool:
+        if (
+            WEB_SEARCH
+            and PROFILE.allows("web_search")
+            and BACKEND == "anthropic"
+            and tools
+            and not force_tool
+        ):
             defs = [
                 web_search_tool(MODEL),
                 *defs,
@@ -2105,6 +1776,7 @@ def get_response(
             },
             _anthropic_headers(),
         )
+        _record_usage(data)
         text = "".join(
             b["text"] for b in data.get("content", []) if b.get("type") == "text"
         )
@@ -2196,9 +1868,17 @@ def complete(
         max_tokens = (
             CLAUDE_MAX_TOKENS if BACKEND in ANTHROPIC_FORMAT_BACKENDS else MAX_TOKENS
         )
+    if PROFILE.context_window:
+        max_tokens = min(max_tokens, PROFILE.context_window // 4)
     if CALL_BUDGET is not None:
         max_tokens = CALL_BUDGET.reserve(max_tokens)
     USAGE.begin_call()  # compaction and synthesis requests are timed like turns
+    if BACKEND == "chatgpt":
+        data = responses.generate(
+            MODEL, system_prompt, [{"role": "user", "content": user_text}], []
+        )
+        text, _ = _parse_native_response(data)
+        return text.strip()
     if BACKEND == "bedrock":
         cmsgs: list[dict[str, Any]] = [
             {"role": "user", "content": [{"text": user_text}]}
@@ -2232,13 +1912,18 @@ def complete(
             _anthropic_headers(),
         )
         if BACKEND == "local":  # a proxied local model: plain text, maybe tool tags
+            _record_usage(data)
             text = "".join(
                 b["text"] for b in data.get("content", []) if b.get("type") == "text"
             )
             return _TOOL_CALL_BLOCK.sub("", strip_gptoss_tokens(text)).strip()
         text, _ = _parse_native_response(data)
         return (prefill + text).strip()
-    if BACKEND in OPENAI_FORMAT_BACKENDS or BACKEND in {"openrouter", "ollama"}:
+    if BACKEND in OPENAI_FORMAT_BACKENDS or BACKEND in {
+        "openrouter",
+        "ollama",
+        "openai-compatible",
+    }:
         data = _openai_request(
             {
                 "model": MODEL,
@@ -2315,6 +2000,16 @@ def _list_openai_compatible_models() -> tuple[list[str], str]:
 def load_model() -> tuple[Any, Any] | None:
     """Load model for the current backend and return mlx_state (or None for API backends)."""
     global MODEL
+    if BACKEND == "chatgpt":
+        if not MODEL:
+            MODEL = responses.models()[0]
+        else:
+            chatgpt.access(chatgpt.ACCOUNT)
+        print(
+            f"Using ChatGPT plan ({chatgpt.ACCOUNT}). Manage usage at {chatgpt.USAGE}",
+            file=sys.stderr,
+        )
+        return None
     if BACKEND == AGENT_SDK_BACKEND:
         if sys.version_info < (3, 10):
             print(f"{RED}The Claude Agent SDK needs Python 3.10 or newer.{RESET}")
@@ -2376,7 +2071,11 @@ def load_model() -> tuple[Any, Any] | None:
         ui.print_system(f"Local proxy at {API_BASE}")
         return None
     if BACKEND == "ollama":
-        base = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+        base = ollama_host()
+        # Explicit worker endpoints may expose only the chat API. Never probe
+        # an unrelated localhost server or send credentials to a second URL.
+        if f"{base}/v1/chat/completions" != API_BASE:
+            return None
         try:
             with open_url(f"{base}/api/tags", timeout=3) as r:
                 installed = {m.get("name", "") for m in json.load(r).get("models", [])}

@@ -21,6 +21,8 @@ import urllib.request
 from typing import Any
 
 from . import backends, ui
+from .auth import manager
+from .providers import responses
 from .transport import open_url
 from .ui import BLUE, DIM, RED, RESET, YELLOW
 
@@ -46,7 +48,8 @@ def available_backends() -> list[str]:
     return [
         name
         for name, spec in backends.BACKEND_SPECS.items()
-        if not (spec["kind"] == "agent-sdk" and is_frozen())
+        if name != "chatgpt"
+        and not (spec["kind"] == "agent-sdk" and is_frozen())
         and not (
             spec["kind"] == "local-ml"
             and (
@@ -134,6 +137,8 @@ def _save_catalog_prices(backend: str, entries: list[Any]) -> int:
 
 def _api_key_for_backend(backend: str) -> str:
     """Resolve an API key for model fetches without requiring BACKEND == backend."""
+    if manager.ACTIVE and backend == backends.BACKEND and backends.API_KEY:
+        return backends.API_KEY
     if env_key := backends._env_api_key(backend):
         return env_key
     if backend == backends.BACKEND and backends.API_KEY:
@@ -294,7 +299,7 @@ def fetch_nanogpt_models() -> list[str]:
 
 def fetch_ollama_models() -> list[str]:
     """List models reported by a local Ollama server."""
-    base = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+    base = backends.ollama_host()
     try:
         with open_url(f"{base}/api/tags", timeout=5) as resp:
             data = json.load(resp)
@@ -315,6 +320,8 @@ def fetch_openai_compatible_models() -> list[str]:
 def list_models_for_backend(backend: str) -> list[str]:
     """Return selectable models for a backend (includes a custom-id option)."""
     spec = backends.BACKEND_SPECS[backend]
+    if backend == "chatgpt":
+        return responses.models()
     if backend in backends.ANTHROPIC_KEY_BACKENDS:
         models = fetch_anthropic_models()
     elif backend == "openai":
@@ -434,13 +441,31 @@ def persist_backend_choice(cfg: dict[str, str]) -> None:
     # Drop empty workspace id so a blank configure answer clears a prior value.
     if "anthropic_workspace_id" in cfg and not cfg["anthropic_workspace_id"]:
         merged.pop("anthropic_workspace_id", None)
+    # Apply first: a choice the profile rejects is neither kept nor saved.
+    before = {k: v for k, v in vars(backends).items() if k.isupper()}
+
+    def apply() -> None:
+        """Set the backend globals from the merged choice, validating it."""
+        backends.apply_backend(
+            merged["backend"],
+            merged.get("model", ""),
+            merged.get("api_key", ""),
+            anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
+        )
+
+    try:
+        if override := os.environ.pop("MODEL", ""):
+            # MODEL would stand in for the choice and hide it from the profile
+            # check, so what is about to be saved is checked on its own first.
+            try:
+                apply()
+            finally:
+                os.environ["MODEL"] = override
+        apply()
+    except BaseException:
+        vars(backends).update(before)
+        raise
     backends.save_config(merged)
-    backends.apply_backend(
-        merged["backend"],
-        merged.get("model", ""),
-        merged.get("api_key", ""),
-        anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
-    )
 
 
 def verify_api_key() -> tuple[str, str]:
@@ -590,6 +615,12 @@ def switch_model_runtime(model_id: str = "") -> Any:
             return _MLX_UNCHANGED
         model = picked
 
+    if manager.ACTIVE or backends.BACKEND == "chatgpt":
+        if backends.PROFILE.name and model != backends.PROFILE.name:
+            raise ValueError("This profile is pinned to a different model")
+        backends.MODEL = model
+        ui.print_system(f"✓ Model → {model} (this session)")
+        return try_reload_model()
     if os.environ.get("MODEL"):
         print(f"{YELLOW}MODEL env var overrides saved choice.{RESET}")
 
@@ -759,8 +790,11 @@ def choose_backend_interactive() -> None:
         persist_backend_choice(cfg)
 
 
-def resolve_configuration() -> None:
+def resolve_configuration(*, interactive: bool = True) -> None:
     """Decide which backend to use: env override > saved config > interactive > error."""
+    if manager.PENDING:
+        manager.select(manager.PENDING)
+        return
     # 1. Explicit BACKEND env var — power users / CI. Unchanged from prior behaviour.
     env_backend = os.environ.get("BACKEND")
     if env_backend:
@@ -786,7 +820,7 @@ def resolve_configuration() -> None:
             and not backends._env_api_key(backend)
             and not cfg.get("api_key")
         )
-        if key_missing and sys.stdin.isatty():
+        if key_missing and interactive and sys.stdin.isatty():
             print(
                 f"{YELLOW}Saved backend '{backend}' has no API key "
                 f"({spec['key_env']} is unset and none was saved).{RESET}"
@@ -802,7 +836,7 @@ def resolve_configuration() -> None:
         return
 
     # 3. First run with a real terminal — ask the user.
-    if sys.stdin.isatty():
+    if interactive and sys.stdin.isatty():
         choose_backend_interactive()
         return
 

@@ -557,13 +557,14 @@ class TestAgentSessions(unittest.TestCase):
         """Existing positional arguments keep binding to the same fields."""
         names = [f.name for f in dataclasses.fields(Agent)]
         self.assertEqual(
-            names[-5:],
+            names[13:19],
             [
                 "anthropic_workspace_id",
                 "session",
                 "peers_namespace",
                 "peers_dir",
                 "inbound",
+                "profile",
             ],
         )
 

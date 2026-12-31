@@ -628,6 +628,7 @@ _INPUT_HISTORY: list[str] = []
 SLASH_COMMANDS: dict[str, str] = {
     "/model": "switch model (or /model <id>)",
     "/backend": "switch backend and model",
+    "/connection": "list or switch named connections",
     "/configure": "same as /backend",
     "/compact": "summarize history to free context",
     "/clear": "clear the conversation (starts a new session)",
@@ -644,7 +645,7 @@ SLASH_COMMANDS: dict[str, str] = {
 }
 # Short aliases: accepted and highlighted, but kept out of the menu.
 SLASH_ALIASES: dict[str, str] = {"/c": "/clear", "/q": "/quit", "/exit": "/quit"}
-MAX_SLASH_MENU = 14
+MAX_SLASH_MENU = 15
 
 
 def slash_matches(text: str) -> list[str]:

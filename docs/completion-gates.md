@@ -24,8 +24,9 @@ operation in this visit, not a guarantee of the latest revision at acceptance.
 Tool completion does not prove that the calculation or interpretation was correct.
 
 Malformed OpenAI-compatible native tool arguments discard the entire response
-batch before any tool runs. The loop can request at most two corrected responses,
-sharing the existing malformed-call retry allowance. Each request consumes the
+batch before any tool runs. The loop requests at most two corrected responses by
+default. A [model profile](model-profiles.md) can adjust this shared
+malformed-call retry allowance. Each request consumes the
 normal turn and provider-call budgets. Discarded calls earn no completion credit,
 and invalid tool-call history is never sent back to the provider.
 

@@ -1,0 +1,181 @@
+"""Noninteractive inspection commands and headless flags."""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Callable
+from contextlib import redirect_stdout
+from dataclasses import asdict
+from typing import Any
+
+from .. import backends, configure, permissions
+from ..auth import chatgpt, manager
+from ..completion import CompletionGate
+from ..runtime.events import RunEvent
+
+
+def run_options(args: list[str]) -> dict[str, Any]:
+    """Collect repeatable evidence requirements and the estimated cost threshold."""
+    from ..app import _arg_value
+
+    result: dict[str, Any] = {}
+    required = []
+    for i, arg in enumerate(args):
+        flag = arg.partition("=")[0]
+        if flag not in {"--require-tool", "--max-cost", "--verify", "--profile"}:
+            continue
+        value = _arg_value(args[i:], flag)
+        if not value or not value.strip():
+            raise ValueError(f"{flag} requires a value")
+        if flag == "--require-tool":
+            required.append(value)
+        elif flag == "--max-cost":
+            if "max_cost" in result:
+                raise ValueError("Specify --max-cost once")
+            amount = float(value)
+            if not math.isfinite(amount) or amount <= 0:
+                raise ValueError("--max-cost must be a positive finite USD amount")
+            result["max_cost"] = amount
+    if required:
+        result["required_tools"] = CompletionGate(
+            required_tools=tuple(required)
+        ).required_tools
+    return result
+
+
+def inspect_command(args: list[str]) -> int:
+    """Inspect effective settings without launching model inference, MCP or a chooser."""
+    from .. import app
+
+    command = args[0]
+    if command == "config" and args[1:2] != ["show"]:
+        print("Usage: wrencode config show", file=sys.stderr)
+        return 2
+    configure.resolve_configuration(interactive=False)
+    workspace = app.workspace_root()
+    backend = backends.BACKEND
+    settings = {
+        "backend": backend,
+        "connection": manager.ACTIVE or None,
+        "ollama_host": backends.ollama_host()
+        if backend == "ollama" and backends.OLLAMA_OVERRIDE
+        else None,
+        "model": backends.MODEL,
+        "context_tokens": backends.CONTEXT_TOKENS,
+        "native_tools": backend in backends.NATIVE_TOOL_BACKENDS,
+        "workspace": str(workspace),
+        "tools": [name for name, _, _ in app.tool_specs()],
+        "profile": os.environ.get("WRENCODE_PROFILE"),
+        "capabilities": asdict(backends.PROFILE),
+    }
+    if command == "config":
+        print(json.dumps(settings, indent=2))
+        return 0
+    if command == "tools":
+        for name, description, _ in app.tool_specs():
+            print(f"{name:18} {description.splitlines()[0]}")
+        return 0
+    if command == "models":
+        for model in configure.list_models_for_backend(backend):
+            if model != configure.CUSTOM_MODEL_OPTION:
+                print(model)
+        return 0
+    print(f"Backend  {backend}   Model  {backends.MODEL or '(auto)'}")
+    print(
+        f"Context  {backends.CONTEXT_TOKENS}   Native tool protocol  {settings['native_tools']}"
+    )
+    accessible = workspace.is_dir() and os.access(workspace, os.R_OK | os.X_OK)
+    print(f"Workspace  {workspace}  {'accessible' if accessible else 'unavailable'}")
+    rules = permissions.Permissions(backends.CONFIG_DIR / "permissions.json", workspace)
+    print(f"Active permission rules  {len(rules.rules())}")
+    if rules.project_allow_rules() and not rules.project_trusted():
+        print("Untrusted project allow rules are ignored")
+    try:
+        git = (
+            subprocess.run(
+                ["git", "rev-parse", "--is-inside-work-tree"],
+                check=False,
+                cwd=workspace,
+                capture_output=True,
+                timeout=3,
+            ).stdout.strip()
+            == b"true"
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        git = False
+    print(f"Git work tree  {git}")
+    if backend == "chatgpt":
+        models = configure.list_models_for_backend(backend)
+        print(
+            f"Using ChatGPT plan ({chatgpt.ACCOUNT}) · {len(models)} visible models · {chatgpt.USAGE}"
+        )
+        return int(
+            not accessible or bool(backends.MODEL and backends.MODEL not in models)
+        )
+    if backend in {"ollama", "openai-compatible"}:
+        with redirect_stdout(io.StringIO()) as warnings:
+            models = (
+                configure.fetch_ollama_models()
+                if backend == "ollama"
+                else configure.fetch_openai_compatible_models()
+            )
+        available = bool(models) and not warnings.getvalue()
+        found = available and (
+            not backends.MODEL
+            or backends.MODEL in models
+            or backends.MODEL + ":latest" in models
+        )
+        print(f"Catalog reachable  {available}   Model listed  {found}")
+        return int(not (accessible and found))
+    if backends.BACKEND_SPECS[backend]["kind"] in (*backends.KEYED_KINDS, "aws"):
+        state, _ = configure.verify_api_key()
+        print(f"Credential probe  {state}")
+        return int(not accessible or state != "ok")
+    print("Provider connectivity untested")
+    return int(not accessible)
+
+
+def print_summary(
+    summary: dict[str, Any],
+    turns: int,
+    limit: int,
+    reason: str,
+    verified: bool | None,
+    cost: float | None,
+) -> None:
+    """Keep the text answer pipeable by rendering execution details on stderr."""
+    rounds = f"{turns}/{limit}" if limit else str(turns)
+    check = (
+        ""
+        if verified is None
+        else (" · verification passed" if verified else " · verification failed")
+    )
+    price = "unknown" if cost is None else f"${cost:.6f}"
+    billing = "ChatGPT plan" if backends.BACKEND == "chatgpt" else f"cost {price}"
+    print(
+        f"{reason} · {backends.MODEL} · turns {rounds} · tools {summary['tool_calls']} · files written {summary['files_written']}{check} · {billing} · {summary['duration_seconds']:.2f}s",
+        file=sys.stderr,
+    )
+
+
+def event_writer() -> Callable[[RunEvent], None]:
+    """Capture stdout before headless redirection and serialize concurrent events."""
+    stream = sys.stdout
+    lock = threading.Lock()
+
+    def publish(event: RunEvent) -> None:
+        """Flush one complete JSON object for streaming consumers."""
+        with lock:
+            print(
+                json.dumps({k: v for k, v in asdict(event).items() if v is not None}),
+                file=stream,
+                flush=True,
+            )
+
+    return publish

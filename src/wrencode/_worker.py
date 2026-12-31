@@ -7,7 +7,11 @@ import io
 import json
 import os
 import pathlib
+import threading
+from dataclasses import asdict, replace
 from typing import Any
+
+from .runtime.events import RunEvent
 
 
 def _redact(value: Any, secret: str) -> Any:
@@ -74,6 +78,30 @@ def main() -> None:
 
     payload = json.load(sys.stdin)
     config = payload["config"]
+    if payload.get("events"):
+        from .tracing import TIMELINE
+
+        # Reserve a private, non-inheritable copy of the pipe. Diagnostics
+        # and child process stderr still go to the null device.
+        channel = os.fdopen(os.dup(2), "w", encoding="utf-8")
+        with open(os.devnull, "w") as null:
+            os.dup2(null.fileno(), 2)
+        lock = threading.Lock()
+
+        def publish(event: RunEvent) -> None:
+            """Serialize only progress metadata, including from parallel tools."""
+            safe = replace(
+                event,
+                name=_redact(event.name, config["api_key"]),
+                agent=_redact(event.agent, config["api_key"]),
+            )
+            with lock:
+                print(
+                    "wrencode-event", json.dumps(asdict(safe)), file=channel, flush=True
+                )
+
+        TIMELINE.publish = publish
+        publish(RunEvent("run.started", config["model"]))
     backend = config["backend"]
     os.environ.update(
         {
@@ -177,6 +205,7 @@ def main() -> None:
                 extensions=False,
                 api_base=config["api_base"],
                 completion_gate=gate,
+                max_cost=payload.get("max_cost"),
             )
         result = json.loads(output.getvalue())
         if session is not None:

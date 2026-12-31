@@ -1,0 +1,13 @@
+{"version": 2, "width": 112, "height": 18, "title": "Wrencode · scripted completion gate demo"}
+[0.0, "o", "$ python3 examples/verified_run.py\r\n"]
+[0.55, "o", "Offline replay with scripted replies. The first reply skips the required read.\r\n"]
+[1.1, "o", "\u001b[38;5;69m●\u001b[0m \u001b[38;5;249mDone.\u001b[0m\r\n"]
+[1.65, "o", "\r\n"]
+[2.2, "o", "Waiting for successful tool calls: read\r\n"]
+[2.75, "o", "\u001b[38;5;77m●\u001b[0m read answer.txt\r\n"]
+[3.3, "o", "\u001b[38;5;241m  ⎿\u001b[0m \u001b[38;5;241m2 lines read\u001b[0m\r\n"]
+[3.85, "o", "\u001b[38;5;69m●\u001b[0m \u001b[38;5;249mThe value is 42.\u001b[0m\r\n"]
+[4.4, "o", "\r\n"]
+[4.95, "o", "\u001b[38;5;241mverify `grep -qx 42 answer.txt`: passed\u001b[0m\r\n"]
+[5.5, "o", "done · scripted · turns 3/4 · tools 1 · files written 0 · verification passed · cost unknown · 0.04s\r\n"]
+[6.05, "o", "The value is 42.\r\n"]
