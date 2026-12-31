@@ -11,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
+from email.message import Message
 from typing import Any
 from unittest import mock
 
@@ -475,8 +476,8 @@ class TestDiagnostics(unittest.TestCase):
                                 address,
                                 status,
                                 "dummy-server-text connection refused",
-                                None,
-                                None,
+                                Message(),
+                                io.BytesIO(b"dummy-server-body"),
                             )
                             self.addCleanup(error.close)
                             probe.side_effect = error
