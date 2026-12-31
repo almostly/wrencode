@@ -87,7 +87,7 @@ def select(alias: str, *, load: bool = False) -> Any:
     if saved.get("backend") != backend:
         saved = {}
     previous = {key: value for key, value in vars(backends).items() if key.isupper()}
-    account = chatgpt.ACCOUNT
+    account, pins = chatgpt.ACCOUNT, dict(chatgpt._PINNED)
     try:
         backends.apply_backend(
             backend,
@@ -100,14 +100,18 @@ def select(alias: str, *, load: bool = False) -> Any:
             backends.API_KEY = storage.service_key(backend, data["account"])
             backends.ANTHROPIC_WORKSPACE_ID = ""
         chatgpt.ACCOUNT = data.get("account", "default")
+        # Selecting is the explicit way to reopen an account: forget the pin
+        # before the load signs in, so the load pins whoever holds the account
+        # now and the caller reads that registration's history next.
+        chatgpt.reopen(chatgpt.ACCOUNT)
         result = backends.load_model() if load else None
     except BaseException:
         vars(backends).update(previous)
         chatgpt.ACCOUNT = account
+        chatgpt._PINNED.clear()
+        chatgpt._PINNED.update(pins)
         raise
     ACTIVE = alias
-    # The caller loads this connection's history next, for whoever holds it now.
-    chatgpt.reopen(chatgpt.ACCOUNT)
     return result
 
 

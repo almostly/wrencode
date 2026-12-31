@@ -567,6 +567,49 @@ class TestSession(Isolated):
         self.assertEqual(app.load_history(), [])
         self.assertEqual(auth.access("default"), "secret-access")
 
+    def test_slash_connection_reopens_an_account_reset_elsewhere(self):
+        with redirect_stdout(io.StringIO()):
+            manager.command(
+                ["connect", "work", "--backend", "chatgpt", "--model", "gpt-test"]
+            )
+        self.login()
+        for alias in ("chatgpt", "work"):
+            with (
+                self.subTest(alias=alias),
+                redirect_stderr(io.StringIO()),
+                patch.object(  # the catalog lookup signs in first, as it really does
+                    responses,
+                    "models",
+                    side_effect=lambda: [auth.access(auth.ACCOUNT) and "gpt-test"],
+                ),
+            ):
+                first = {"role": "user", "content": "for the first account"}
+                messages = []
+                with redirect_stdout(io.StringIO()):
+                    app.handle_slash_command("/connection " + alias, messages, None)
+                messages.append(first)
+                mine = app.history_file_path()
+                self.other()
+                with self.assertRaises(ValueError):
+                    auth.access("default")  # the open conversation is refused
+                # A reopen that cannot finish leaves the open conversation as it was.
+                with (
+                    patch.object(app, "load_history", side_effect=ValueError("no")),
+                    self.assertRaises(ValueError),
+                ):
+                    app.handle_slash_command("/connection " + alias, messages, None)
+                self.assertEqual((messages, app.history_file_path()), ([first], mine))
+                with self.assertRaises(ValueError):
+                    auth.access("default")
+                # Reopening works, saves the old conversation where it belongs
+                # and continues as the new registration with its own history.
+                with redirect_stdout(io.StringIO()):
+                    app.handle_slash_command("/connection " + alias, messages, None)
+                self.assertEqual(messages, [])
+                self.assertNotEqual(app.history_file_path(), mine)
+                self.assertEqual(json.loads(mine.read_text()), [first])
+                self.assertEqual(auth.access("default"), "secret-access")
+
     def test_damaged_marker_never_restores_earlier_history(self):
         backends.BACKEND = "chatgpt"
         self.login()
