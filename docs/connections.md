@@ -71,8 +71,36 @@ A session record that cannot be read stays in place: sign-in, sign-out and
 requests fail with the reason and the record's path. This happens when the
 keyring entry was removed or the config directory was copied to another
 machine. Wrencode does not replace the record itself, because that would skip
-the account and storage checks. To register again, delete the named file and
-run `wrencode login chatgpt`.
+the account and storage checks.
+
+If the keyring is only locked, unlock it and retry. If the session cannot be
+recovered, start over deliberately:
+
+```bash
+wrencode auth reset chatgpt --account team
+wrencode login chatgpt --account team
+```
+
+`auth reset` needs a terminal and asks you to type the account name. It removes
+that account's registration, so the next sign-in is not checked against the
+earlier account or storage choice. Other accounts and the keyring entry are
+left alone.
+
+Revocation is best effort, and the command says which case applied. A session
+that can still be read is revoked first; if the provider cannot be reached, or
+the record cannot be read at all, the grant may still be live, so disconnect
+Wrencode in ChatGPT settings to end it.
+
+Each registration has its own conversation history. A reset, or a first
+sign-in for an account name, starts a new one, so a different ChatGPT account
+signed in under the same name never receives the earlier conversation. The
+earlier history file stays under `~/.wrencode/history`.
+
+A wrencode session that was already open when its account was reset keeps
+saving to its own history and stops sending requests. Restart it, or reopen
+the connection with `/connection NAME`, to continue as the new registration.
+If the marker file `~/.wrencode/auth/<account>.epoch` is damaged or missing
+for a registered account, requests stop with the reset command to run.
 
 ## Claude Code and Claude subscriptions
 

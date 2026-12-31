@@ -8,6 +8,7 @@ import hmac
 import importlib.util
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -238,8 +239,8 @@ def _browser(client: str, host: str) -> tuple[dict[str, Any], str, str]:
 
 
 @contextmanager
-def _locked(account: str) -> Generator[tuple[Path, str, dict[str, Any]], None, None]:
-    """Serialize rotating grants across local threads and processes."""
+def _held(account: str) -> Generator[tuple[Path, str], None, None]:
+    """Hold one account's lock; anything raised here is setup, not the record."""
     from .. import backends
 
     try:
@@ -259,15 +260,27 @@ def _locked(account: str) -> Generator[tuple[Path, str, dict[str, Any]], None, N
         if not isinstance(host, str) or not host:
             raise ValueError("Invalid ChatGPT host registration")
     with FileLock(str(path.with_suffix(".lock")), timeout=10):
+        yield path, host
+
+
+@contextmanager
+def _locked(account: str) -> Generator[tuple[Path, str, dict[str, Any]], None, None]:
+    """Serialize rotating grants across local threads and processes."""
+    with _held(account) as (path, host):
         try:
             record = storage.load(path, host)
         except ValueError as err:
             # Stay closed: an unreadable record is never replaced automatically,
             # because that would skip the account and storage checks in login.
             raise ValueError(
-                f"{err} If the session cannot be recovered, delete {path} and "
-                f"run: wrencode login chatgpt --account {account}"
+                f"{err} If the session in {path} cannot be recovered, "
+                f"run: wrencode auth reset chatgpt --account {account}"
             ) from None
+        if record and record.get("registration", "") != epoch(account):
+            raise ValueError(
+                f"The ChatGPT session in {path} does not match its registration "
+                f"marker. Run: wrencode auth reset chatgpt --account {account}"
+            )
         yield path, host, record
 
 
@@ -315,15 +328,24 @@ def login(account: str = "default", *, file_store: bool = False) -> None:
         subject = _identity(tokens.get("id_token", ""), client, nonce)
         if old and (subject != old["subject"] or client != old["client_id"]):
             raise ValueError("Wrong ChatGPT account or workspace")
+        if old:
+            registration = old.get("registration", "")
+        else:
+            # A registration with no record to check against is a new identity
+            # as far as history goes, whether or not a reset came before it.
+            registration = uuid.uuid4().hex
+            storage.write(path.with_suffix(".epoch"), {"id": registration})
         record = dict(
             host=host,
             account=account,
             client_id=client,
             subject=subject,
             file_store=file_store,
+            registration=registration,
             **_credentials(tokens, {}),
         )
         storage.save(path, record)
+        _PINNED.pop(account, None)
     print(f"Using ChatGPT plan ({account}). Manage usage at {USAGE}")
 
 
@@ -333,9 +355,38 @@ def _clear(path: Path, record: dict[str, Any]) -> None:
         path,
         {
             k: record[k]
-            for k in ("account", "host", "client_id", "subject", "file_store")
+            for k in (
+                "account",
+                "host",
+                "client_id",
+                "subject",
+                "file_store",
+                "registration",
+            )
+            if k in record
         },
     )
+
+
+def _revoke(record: dict[str, Any]) -> str:
+    """Ask the provider to end the renewable grant: confirmed, unconfirmed or none."""
+    if not record.get("refresh_token"):
+        return "none"
+    for attempt in range(3):
+        try:
+            _request(
+                _endpoint("revocation_endpoint"),
+                {
+                    "token": record["refresh_token"],
+                    "token_type_hint": "refresh_token",
+                    "client_id": record["client_id"],
+                },
+            )
+            return "confirmed"
+        except (OSError, ValueError):
+            if attempt < 2:
+                time.sleep(2**attempt)
+    return "unconfirmed"
 
 
 def logout(account: str = "default") -> None:
@@ -343,33 +394,99 @@ def logout(account: str = "default") -> None:
     with _locked(account) as (path, _, record):
         if record.get("refresh_token"):
             try:
-                for attempt in range(3):
-                    try:
-                        _request(
-                            _endpoint("revocation_endpoint"),
-                            {
-                                "token": record["refresh_token"],
-                                "token_type_hint": "refresh_token",
-                                "client_id": record["client_id"],
-                            },
-                        )
-                        break
-                    except (OSError, ValueError):
-                        if attempt == 2:
-                            print(
-                                "Remote revocation unconfirmed. Disconnect Wrencode in ChatGPT settings.",
-                                file=sys.stderr,
-                            )
-                        else:
-                            time.sleep(2**attempt)
+                if _revoke(record) == "unconfirmed":
+                    print(
+                        "Remote revocation unconfirmed. Disconnect Wrencode in ChatGPT settings.",
+                        file=sys.stderr,
+                    )
             finally:
                 _clear(path, record)
     print(f"Signed out locally ({account}).")
 
 
+def epoch(account: str) -> str:
+    """Name the registration an account's saved conversations belong to.
+
+    Empty only for an account registered before markers existed. Each new
+    registration and each reset replaces it, so a later sign-in under the same
+    name starts with no earlier conversation. A damaged marker raises instead
+    of reading as empty, which would bring an earlier conversation back.
+    """
+    from .. import backends
+
+    path = backends.CONFIG_DIR / "auth" / (storage.name(account) + ".epoch")
+    if not path.exists():
+        return ""
+    try:
+        mark = storage.read(path).get("id")
+    except (OSError, ValueError):
+        mark = None
+    if not isinstance(mark, str) or not re.fullmatch(r"[0-9a-f]{32}", mark):
+        raise ValueError(
+            f"The ChatGPT registration marker {path} is damaged. "
+            f"Run: wrencode auth reset chatgpt --account {account}"
+        )
+    return mark
+
+
+# The registration each account had when this process first used it. A running
+# conversation keeps saving under it and stops sending once it has changed.
+_PINNED: dict[str, str] = {}
+
+
+def pinned(account: str) -> str:
+    """Return the registration this process's conversation belongs to."""
+    if account not in _PINNED:
+        _PINNED[account] = epoch(account)
+    return _PINNED[account]
+
+
+def reopen(account: str) -> None:
+    """Forget the pinned registration; the caller loads that account's history anew."""
+    _PINNED.pop(account, None)
+
+
+def reset(account: str = "default") -> str:
+    """Remove one account's registration so the next sign-in starts over.
+
+    This is the deliberate way past a record that can no longer be read. It
+    drops the account and storage binding that login otherwise enforces, so
+    the caller confirms with the person first. The account lock is held from
+    the first look at the record until it is gone, so a sign-in cannot land in
+    between. Returns what happened to the grant: "confirmed" when the provider
+    accepted the revocation, "unconfirmed" when it could not be reached,
+    "none" when the account was already signed out, and "unreadable" when the
+    record could not be opened and so nothing could be revoked from here.
+    Setup problems raise and leave the record alone.
+    """
+    with _held(account) as (path, host):
+        if not path.exists():
+            raise ValueError(f"No ChatGPT registration is stored for {account}")
+        try:
+            record = storage.load(path, host)
+        except ValueError:
+            outcome = "unreadable"
+        else:
+            outcome = _revoke(record)
+        # New conversations first: if removal fails, the old identity only
+        # loses its history view, and a new one never inherits it.
+        storage.write(path.with_suffix(".epoch"), {"id": uuid.uuid4().hex})
+        path.unlink()
+    _PINNED.pop(account, None)
+    return outcome
+
+
 def access(account: str, rejected: str = "") -> str:
     """Refresh a near-expiry session once, including after a rejected access token."""
     with _locked(account) as (path, _, record):
+        if record and pinned(account) != record.get("registration", ""):
+            # Checked under the account lock on every token, retries included:
+            # this conversation was loaded for an earlier registration.
+            raise ValueError(
+                f"The ChatGPT registration for {account} changed while this "
+                "conversation was open, so nothing was sent. Restart wrencode or "
+                "reopen the connection with /connection to continue."
+            )
         if not record.get("refresh_token"):
             raise ValueError(f"Run wrencode login chatgpt --account {account}")
         if record["expires"] <= time.time() + 90 or rejected == record["access_token"]:

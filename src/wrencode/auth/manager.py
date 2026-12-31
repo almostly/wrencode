@@ -87,7 +87,7 @@ def select(alias: str, *, load: bool = False) -> Any:
     if saved.get("backend") != backend:
         saved = {}
     previous = {key: value for key, value in vars(backends).items() if key.isupper()}
-    account = chatgpt.ACCOUNT
+    account, pins = chatgpt.ACCOUNT, dict(chatgpt._PINNED)
     try:
         backends.apply_backend(
             backend,
@@ -100,10 +100,16 @@ def select(alias: str, *, load: bool = False) -> Any:
             backends.API_KEY = storage.service_key(backend, data["account"])
             backends.ANTHROPIC_WORKSPACE_ID = ""
         chatgpt.ACCOUNT = data.get("account", "default")
+        # Selecting is the explicit way to reopen an account: forget the pin
+        # before the load signs in, so the load pins whoever holds the account
+        # now and the caller reads that registration's history next.
+        chatgpt.reopen(chatgpt.ACCOUNT)
         result = backends.load_model() if load else None
     except BaseException:
         vars(backends).update(previous)
         chatgpt.ACCOUNT = account
+        chatgpt._PINNED.clear()
+        chatgpt._PINNED.update(pins)
         raise
     ACTIVE = alias
     return result
@@ -163,9 +169,42 @@ def command(args: list[str]) -> None:
     action = args[0]
     parser = argparse.ArgumentParser(prog=f"wrencode {action}", allow_abbrev=False)
     if action == "auth":
-        parser.add_argument("action", choices=["status"])
-        parser.parse_args(args[1:])
-        status()
+        parser.add_argument("action", choices=["status", "reset"])
+        parser.add_argument("provider", nargs="?", choices=["chatgpt"])
+        parser.add_argument("--account")
+        opts = parser.parse_args(args[1:])
+        if opts.action == "status":
+            if opts.provider or opts.account:
+                raise ValueError("wrencode auth status takes no provider or account")
+            status()
+            return
+        if opts.provider != "chatgpt":
+            raise ValueError("Use: wrencode auth reset chatgpt [--account NAME]")
+        account = storage.name("default" if opts.account is None else opts.account)
+        if not sys.stdin.isatty():
+            raise ValueError("Resetting a registration requires a terminal")
+        print(
+            f"This removes the stored ChatGPT registration for {account}. The next "
+            "sign-in is not checked against the earlier account or storage choice.\n"
+            "Saved conversations stay on disk but are no longer loaded for this "
+            "account. Revoking the session is best effort: you may still need to "
+            "disconnect Wrencode in ChatGPT settings."
+        )
+        if input(f"Type {account} to confirm: ").strip() != account:
+            raise ValueError("Reset cancelled")
+        outcome = chatgpt.reset(account)
+        print(f"Removed the ChatGPT registration for {account}.")
+        print(
+            {
+                "confirmed": "The stored session was revoked.",
+                "none": "The account was already signed out, so there was no session to revoke.",
+                "unconfirmed": "Revoking the stored session could not be confirmed. "
+                "Disconnect Wrencode in ChatGPT settings to end it.",
+                "unreadable": "The stored session could not be read, so its grant was not "
+                "revoked. Disconnect Wrencode in ChatGPT settings to end it.",
+            }[outcome]
+        )
+        print(f"Run wrencode login chatgpt --account {account} to register again.")
     elif action in {"login", "logout"}:
         parser.add_argument("provider", choices=SHORTCUTS)
         parser.add_argument("--account")
@@ -301,5 +340,12 @@ def history_key() -> str:
 
     if not ACTIVE and backends.BACKEND != "chatgpt":
         return ""
-    fields = (ACTIVE or "chatgpt", backends.BACKEND, chatgpt.ACCOUNT, backends.API_BASE)
+    fields: tuple[str, ...] = (
+        ACTIVE or "chatgpt",
+        backends.BACKEND,
+        chatgpt.ACCOUNT,
+        backends.API_BASE,
+    )
+    if backends.BACKEND == "chatgpt" and (mark := chatgpt.pinned(chatgpt.ACCOUNT)):
+        fields += (mark,)
     return hashlib.sha256(repr(fields).encode()).hexdigest()[:32]

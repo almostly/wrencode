@@ -1908,6 +1908,7 @@ def handle_slash_command(
         # target's history is read before anything of the current one is dropped.
         before = {k: v for k, v in vars(backends).items() if k.isupper()}
         origin = (manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID)
+        pins = dict(chatgpt._PINNED)
         try:
             try:
                 state = manager.select(alias, load=True)
@@ -1925,6 +1926,8 @@ def handle_slash_command(
         except BaseException:
             vars(backends).update(before)
             manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID = origin
+            chatgpt._PINNED.clear()
+            chatgpt._PINNED.update(pins)
             raise
         close_agent_sdk_session()
         ui.SESSION_AUTO_APPROVE = False
@@ -2744,6 +2747,7 @@ def print_help() -> None:
     print("login chatgpt [--account NAME] [--file-store]   Continue with ChatGPT")
     print("login openai|anthropic|openrouter [--account NAME]  store an API key")
     print("auth status | logout PROVIDER [--account NAME]")
+    print("auth reset chatgpt [--account NAME]")
     print("connect NAME --backend ID [--host URL] [--model ID] [--account NAME]")
     print("connections | disconnect NAME")
     print("doctor | config show | models | tools    inspect the current configuration")
