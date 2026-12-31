@@ -57,9 +57,15 @@ def _catalog_next_steps(backend: str, discovery: configure.ModelDiscovery) -> li
     )
     label = "Ollama" if backend == "ollama" else "OpenAI-compatible server"
     if not discovery.reachable:
+        response_step = configure.catalog_response_next_step(discovery.error)
         detail = (
             f": {configure.catalog_error(discovery.error)}" if discovery.error else ""
         )
+        if response_step:
+            return [
+                f"Could not list models from {label} at {address}{detail}",
+                response_step,
+            ]
         lines = [f"Could not reach {label} at {address}{detail}"]
         endpoint = urllib.parse.urlsplit(address)
         if not endpoint.hostname:

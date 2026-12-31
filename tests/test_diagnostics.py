@@ -8,8 +8,10 @@ import os
 import pathlib
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
+from typing import Any
 from unittest import mock
 
 from wrencode import app, backends, configure
@@ -57,13 +59,82 @@ class TestDiagnostics(unittest.TestCase):
 
     def report(self, models: list[str]) -> None:
         """Supply equivalent Ollama and OpenAI-compatible wire catalogs."""
-        payload = {
-            "models": [{"name": model} for model in models],
-            "data": [{"id": model} for model in models],
-        }
+        self.report_payload(
+            {
+                "models": [{"name": model} for model in models],
+                "data": [{"id": model} for model in models],
+            }
+        )
+
+    def report_payload(self, payload: Any) -> None:
+        """Supply a fresh JSON response for either mocked catalog transport."""
         for probe in self.probes:
             probe.side_effect = None
             probe.return_value.__enter__.return_value = io.StringIO(json.dumps(payload))
+
+    def malformed_payloads(self, backend: str) -> list[Any]:
+        """Cover invalid roots, collections, entries and unsafe model identifiers."""
+        collection, field = (
+            ("models", "name") if backend == "ollama" else ("data", "id")
+        )
+        payloads: list[Any] = [None, [], "dummy-server-text", 7, True, {}]
+        payloads.extend(
+            {collection: value} for value in (None, {}, "dummy-server-text", 7, True)
+        )
+        payloads.extend(
+            {collection: [{field: "valid-model"}, entry]}
+            for entry in (None, [], "dummy-server-text", 7, True, {})
+        )
+        payloads.extend(
+            {collection: [{field: "valid-model"}, {field: model}]}
+            for model in (
+                None,
+                7,
+                True,
+                [],
+                {},
+                "",
+                "dummy\nsecond-model",
+                "dummy\rsecond-model",
+                "dummy\tmodel",
+                "dummy\x00model",
+                "dummy\x1b[31mmodel",
+                "dummy\x7fmodel",
+                "dummy\x85model",
+                "dummy\u2028model",
+            )
+        )
+        return payloads
+
+    def execute_load_model(
+        self,
+        backend: str,
+        model: str = "llama3.2",
+        address: str = "https://example.invalid/gateway/dummy-path-token/v1",
+    ) -> tuple[int, str, str, str]:
+        """Capture startup diagnostics and model selection without real network I/O."""
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.multiple(
+                backends,
+                BACKEND=backend,
+                MODEL=model,
+                API_BASE=f"{address}/v1/chat/completions",
+            ),
+            mock.patch.dict(
+                os.environ,
+                {"OLLAMA_HOST": address, "OPENAI_COMPATIBLE_BASE_URL": address},
+            ),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = 0
+            try:
+                self.assertIsNone(backends.load_model())
+            except SystemExit as exc:
+                code = int(exc.code)
+            selected = backends.MODEL
+        return code, out.getvalue(), err.getvalue(), selected
 
     def unreachable(self) -> None:
         """Make either catalog request fail as an unreachable server would."""
@@ -176,6 +247,8 @@ class TestDiagnostics(unittest.TestCase):
     def test_failure_credentials_are_not_printed(self) -> None:
         """Neither stream echoes raw, decoded or encoded endpoint credentials."""
         for address in (
+            "https://example.invalid/gateway/dummy-path-token/v1",
+            "https://example.invalid/gateway/dummy%2Dpath%2Dtoken/v1",
             "https://example.invalid/v1?token=dummy-value",
             (
                 "https://dummy-user:dummy-password@example.invalid/v1"
@@ -210,7 +283,9 @@ class TestDiagnostics(unittest.TestCase):
                             )
                             self.assertEqual(code, 1)
                             diagnostic = out if command == "doctor" else err
-                            self.assertIn("https://example.invalid/v1", diagnostic)
+                            self.assertIn("https://example.invalid", diagnostic)
+                            self.assertNotIn("/v1", diagnostic)
+                            self.assertNotIn("/gateway", diagnostic)
                             self.assertIn("connection refused", diagnostic)
                             self.assertNotIn("dummy", out + err)
                             self.assertNotIn("token=", out + err)
@@ -220,26 +295,33 @@ class TestDiagnostics(unittest.TestCase):
 
     def test_ollama_picker_warning_hides_credentials(self) -> None:
         """Picker warnings share the safe endpoint and error formatting."""
-        address = (
-            "https://dummy%2Duser:dummy%2Dpassword@example.invalid"
-            "?token=dummy%2Dvalue#dummy-fragment"
-        )
-        for echoed in (address, urllib.parse.unquote(address), "dummy-password"):
-            with self.subTest(echoed=echoed):
-                self.probes[0].side_effect = OSError(f"connection refused: {echoed}")
-                with (
-                    mock.patch.object(backends, "OLLAMA_OVERRIDE", address),
-                    redirect_stdout(io.StringIO()) as out,
-                    redirect_stderr(io.StringIO()) as err,
-                ):
-                    self.assertEqual(
-                        configure.fetch_ollama_models(),
-                        [backends.BACKEND_SPECS["ollama"]["model"]],
+        for address in (
+            "https://example.invalid/gateway/dummy-path-token/v1",
+            "https://example.invalid/gateway/dummy%2Dpath%2Dtoken/v1",
+            (
+                "https://dummy%2Duser:dummy%2Dpassword@example.invalid"
+                "?token=dummy%2Dvalue#dummy-fragment"
+            ),
+        ):
+            for echoed in (address, urllib.parse.unquote(address), "dummy-password"):
+                with self.subTest(address=address, echoed=echoed):
+                    self.probes[0].side_effect = OSError(
+                        f"connection refused: {echoed}"
                     )
-                self.assertIn("https://example.invalid", out.getvalue())
-                self.assertIn("connection refused", out.getvalue())
-                self.assertNotIn("dummy", out.getvalue() + err.getvalue())
-                self.assertEqual(err.getvalue(), "")
+                    with (
+                        mock.patch.object(backends, "OLLAMA_OVERRIDE", address),
+                        redirect_stdout(io.StringIO()) as out,
+                        redirect_stderr(io.StringIO()) as err,
+                    ):
+                        self.assertEqual(
+                            configure.fetch_ollama_models(),
+                            [backends.BACKEND_SPECS["ollama"]["model"]],
+                        )
+                    self.assertIn("https://example.invalid", out.getvalue())
+                    self.assertIn("connection refused", out.getvalue())
+                    self.assertNotIn("/gateway", out.getvalue())
+                    self.assertNotIn("dummy", out.getvalue() + err.getvalue())
+                    self.assertEqual(err.getvalue(), "")
 
     def test_malformed_catalog_addresses(self) -> None:
         """Malformed URLs fail safely without echoing credentials or crashing."""
@@ -278,7 +360,11 @@ class TestDiagnostics(unittest.TestCase):
         for error, summary in (
             ("connection refused: dummy-password", "connection refused"),
             ("timed out: dummy-password", "connection timed out"),
-            ("HTTP 403: dummy-password", "HTTP 403"),
+            (
+                "HTTP 403: dummy-password connection refused",
+                "server refused the request: rejected the key (HTTP 403)",
+            ),
+            ("HTTP 503: dummy-password", "server returned HTTP 503"),
             (
                 "nodename nor servname provided: dummy-password",
                 "hostname could not be resolved",
@@ -287,6 +373,208 @@ class TestDiagnostics(unittest.TestCase):
         ):
             with self.subTest(error=error):
                 self.assertEqual(configure.catalog_error(error), summary)
+
+    def test_endpoint_display_is_origin_only(self) -> None:
+        """Rebuild safe origins with validated numeric ports and IPv6 brackets."""
+        for address, expected in (
+            (
+                (
+                    "https://dummy-user:dummy-password@example.invalid:8443/"
+                    "gateway/dummy-path-token/v1?token=dummy#dummy"
+                ),
+                "https://example.invalid:8443",
+            ),
+            (
+                "http://[2001:db8::1]:11434/dummy%2Dpath",
+                "http://[2001:db8::1]:11434",
+            ),
+            ("https://example.invalid:99999/dummy", "(invalid endpoint)"),
+            ("https://example.invalid:dummy/dummy", "(invalid endpoint)"),
+        ):
+            with self.subTest(address=address):
+                self.assertEqual(configure.catalog_endpoint(address), expected)
+
+    def test_malformed_catalogs_fail_without_partial_models(self) -> None:
+        """Reject malformed catalogs atomically in inspection, pickers and startup."""
+        for backend in ("ollama", "openai-compatible"):
+            for payload in self.malformed_payloads(backend):
+                with self.subTest(backend=backend, payload=payload):
+                    for command in ("models", "doctor"):
+                        self.report_payload(payload)
+                        code, out, err = self.execute(command, backend)
+                        self.assertEqual(code, 1)
+                        diagnostic = err if command == "models" else out
+                        self.assertEqual(out if command == "models" else err, "")
+                        self.assertIn("malformed model catalog", diagnostic)
+                        self.assertNotIn("reported no models", diagnostic)
+                        self.assertNotIn("valid-model", diagnostic)
+                        self.assertNotIn("dummy", diagnostic)
+                        self.assertNotIn("network", diagnostic)
+                        self.assertEqual(diagnostic.count("Next step:"), 1)
+                    self.report_payload(payload)
+                    with redirect_stdout(io.StringIO()) as warning:
+                        models = (
+                            configure.fetch_ollama_models()
+                            if backend == "ollama"
+                            else configure.fetch_openai_compatible_models()
+                        )
+                    expected = (
+                        [backends.BACKEND_SPECS["ollama"]["model"]]
+                        if backend == "ollama"
+                        else []
+                    )
+                    self.assertEqual(models, expected)
+                    self.assertNotIn("dummy", warning.getvalue())
+                    if backend == "ollama":
+                        self.assertEqual(warning.getvalue().count("Next step:"), 1)
+                    self.report_payload(payload)
+                    code, out, err, selected = self.execute_load_model(backend)
+                    self.assertEqual((code, selected), (0, "llama3.2"))
+                    self.assertIn("malformed model catalog", out + err)
+                    self.assertNotIn("dummy", out + err)
+                    self.assertNotIn("valid-model", out + err)
+                    self.assertEqual((out + err).count("Next step:"), 1)
+                    if backend == "openai-compatible":
+                        self.report_payload(payload)
+                        code, out, err, selected = self.execute_load_model(
+                            backend, model=""
+                        )
+                        self.assertEqual((code, selected), (1, ""))
+                        self.assertNotIn("dummy", out + err)
+                        self.assertEqual((out + err).count("Next step:"), 1)
+
+    def test_invalid_json_is_a_safe_catalog_failure(self) -> None:
+        """Invalid JSON and undecodable responses never expose server text."""
+        for backend in ("ollama", "openai-compatible"):
+            for raw in (b"dummy-server-text", b'{"data": dummy}', b"\xffdummy"):
+                for command in ("models", "doctor", "load"):
+                    with self.subTest(backend=backend, raw=raw, command=command):
+                        for probe in self.probes:
+                            probe.side_effect = None
+                            probe.return_value.__enter__.return_value = io.BytesIO(raw)
+                        if command == "load":
+                            code, out, err, _ = self.execute_load_model(backend)
+                            self.assertEqual(code, 0)
+                        else:
+                            code, out, err = self.execute(command, backend)
+                            self.assertEqual(code, 1)
+                            self.assertEqual(out if command == "models" else err, "")
+                        self.assertIn("malformed model catalog", out + err)
+                        self.assertNotIn("dummy", out + err)
+                        self.assertEqual((out + err).count("Next step:"), 1)
+
+    def test_http_failures_do_not_blame_the_network(self) -> None:
+        """HTTP responses get safe authentication or server advice on both streams."""
+        address = "https://example.invalid/gateway/dummy-path-token/v1"
+        for backend in ("ollama", "openai-compatible"):
+            for status in (302, 401, 403, 404, 429, 500, 503):
+                for command in ("models", "doctor", "load", "picker"):
+                    with self.subTest(backend=backend, status=status, command=command):
+                        for probe in self.probes:
+                            error = urllib.error.HTTPError(
+                                address,
+                                status,
+                                "dummy-server-text connection refused",
+                                None,
+                                None,
+                            )
+                            self.addCleanup(error.close)
+                            probe.side_effect = error
+                        if command == "picker":
+                            if backend != "ollama":
+                                continue
+                            with (
+                                mock.patch.object(backends, "OLLAMA_OVERRIDE", address),
+                                redirect_stdout(io.StringIO()) as output,
+                                redirect_stderr(io.StringIO()) as errors,
+                            ):
+                                configure.fetch_ollama_models()
+                            out, err = output.getvalue(), errors.getvalue()
+                        elif command == "load":
+                            code, out, err, _ = self.execute_load_model(
+                                backend, address=address
+                            )
+                            self.assertEqual(code, 0)
+                        else:
+                            code, out, err = self.execute(
+                                command, backend, address=address
+                            )
+                            self.assertEqual(code, 1)
+                            self.assertEqual(out if command == "models" else err, "")
+                        diagnostic = out + err
+                        self.assertIn(f"HTTP {status}", diagnostic)
+                        self.assertNotIn("dummy", diagnostic)
+                        self.assertNotIn("/gateway", diagnostic)
+                        self.assertNotIn("network", diagnostic)
+                        self.assertNotIn("Could not reach", diagnostic)
+                        self.assertNotIn("ollama serve", diagnostic)
+                        self.assertEqual(diagnostic.count("Next step:"), 1)
+                        if status in {401, 403}:
+                            self.assertIn("server refused the request", diagnostic)
+                            self.assertIn("check the configured API key", diagnostic)
+                        else:
+                            self.assertIn("check the server configuration", diagnostic)
+
+    def test_startup_hides_addresses_and_errors(self) -> None:
+        """Startup diagnostics sanitize raw, encoded and decoded credentials."""
+        for backend in ("ollama", "openai-compatible"):
+            for address in (
+                "https://example.invalid/gateway/dummy-path-token/v1",
+                (
+                    "https://dummy-user:dummy-password@example.invalid:8443/"
+                    "gateway/dummy%2Dpath%2Dtoken/v1?token=dummy#dummy"
+                ),
+            ):
+                for error in (
+                    f"connection refused: {address}",
+                    urllib.parse.unquote(address),
+                    urllib.parse.quote(address, safe=""),
+                ):
+                    with self.subTest(backend=backend, address=address, error=error):
+                        for probe in self.probes:
+                            probe.side_effect = OSError(error)
+                        code, out, err, selected = self.execute_load_model(
+                            backend, address=address
+                        )
+                        self.assertEqual((code, selected), (0, "llama3.2"))
+                        self.assertIn(configure.catalog_endpoint(address), out + err)
+                        self.assertNotIn("dummy", out + err)
+                        self.assertNotIn("/gateway", out + err)
+                        self.assertEqual((out + err).count("Next step:"), 1)
+
+    def test_valid_startup_and_picker_behavior(self) -> None:
+        """Valid catalogs preserve auto-selection, tag matching and request paths."""
+        address = "https://example.invalid/gateway/dummy-path-token/v1"
+        for backend, models, model, expected in (
+            ("ollama", ["llama3.2:latest"], "llama3.2", "llama3.2"),
+            ("ollama", ["llama3.2:small"], "llama3.2", "llama3.2"),
+            ("openai-compatible", ["only-model"], "", "only-model"),
+            ("openai-compatible", ["a", "b"], "b", "b"),
+        ):
+            with self.subTest(backend=backend, models=models, model=model):
+                self.report(models)
+                code, out, err, selected = self.execute_load_model(
+                    backend, model, address
+                )
+                self.assertEqual((code, selected), (0, expected))
+                self.assertNotIn("dummy", out + err)
+                self.assertNotIn("Next step:", out + err)
+                request = self.probes[1].call_args.args[0]
+                self.assertEqual(
+                    request if backend == "ollama" else request.full_url,
+                    f"{address}/api/tags"
+                    if backend == "ollama"
+                    else f"{address}/models",
+                )
+                self.report(models)
+                with (
+                    mock.patch.multiple(backends, BACKEND=backend, MODEL=expected),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    choices = configure.list_models_for_backend(backend)
+                self.assertIn(configure.CUSTOM_MODEL_OPTION, choices)
+                for reported in models:
+                    self.assertIn(reported, choices)
 
     def test_empty_ollama_catalog(self) -> None:
         """Empty reachable catalogs fail with pull advice rather than defaults."""
@@ -363,7 +651,9 @@ class TestDiagnostics(unittest.TestCase):
                 self.assertEqual((code, err), (1, ""))
                 self.assert_catalog(out, False, False)
                 self.assertIn("connection refused", out)
-                self.assertIn(f"check the server on {address}", out)
+                self.assertIn(
+                    f"check the server on {configure.catalog_endpoint(address)}", out
+                )
                 self.assertNotIn("ollama serve", out)
                 self.assertEqual(out.count("Next step:"), 1)
 

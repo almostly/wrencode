@@ -42,7 +42,7 @@ class ModelDiscovery:
 
 
 def catalog_endpoint(address: str) -> str:
-    """Display only a valid endpoint's scheme, host, port and path."""
+    """Display only a valid endpoint's scheme, hostname and validated port."""
     try:
         parsed = urllib.parse.urlsplit(address)
         authority = parsed.netloc.rsplit("@", 1)[-1]
@@ -50,18 +50,29 @@ def catalog_endpoint(address: str) -> str:
             parsed.scheme not in {"http", "https"}
             or not parsed.hostname
             or "%" in authority
-            or any(char.isspace() or ord(char) < 32 for char in address)
+            or any(char.isspace() or not char.isprintable() for char in address)
         ):
             return "(invalid endpoint)"
         # Accessing port validates it, including out-of-range values.
-        _ = parsed.port
-        return urllib.parse.urlunsplit((parsed.scheme, authority, parsed.path, "", ""))
+        port = parsed.port
+        host = parsed.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        authority = f"{host}:{port}" if port is not None else host
+        return urllib.parse.urlunsplit((parsed.scheme, authority, "", "", ""))
     except ValueError:
         return "(invalid endpoint)"
 
 
 def catalog_error(error: str) -> str:
     """Summarize known failures without echoing possibly credential-bearing text."""
+    if status := re.search(r"\bHTTP [1-5]\d{2}\b", error):
+        code = status.group()
+        if code in {"HTTP 401", "HTTP 403"}:
+            return f"server refused the request: rejected the key ({code})"
+        return f"server returned {code}"
+    if error == "malformed model catalog":
+        return error
     lowered = error.lower()
     for phrase, summary in (
         ("connection refused", "connection refused"),
@@ -78,9 +89,19 @@ def catalog_error(error: str) -> str:
     ):
         if phrase in lowered:
             return summary
-    if status := re.search(r"\bHTTP [45]\d{2}\b", error):
-        return status.group()
     return "catalog request failed" if error else ""
+
+
+def catalog_response_next_step(error: str) -> str:
+    """Give recovery advice for a server response, or leave transport advice open."""
+    summary = catalog_error(error)
+    if summary.startswith("server refused"):
+        return "Next step: check the configured API key."
+    if summary.startswith("server returned"):
+        return "Next step: check the server configuration and HTTP status."
+    if summary == "malformed model catalog":
+        return "Next step: check the server's model catalog response format."
+    return ""
 
 
 # -----------------------------------------------------------------------------------------------
@@ -356,23 +377,31 @@ def discover_ollama_models() -> ModelDiscovery:
     try:
         with open_url(f"{base}/api/tags", timeout=5) as resp:
             data = json.load(resp)
-        names = sorted(
-            m.get("name", "") for m in data.get("models", []) if m.get("name")
-        )
+        names = backends._catalog_model_ids(data, "models", "name")
         return ModelDiscovery(names, True)
+    except urllib.error.HTTPError as err:
+        err.close()
+        return ModelDiscovery([], False, f"HTTP {err.code}")
+    except (json.JSONDecodeError, UnicodeError):
+        return ModelDiscovery([], False, "malformed model catalog")
     except Exception as err:  # discovery must not substitute suggested models
-        return ModelDiscovery([], False, str(err))
+        return ModelDiscovery([], False, str(err) or "catalog request failed")
 
 
 def fetch_ollama_models() -> list[str]:
     """Return reported Ollama models or the suggested default for the picker."""
     discovery = discover_ollama_models()
     if not discovery.reachable:
+        address = catalog_endpoint(backends.ollama_host())
         print(
-            f"{YELLOW}Could not reach Ollama at "
-            f"{catalog_endpoint(backends.ollama_host())}: "
+            f"{YELLOW}Could not fetch Ollama models at "
+            f"{address}: "
             f"{catalog_error(discovery.error)}{RESET}"
         )
+        step = catalog_response_next_step(discovery.error) or (
+            f"Next step: check the Ollama server at {address} and the connection."
+        )
+        print(f"{DIM}{step}{RESET}")
     return discovery.models or [backends.BACKEND_SPECS["ollama"]["model"]]
 
 
