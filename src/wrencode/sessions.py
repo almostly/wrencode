@@ -63,7 +63,7 @@ class FileStore:
         return ids[0] if ids else None
 
     def new_session(self, workspace: str, backend: str, model: str) -> int:
-        """Number the next session. Its file appears with its first message."""
+        """Return the next session number. Its file appears with its first message."""
         return max(self._ids(workspace), default=0) + 1
 
     def load(self, session_id: int, workspace: str) -> list[dict[str, Any]]:
@@ -107,7 +107,9 @@ class FileStore:
                     "id": session_id,
                     "title": " ".join(title.split())[:80],
                     "model": "",
-                    "updated_at": datetime.datetime.fromtimestamp(path.stat().st_mtime),
+                    "updated_at": datetime.datetime.fromtimestamp(
+                        path.stat().st_mtime, tz=datetime.timezone.utc
+                    ).astimezone(),
                     "chats": sum(1 for m in messages if m.get("role") == "user"),
                 }
             )

@@ -2705,7 +2705,7 @@ def _history_command(cmd: str, messages: list[dict[str, Any]]) -> None:
                 "/resume legacy copies it into this project."
             )
     elif word == "/sync":
-        if _in_files():
+        if isinstance(_STORE, sessions.FileStore):
             ui.print_system(
                 "Mirroring needs the Postgres store: pip install 'wrencode[history]'."
             )
