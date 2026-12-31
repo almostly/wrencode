@@ -145,11 +145,27 @@ class FileStore:
         ids = self._ids(workspace)
         return ids[0] if ids else None
 
+    def next_number(self, workspace: str) -> int:
+        """Name the next session number without recording anything about it."""
+        return max(self._ids(workspace), default=0) + 1
+
+    @staticmethod
+    def baseline(
+        messages: list[dict[str, Any]], revision: str | None
+    ) -> tuple[str | None, str]:
+        """Describe a session as read, for `rebase` to record when it is taken up."""
+        return (revision, _digest(messages))
+
+    def rebase(
+        self, session_id: int, workspace: str, entry: tuple[str | None, str]
+    ) -> None:
+        """Record what a session held when its messages became the open ones."""
+        self._baseline[workspace, session_id] = entry
+
     def new_session(self, workspace: str, backend: str, model: str) -> int:
         """Return the next session number. Its file appears with its first message."""
-        session_id = max(self._ids(workspace), default=0) + 1
-        empty = _digest([])
-        self._baseline[workspace, session_id] = (None, empty)  # no file expected yet
+        session_id = self.next_number(workspace)
+        self.rebase(session_id, workspace, self.baseline([], None))
         return session_id
 
     def read(
@@ -177,8 +193,7 @@ class FileStore:
         revision: str | None,
     ) -> None:
         """Take these messages, read at this revision, as the session's baseline."""
-        content = _digest(messages)
-        self._baseline[workspace, session_id] = (revision, content)
+        self.rebase(session_id, workspace, self.baseline(messages, revision))
 
     def load(self, session_id: int, workspace: str) -> list[dict[str, Any]]:
         """Read one conversation and adopt it; one not saved yet is empty."""

@@ -38,7 +38,7 @@ class Isolated(unittest.TestCase):
             patch.multiple(manager, ACTIVE="", PENDING=""),
             patch.object(auth, "ACCOUNT", "default"),
             patch.dict(auth._PINNED, clear=True),
-            patch.multiple(app, _STORE=None, _SESSION_ID=None),
+            patch.multiple(app, _STORE=None, _SESSION_ID=None, _WORKSPACE=None),
             patch.multiple(
                 backends, **{k: v for k, v in vars(backends).items() if k.isupper()}
             ),
@@ -154,7 +154,7 @@ class TestConnections(Isolated):
         messages.append(kept)
         backends.USAGE.session_calls = 3
         for failure in (
-            patch.object(app, "load_history", side_effect=ValueError("unreadable")),
+            patch.object(app, "_read_view", side_effect=ValueError("unreadable")),
             patch.object(backends, "load_model", side_effect=SystemExit(1)),
         ):
             with (
@@ -595,7 +595,7 @@ class TestSession(Isolated):
                     auth.access("default")  # the open conversation is refused
                 # A reopen that cannot finish leaves the open conversation as it was.
                 with (
-                    patch.object(app, "load_history", side_effect=ValueError("no")),
+                    patch.object(app, "_read_view", side_effect=ValueError("no")),
                     self.assertRaises(ValueError),
                 ):
                     app.handle_slash_command("/connection " + alias, messages, None)
@@ -615,7 +615,7 @@ class TestSession(Isolated):
         first = {"role": "user", "content": "for the first account"}
         with (
             patch.object(history, "open_store", return_value=None),
-            patch.multiple(app, _STORE=None, _SESSION_ID=None),
+            patch.multiple(app, _STORE=None, _SESSION_ID=None, _WORKSPACE=None),
             patch.object(responses, "models", return_value=["gpt-test"]),
             redirect_stdout(io.StringIO()),
             redirect_stderr(io.StringIO()),

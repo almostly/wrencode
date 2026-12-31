@@ -990,7 +990,7 @@ class TestPricing(unittest.TestCase):
             mock.patch.object(backends, "MODEL", "claude-sonnet-5-5"),
             mock.patch.object(ui, "read_user_input", side_effect=EOFError),
             mock.patch.object(app, "SHOW_USAGE", True),
-            mock.patch.object(app, "load_history", return_value=[]),
+            mock.patch.object(app, "_read_view", return_value=([], None)),
             mock.patch.object(app, "build_system_prompt", return_value="s" * 400),
             mock.patch.object(app, "find_agents_files", return_value=[]),
             mock.patch.object(history, "open_store", return_value=None),

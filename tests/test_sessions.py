@@ -6,6 +6,8 @@ import io
 import json
 import os
 import pathlib
+import shutil
+import signal
 import sys
 import tempfile
 import unittest
@@ -38,6 +40,7 @@ class TestProjectHistory(unittest.TestCase):
             ),
             mock.patch.multiple(manager, ACTIVE="", PENDING=""),
             mock.patch.multiple(app, _STORE=None, _SESSION_ID=None),
+            mock.patch.object(app, "_WORKSPACE", None, create=True),
             mock.patch.object(history, "open_store", return_value=None),
         ):
             patch.start()
@@ -456,10 +459,8 @@ class TestProjectHistory(unittest.TestCase):
 
     def forget_sessions(self) -> None:
         """Start the next case from an empty configuration directory."""
-        import shutil
-
-        shutil.rmtree(self.config / "sessions")
-        app._STORE = app._SESSION_ID = None
+        shutil.rmtree(self.config / "sessions", ignore_errors=True)
+        app._STORE = app._SESSION_ID = app._WORKSPACE = None
 
     def test_a_save_that_cannot_lock_is_reported_and_writes_nothing(self):
         first, second, ws = self.resumed_by_two()
@@ -499,7 +500,7 @@ class TestProjectHistory(unittest.TestCase):
         messages = self.start("one")
         self.assertEqual(app._SESSION_ID, 2)
         with (
-            mock.patch.object(app, "load_history", side_effect=OSError("disk")),
+            mock.patch.object(app, "_read_view", side_effect=OSError("disk")),
             self.assertRaises(OSError),
         ):
             self.run_command("/resume 1", messages)
@@ -550,7 +551,7 @@ class TestProjectHistory(unittest.TestCase):
             manager.ACTIVE = ""
             messages = self.start("one")
             with (
-                mock.patch.object(app, "load_history", side_effect=ValueError("no")),
+                mock.patch.object(app, "_read_view", side_effect=ValueError("no")),
                 self.assertRaises(ValueError),
             ):
                 self.run_command("/connection mini", messages)
@@ -570,6 +571,326 @@ class TestProjectHistory(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(directory.stat().st_mode & 0o077, 0)
             self.assertEqual((directory / "1.json").stat().st_mode & 0o077, 0)
+
+    def test_interrupt_while_numbering_a_new_session_keeps_the_previous_one(self):
+        for command in ("/new", "/clear", "/c"):
+            with self.subTest(command=command):
+                messages = self.start("one")
+                messages.append(said("keep me"))
+                app.save_history(messages)
+                with (
+                    mock.patch.object(
+                        sessions.FileStore, "_ids", side_effect=KeyboardInterrupt
+                    ),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    self.run_command(command, messages)
+                app.save_history(messages)  # what the loop does on Ctrl-C
+                self.assertEqual(self.everything_saved(), {"keep me"})
+                self.assertEqual(self.start("one"), [said("keep me")])
+                self.forget_sessions()
+
+    def test_interrupt_just_after_the_baseline_moves_keeps_the_other_writer(self):
+        def interrupting(real):
+            def method(self, *args, **kwargs):
+                result = real(self, *args, **kwargs)
+                signal.raise_signal(signal.SIGINT)  # Ctrl-C as the call returns
+                return result
+
+            return method
+
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+        for command in ("/resume 1", "/connection mini"):
+            with self.subTest(command=command):
+                messages = self.start("one")
+                with mock.patch.object(backends, "load_model", return_value=None):
+                    if command.startswith("/connection"):
+                        self.run_command(command, messages)
+                    ws = app._history_workspace()
+                    messages.append(said("start"))
+                    app.save_history(messages)
+                    other = sessions.FileStore()
+                    other.save(1, [*other.load(1, ws), said("other")], ws)
+                    patches = [
+                        mock.patch.object(
+                            sessions.FileStore,
+                            name,
+                            interrupting(getattr(sessions.FileStore, name)),
+                        )
+                        for name in ("adopt", "rebase")
+                        if hasattr(sessions.FileStore, name)
+                    ]
+                    try:
+                        for patch in patches:
+                            patch.start()
+                        self.run_command(command, messages)
+                    except KeyboardInterrupt:
+                        pass
+                    finally:
+                        for patch in patches:
+                            patch.stop()
+                with redirect_stdout(io.StringIO()):
+                    app.save_history(messages)  # the loop's Ctrl-C handler
+                    messages.append(said("mine"))
+                    app.save_history(messages)
+                self.assertEqual(self.everything_saved(), {"start", "other", "mine"})
+                self.forget_sessions()
+                manager.ACTIVE = ""
+                backends.BACKEND, backends.MODEL = "ollama", "fixture"
+
+    def everything_saved(self) -> set[str]:
+        """Collect every message text held by any session file, in any workspace."""
+        found = set()
+        for path in (self.config / "sessions").glob("*/*.json"):
+            if path.stem.isdigit():
+                found |= {m["content"] for m in json.loads(path.read_text())}
+        return found
+
+    def mixed_sessions(self, *groups: set[str]) -> list[str]:
+        """Name session files holding messages from more than one conversation."""
+        mixed = []
+        for path in (self.config / "sessions").glob("*/*.json"):
+            if path.stem.isdigit():
+                texts = {m["content"] for m in json.loads(path.read_text())}
+                if sum(1 for group in groups if texts & group) > 1:
+                    mixed.append(str(path))
+        return mixed
+
+    def interrupted_at_every_step(self, prepare, command, expected, groups=()):
+        """Deliver Ctrl-C at each line a transition executes, one run per line.
+
+        After each run the loop's own Ctrl-C handler saves, the user types one
+        more message and saves again. Nothing saved before may be missing
+        afterwards, and no session may hold two conversations' messages.
+        """
+        package = str(pathlib.Path(app.__file__).parent)
+        clean = {k: v for k, v in vars(backends).items() if k.isupper()}
+
+        def run(stop_at):
+            vars(backends).update(clean)
+            manager.ACTIVE = ""
+            app._STORE = app._SESSION_ID = app._WORKSPACE = None
+            self.forget_sessions()
+            messages = prepare()
+            seen = 0
+
+            def tracer(frame, event, arg):
+                nonlocal seen
+                if not frame.f_code.co_filename.startswith(package):
+                    return None
+                if event == "line":
+                    seen += 1
+                    if seen == stop_at:
+                        signal.raise_signal(signal.SIGINT)
+                return tracer
+
+            handler = signal.getsignal(signal.SIGINT)
+            sys.settrace(tracer)
+            try:
+                with (
+                    redirect_stdout(io.StringIO()),
+                    mock.patch.object(backends, "load_model", return_value=None),
+                ):
+                    app.handle_slash_command(command, messages, None)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                sys.settrace(None)
+            self.assertIs(signal.getsignal(signal.SIGINT), handler)
+            with redirect_stdout(io.StringIO()):
+                app.save_history(messages)  # the loop's Ctrl-C handler
+                messages.append(said("typed after"))
+                app.save_history(messages)
+            missing = (expected | {"typed after"}) - self.everything_saved()
+            self.assertFalse(
+                missing, f"lost {missing} when interrupted at line {stop_at}"
+            )
+            self.assertEqual(self.mixed_sessions(*groups), [], f"at line {stop_at}")
+            return seen
+
+        steps = run(0)  # never interrupted: how many lines there are
+        self.assertGreater(steps, 5)
+        for stop_at in range(1, steps + 1):
+            run(stop_at)
+        return steps
+
+    def two_conversations(self):
+        """Open the second of two saved conversations."""
+        self.talk("one", "first conversation", "second conversation")
+        return self.start("one")
+
+    def beside_another_writer(self):
+        """Open a conversation that another wrencode has since added to."""
+        messages = self.start("one")
+        messages.append(said("start"))
+        app.save_history(messages)
+        other = sessions.FileStore()
+        ws = app._history_workspace()
+        other.save(1, [*other.load(1, ws), said("other")], ws)
+        return messages
+
+    def test_interrupt_at_every_step_of_new(self):
+        for command in ("/new", "/clear", "/c"):
+            with self.subTest(command=command):
+                self.interrupted_at_every_step(
+                    self.two_conversations,
+                    command,
+                    {"first conversation", "second conversation"},
+                )
+
+    def test_interrupt_at_every_step_of_resume(self):
+        both = {"first conversation", "second conversation"}
+        self.interrupted_at_every_step(
+            self.two_conversations,
+            "/resume 1",
+            both,
+            ({"first conversation"}, {"second conversation"}),
+        )
+        self.interrupted_at_every_step(
+            self.beside_another_writer, "/resume 1", {"start", "other"}
+        )
+
+    def test_interrupt_at_every_step_of_resume_legacy(self):
+        def prepare():
+            self.config.mkdir(exist_ok=True)
+            (self.config / "history.json").write_text(json.dumps([said("legacy")]))
+            return self.two_conversations()
+
+        self.interrupted_at_every_step(
+            prepare,
+            "/resume legacy",
+            {"first conversation", "second conversation"},
+            ({"first conversation"}, {"second conversation"}, {"legacy"}),
+        )
+        self.assertEqual(
+            json.loads((self.config / "history.json").read_text()), [said("legacy")]
+        )
+
+    def test_interrupt_at_every_step_of_connection(self):
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+            manager.command(["connect", "other", "--backend", "ollama"])
+
+        def on_mini():
+            messages = self.start("one")
+            with (
+                redirect_stdout(io.StringIO()),
+                mock.patch.object(backends, "load_model", return_value=None),
+            ):
+                app.handle_slash_command("/connection mini", messages, None)
+                messages.append(said("for mini"))
+                app.handle_slash_command("/connection other", messages, None)
+            messages.append(said("for other"))
+            app.save_history(messages)
+            return messages
+
+        def reloading():
+            messages = on_mini()
+            other = sessions.FileStore()
+            ws = app._history_workspace()
+            other.save(1, [*other.load(1, ws), said("added elsewhere")], ws)
+            return messages
+
+        self.interrupted_at_every_step(
+            on_mini,
+            "/connection mini",
+            {"for mini", "for other"},
+            ({"for mini"}, {"for other"}),
+        )
+        self.interrupted_at_every_step(
+            reloading,
+            "/connection other",
+            {"for mini", "for other", "added elsewhere"},
+            ({"for mini"}, {"for other", "added elsewhere"}),
+        )
+
+    def test_interrupt_at_every_step_of_startup(self):
+        package = str(pathlib.Path(app.__file__).parent)
+        self.talk("one", "first conversation", "second conversation")
+        handler = signal.getsignal(signal.SIGINT)
+
+        def run(stop_at):
+            app._STORE = app._SESSION_ID = app._WORKSPACE = None
+            seen, messages = 0, None
+
+            def tracer(frame, event, arg):
+                nonlocal seen
+                if not frame.f_code.co_filename.startswith(package):
+                    return None
+                if event == "line":
+                    seen += 1
+                    if seen == stop_at:
+                        signal.raise_signal(signal.SIGINT)
+                return tracer
+
+            sys.settrace(tracer)
+            try:
+                messages = self.start("one")
+            except KeyboardInterrupt:
+                pass
+            finally:
+                sys.settrace(None)
+            self.assertIs(signal.getsignal(signal.SIGINT), handler)
+            if messages is None:
+                # Stopped before anything opened, or right after all of it did:
+                # an interrupt during the commit is delivered once it is whole.
+                opened = (app._STORE, app._SESSION_ID, app._WORKSPACE)
+                self.assertIn(sum(x is not None for x in opened), (0, 3), stop_at)
+                if app._SESSION_ID is not None:
+                    self.assertEqual(app.load_history(), [said("second conversation")])
+            else:  # opened whole, and a save changes nothing
+                self.assertEqual(messages, [said("second conversation")], stop_at)
+                app.save_history(messages)
+            self.assertEqual(
+                self.everything_saved(), {"first conversation", "second conversation"}
+            )
+            self.assertEqual(
+                len(list((self.config / "sessions").glob("*/[0-9]*.json"))), 2
+            )
+            return seen
+
+        steps = run(0)
+        self.assertGreater(steps, 5)
+        for stop_at in range(1, steps + 1):
+            run(stop_at)
+
+    def test_transition_guard_outside_the_main_thread_and_with_sigint_ignored(self):
+        import threading
+
+        handler = signal.getsignal(signal.SIGINT)
+        result = []
+
+        def elsewhere():
+            transition = app._Transition()
+            with transition:
+                transition.hold()
+                result.append(transition._installed)
+
+        thread = threading.Thread(target=elsewhere)
+        thread.start()
+        thread.join()
+        self.assertEqual(result, [False])
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            transition = app._Transition()
+            with transition:
+                self.assertFalse(transition._installed)
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGINT, handler)
+        transition = app._Transition()
+        with self.assertRaises(KeyboardInterrupt), transition:
+            signal.raise_signal(signal.SIGINT)  # waits until the block lets it in
+            transition.release()
+        reached = []
+        transition = app._Transition()
+        with self.assertRaises(KeyboardInterrupt), transition:
+            transition.hold()
+            signal.raise_signal(signal.SIGINT)  # waits for the block to end
+            reached.append("the commit ran to its end")
+        self.assertEqual(len(reached), 1)
+        self.assertIs(signal.getsignal(signal.SIGINT), handler)
 
     def test_core_install_has_no_dependencies(self):
         text = (pathlib.Path(__file__).parent.parent / "pyproject.toml").read_text()
