@@ -106,6 +106,8 @@ def select(alias: str, *, load: bool = False) -> Any:
         chatgpt.ACCOUNT = account
         raise
     ACTIVE = alias
+    # The caller loads this connection's history next, for whoever holds it now.
+    chatgpt.reopen(chatgpt.ACCOUNT)
     return result
 
 
@@ -340,6 +342,6 @@ def history_key() -> str:
         chatgpt.ACCOUNT,
         backends.API_BASE,
     )
-    if backends.BACKEND == "chatgpt" and (mark := chatgpt.epoch(chatgpt.ACCOUNT)):
+    if backends.BACKEND == "chatgpt" and (mark := chatgpt.pinned(chatgpt.ACCOUNT)):
         fields += (mark,)
     return hashlib.sha256(repr(fields).encode()).hexdigest()[:32]

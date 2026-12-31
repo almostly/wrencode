@@ -1908,6 +1908,7 @@ def handle_slash_command(
         # target's history is read before anything of the current one is dropped.
         before = {k: v for k, v in vars(backends).items() if k.isupper()}
         origin = (manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID)
+        pins = dict(chatgpt._PINNED)
         try:
             try:
                 state = manager.select(alias, load=True)
@@ -1925,6 +1926,8 @@ def handle_slash_command(
         except BaseException:
             vars(backends).update(before)
             manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID = origin
+            chatgpt._PINNED.clear()
+            chatgpt._PINNED.update(pins)
             raise
         close_agent_sdk_session()
         ui.SESSION_AUTO_APPROVE = False

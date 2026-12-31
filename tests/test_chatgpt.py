@@ -37,6 +37,7 @@ class Isolated(unittest.TestCase):
             patch.dict(os.environ, {"WRENCODE_WORKSPACE": tmp.name}, clear=True),
             patch.multiple(manager, ACTIVE="", PENDING=""),
             patch.object(auth, "ACCOUNT", "default"),
+            patch.dict(auth._PINNED, clear=True),
             patch.multiple(
                 backends, **{k: v for k, v in vars(backends).items() if k.isupper()}
             ),
@@ -467,13 +468,13 @@ class TestSession(Isolated):
     def test_reset_keeps_the_record_when_setup_fails(self):
         self.login()
         path = self.root / "auth" / "default.json"
-        before = path.read_text()
+        before, marker = path.read_text(), auth.epoch("default")
         (self.root / "auth" / ".host").write_text(json.dumps({"id": ""}))
         with self.assertRaises(ValueError) as raised:
             auth.reset()
         self.assertIn("host registration", str(raised.exception))
         self.assertEqual(path.read_text(), before)
-        self.assertFalse(path.with_suffix(".epoch").exists())
+        self.assertEqual(auth.epoch("default"), marker)
 
     def test_reset_holds_the_account_lock_until_the_record_is_gone(self):
         from filelock import FileLock, Timeout
@@ -526,8 +527,93 @@ class TestSession(Isolated):
         self.assertNotEqual(after, before)
         self.assertEqual(app.load_history(), [])
         self.assertTrue(before.exists())  # the earlier conversation is kept
-        (self.root / "auth" / "default.epoch").write_text("{broken")
-        self.assertNotIn(app.history_file_path(), (before, after))
+
+    def other(self, subject="another"):
+        """Reset and register someone else, as a second wrencode process would."""
+        pins = dict(auth._PINNED)
+        with (
+            patch.object(auth, "_endpoint", return_value="revoke"),
+            patch.object(auth, "_request"),
+            patch.object(
+                auth, "_browser", return_value=(self.grant, "issued", "nonce")
+            ),
+            patch.object(auth, "_identity", return_value=subject),
+            redirect_stdout(io.StringIO()),
+        ):
+            auth.reset()
+            auth.login()
+        auth._PINNED.clear()
+        auth._PINNED.update(pins)
+
+    def test_open_conversation_does_not_cross_a_reset(self):
+        backends.BACKEND = "chatgpt"
+        self.login()
+        mine = app.history_file_path()
+        open_messages = [{"role": "user", "content": "for the first account"}]
+        self.other()
+        # The open conversation keeps its own file and is never sent as the new account.
+        app.save_history(open_messages)
+        self.assertEqual(app.history_file_path(), mine)
+        self.assertEqual(json.loads(mine.read_text()), open_messages)
+        with patch.object(auth, "_request") as request:
+            for rejected in ("", "secret-access"):  # first token and the 401 retry
+                with self.assertRaises(ValueError) as raised:
+                    auth.access("default", rejected)
+                self.assertIn("changed while this conversation", str(raised.exception))
+            request.assert_not_called()
+        # Reopening the connection is the way on, with the new account's empty history.
+        auth.reopen("default")
+        self.assertNotEqual(app.history_file_path(), mine)
+        self.assertEqual(app.load_history(), [])
+        self.assertEqual(auth.access("default"), "secret-access")
+
+    def test_damaged_marker_never_restores_earlier_history(self):
+        backends.BACKEND = "chatgpt"
+        self.login()
+        earlier = app.history_file_path()
+        app.save_history([{"role": "user", "content": "earlier"}])
+        self.other()
+        marker = self.root / "auth" / "default.epoch"
+        for damaged in ('{"id": ""}', '{"wrong": "field"}', "{broken", '{"id": "x"}'):
+            marker.write_text(damaged)
+            auth._PINNED.clear()
+            for action in (app.history_file_path, lambda: auth.access("default")):
+                with self.assertRaises(ValueError) as raised:
+                    action()
+                self.assertIn("auth reset chatgpt", str(raised.exception))
+        marker.unlink()  # a record that names a registration needs its marker
+        auth._PINNED.clear()
+        with self.assertRaises(ValueError):
+            auth.access("default")
+        self.assertEqual(json.loads(earlier.read_text())[0]["content"], "earlier")
+
+    def test_new_registration_without_a_reset_starts_a_new_history(self):
+        backends.BACKEND = "chatgpt"
+        self.login()
+        first = app.history_file_path()
+        (self.root / "auth" / "default.json").unlink()  # removed by hand, no reset
+        auth._PINNED.clear()
+        with (
+            patch.object(
+                auth, "_browser", return_value=(self.grant, "issued", "nonce")
+            ),
+            patch.object(auth, "_identity", return_value="another"),
+            redirect_stdout(io.StringIO()),
+        ):
+            auth.login()
+        self.assertNotEqual(app.history_file_path(), first)
+
+    def test_registration_from_before_markers_still_works(self):
+        backends.BACKEND = "chatgpt"
+        self.login()
+        path = self.root / "auth" / "default.json"
+        with auth._locked("default") as (_, _, record):
+            record.pop("registration")
+            storage.save(path, record)
+        path.with_suffix(".epoch").unlink()
+        auth._PINNED.clear()
+        self.assertEqual(auth.access("default"), "secret-access")
+        self.assertEqual(auth.epoch("default"), "")
 
     def test_refresh_rotates_once_and_logout_retains_binding(self):
         self.grant["expires_in"] = 1

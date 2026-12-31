@@ -91,9 +91,16 @@ that can still be read is revoked first; if the provider cannot be reached, or
 the record cannot be read at all, the grant may still be live, so disconnect
 Wrencode in ChatGPT settings to end it.
 
-The account starts a new conversation history after a reset, so a different
-ChatGPT account signed in under the same name never receives the earlier
-conversation. The earlier history file stays under `~/.wrencode/history`.
+Each registration has its own conversation history. A reset, or a first
+sign-in for an account name, starts a new one, so a different ChatGPT account
+signed in under the same name never receives the earlier conversation. The
+earlier history file stays under `~/.wrencode/history`.
+
+A wrencode session that was already open when its account was reset keeps
+saving to its own history and stops sending requests. Restart it, or reopen
+the connection with `/connection NAME`, to continue as the new registration.
+If the marker file `~/.wrencode/auth/<account>.epoch` is damaged or missing
+for a registered account, requests stop with the reset command to run.
 
 ## Claude Code and Claude subscriptions
 
