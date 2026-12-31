@@ -20,8 +20,8 @@ chooser. Pass `--profile PATH` to inspect a [JSON or TOML profile](model-profile
 | --- | --- |
 | `wrencode config show` | Selected backend, model, workspace, profile, context size, protocol and built-in tools as JSON. Credentials are omitted. An explicit Ollama connection includes its server root. |
 | `wrencode tools` | Built-in tool descriptions after profile filtering. MCP servers and optional memory stores are left unloaded. Permissions still apply at execution time. |
-| `wrencode models` | Selectable model IDs including the configured choice. This can query a provider or use cached or built-in defaults. |
-| `wrencode doctor` | Workspace access, permission rules, Git status and provider diagnostics. Ollama and OpenAI-compatible servers are checked against their model catalog. Keyed providers use the configuration credential probe where available. |
+| `wrencode models` | For Ollama, only server-reported model IDs, one per line; an empty or unreachable catalog leaves stdout empty, explains the failure on stderr and exits 1. Other backends list selectable IDs including the configured choice, possibly from cached or built-in defaults. |
+| `wrencode doctor` | Workspace access, permission rules, Git status and provider diagnostics. Ollama and OpenAI-compatible checks distinguish unreachable, empty and missing-model catalogs and print next steps. Success requires an accessible workspace and a reported selected model (`name` also matches `name:latest`); OpenAI-compatible servers with no selected model pass with any nonempty catalog. Keyed providers use the configuration credential probe where available. |
 
 Doctor reports the configured protocol and context window. It does not send
 a generation request. A successful credential check cannot establish access

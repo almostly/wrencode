@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from typing import Any
 
 from . import backends, ui
@@ -28,6 +29,15 @@ from .ui import BLUE, DIM, RED, RESET, YELLOW
 
 CUSTOM_MODEL_OPTION = "— type a custom model id —"
 _MLX_UNCHANGED = object()
+
+
+@dataclass
+class ModelDiscovery:
+    """Models reported by a server, separate from suggested picker defaults."""
+
+    models: list[str]
+    reachable: bool
+    error: str = ""
 
 
 # -----------------------------------------------------------------------------------------------
@@ -297,8 +307,8 @@ def fetch_nanogpt_models() -> list[str]:
     )
 
 
-def fetch_ollama_models() -> list[str]:
-    """List models reported by a local Ollama server."""
+def discover_ollama_models() -> ModelDiscovery:
+    """Probe Ollama's catalog without substituting defaults or printing warnings."""
     base = backends.ollama_host()
     try:
         with open_url(f"{base}/api/tags", timeout=5) as resp:
@@ -306,15 +316,31 @@ def fetch_ollama_models() -> list[str]:
         names = sorted(
             m.get("name", "") for m in data.get("models", []) if m.get("name")
         )
-        return names or [backends.BACKEND_SPECS["ollama"]["model"]]
-    except Exception as err:  # any failure falls back to the default model
-        print(f"{YELLOW}Could not reach Ollama at {base}: {err}{RESET}")
-        return [backends.BACKEND_SPECS["ollama"]["model"]]
+        return ModelDiscovery(names, True)
+    except Exception as err:  # discovery must not substitute suggested models
+        return ModelDiscovery([], False, str(err))
+
+
+def fetch_ollama_models() -> list[str]:
+    """Return reported Ollama models or the suggested default for the picker."""
+    discovery = discover_ollama_models()
+    if not discovery.reachable:
+        print(
+            f"{YELLOW}Could not reach Ollama at {backends.ollama_host()}: "
+            f"{discovery.error}{RESET}"
+        )
+    return discovery.models or [backends.BACKEND_SPECS["ollama"]["model"]]
+
+
+def discover_openai_compatible_models() -> ModelDiscovery:
+    """Adapt the server catalog probe without changing backend model loading."""
+    models, error = backends._list_openai_compatible_models()
+    return ModelDiscovery(models, not bool(error), error)
 
 
 def fetch_openai_compatible_models() -> list[str]:
     """Return the model ids an openai-compatible server serves, or [] if unavailable."""
-    return backends._list_openai_compatible_models()[0]
+    return discover_openai_compatible_models().models
 
 
 def list_models_for_backend(backend: str) -> list[str]:

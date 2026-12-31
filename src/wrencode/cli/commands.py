@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import io
 import json
 import math
 import os
 import subprocess
 import sys
 import threading
+import urllib.parse
 from collections.abc import Callable
-from contextlib import redirect_stdout
 from dataclasses import asdict
 from typing import Any
 
@@ -49,6 +48,42 @@ def run_options(args: list[str]) -> dict[str, Any]:
     return result
 
 
+def _catalog_next_steps(backend: str, discovery: configure.ModelDiscovery) -> list[str]:
+    """Explain a failed catalog check and give one server-appropriate next step."""
+    address = (
+        backends.ollama_host()
+        if backend == "ollama"
+        else backends._openai_compatible_base()
+    )
+    label = "Ollama" if backend == "ollama" else "OpenAI-compatible server"
+    if not discovery.reachable:
+        detail = f": {discovery.error}" if discovery.error else ""
+        lines = [f"Could not reach {label} at {address}{detail}"]
+        hostname = urllib.parse.urlsplit(address).hostname
+        if backend == "ollama" and hostname in {"localhost", "127.0.0.1", "::1"}:
+            lines.append("Next step: start Ollama with ollama serve.")
+        else:
+            lines.append(
+                f"Next step: check the server on {address} and the network connection."
+            )
+        return lines
+    lines = (
+        [f"{label} reported no models."]
+        if not discovery.models
+        else [f"Selected model {backends.MODEL} was not reported by {label}."]
+    )
+    if discovery.models:
+        lines.append(f"Installed models: {', '.join(discovery.models)}")
+    if backend == "ollama":
+        model = backends.MODEL or backends.BACKEND_SPECS["ollama"]["model"]
+        lines.append(f"Next step: run ollama pull {model} on the server at {address}.")
+    elif not discovery.models:
+        lines.append(f"Next step: load a model on the server at {address}.")
+    else:
+        lines.append("Next step: set MODEL to a model ID reported by the server.")
+    return lines
+
+
 def inspect_command(args: list[str]) -> int:
     """Inspect effective settings without launching model inference, MCP or a chooser."""
     from .. import app
@@ -82,6 +117,15 @@ def inspect_command(args: list[str]) -> int:
             print(f"{name:18} {description.splitlines()[0]}")
         return 0
     if command == "models":
+        if backend == "ollama":
+            discovery = configure.discover_ollama_models()
+            if not discovery.models:
+                for line in _catalog_next_steps(backend, discovery):
+                    print(line, file=sys.stderr)
+                return 1
+            for model in discovery.models:
+                print(model)
+            return 0
         for model in configure.list_models_for_backend(backend):
             if model != configure.CUSTOM_MODEL_OPTION:
                 print(model)
@@ -92,6 +136,8 @@ def inspect_command(args: list[str]) -> int:
     )
     accessible = workspace.is_dir() and os.access(workspace, os.R_OK | os.X_OK)
     print(f"Workspace  {workspace}  {'accessible' if accessible else 'unavailable'}")
+    if not accessible:
+        print("Next step: set WRENCODE_WORKSPACE to an accessible directory.")
     rules = permissions.Permissions(backends.CONFIG_DIR / "permissions.json", workspace)
     print(f"Active permission rules  {len(rules.rules())}")
     if rules.project_allow_rules() and not rules.project_trusted():
@@ -119,19 +165,25 @@ def inspect_command(args: list[str]) -> int:
             not accessible or bool(backends.MODEL and backends.MODEL not in models)
         )
     if backend in {"ollama", "openai-compatible"}:
-        with redirect_stdout(io.StringIO()) as warnings:
-            models = (
-                configure.fetch_ollama_models()
-                if backend == "ollama"
-                else configure.fetch_openai_compatible_models()
-            )
-        available = bool(models) and not warnings.getvalue()
-        found = available and (
-            not backends.MODEL
-            or backends.MODEL in models
-            or backends.MODEL + ":latest" in models
+        discovery = (
+            configure.discover_ollama_models()
+            if backend == "ollama"
+            else configure.discover_openai_compatible_models()
         )
-        print(f"Catalog reachable  {available}   Model listed  {found}")
+        models = discovery.models
+        found = (
+            discovery.reachable
+            and bool(models)
+            and (
+                (backend == "openai-compatible" and not backends.MODEL)
+                or backends.MODEL in models
+                or backends.MODEL + ":latest" in models
+            )
+        )
+        print(f"Catalog reachable  {discovery.reachable}   Model listed  {found}")
+        if not found:
+            for line in _catalog_next_steps(backend, discovery):
+                print(line)
         return int(not (accessible and found))
     if backends.BACKEND_SPECS[backend]["kind"] in (*backends.KEYED_KINDS, "aws"):
         state, _ = configure.verify_api_key()
