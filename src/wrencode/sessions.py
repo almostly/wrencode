@@ -14,13 +14,57 @@ content is written outside them.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import json
 import pathlib
+import sys
+from collections.abc import Generator
 from typing import Any
 
 from . import backends, storage
+
+
+@contextlib.contextmanager
+def _locked(directory: pathlib.Path) -> Generator[None, None, None]:
+    """Hold one workspace's lock across processes while a session is written."""
+    with (directory / ".lock").open("a+") as handle:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _revision(path: pathlib.Path) -> str | None:
+    """Identify a session file's exact contents; None when it does not exist."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _describe(workspace: str) -> dict[str, str]:
+    """Say in clear text which folder and connection a workspace key stands for."""
+    try:
+        folder, connection = json.loads(workspace)
+        return {"folder": str(folder), "connection": str(connection)}
+    except (ValueError, TypeError):
+        return {"workspace": workspace}
 
 
 class FileStore:
@@ -28,6 +72,10 @@ class FileStore:
 
     files = True  # load and save need the workspace: ids are per workspace
     mirror = None
+
+    def __init__(self) -> None:
+        """Remember what each session held when this process last read or wrote it."""
+        self._seen: dict[tuple[str, int], str | None] = {}
 
     @property
     def root(self) -> pathlib.Path:
@@ -64,25 +112,43 @@ class FileStore:
 
     def new_session(self, workspace: str, backend: str, model: str) -> int:
         """Return the next session number. Its file appears with its first message."""
-        return max(self._ids(workspace), default=0) + 1
+        session_id = max(self._ids(workspace), default=0) + 1
+        self._seen[workspace, session_id] = None  # nothing is expected there yet
+        return session_id
 
     def load(self, session_id: int, workspace: str) -> list[dict[str, Any]]:
         """Read one conversation; one not saved yet is empty."""
-        return storage.load_messages(self._path(workspace, session_id))
+        path = self._path(workspace, session_id)
+        self._seen[workspace, session_id] = _revision(path)
+        return storage.load_messages(path)
 
     def save(
         self, session_id: int, messages: list[dict[str, Any]], workspace: str
-    ) -> None:
-        """Replace one conversation with a snapshot of its messages."""
+    ) -> int:
+        """Write a snapshot and return the session it went to.
+
+        That is another, new session when the file is no longer what this
+        process last read or wrote: a second wrencode took the number or saved
+        the same conversation meanwhile. Neither side's messages are replaced.
+        """
         path = self._path(workspace, session_id)
         if not messages and not path.exists():
-            return  # starting wrencode and leaving writes nothing
+            return session_id  # starting wrencode and leaving writes nothing
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.parent.mkdir(mode=0o700, exist_ok=True)
-        about = path.parent / "workspace.json"
-        if not about.exists():
-            about.write_text(json.dumps({"workspace": workspace}))
-        storage.save_messages(path, messages)
+        with _locked(path.parent):
+            about = path.parent / "workspace.json"
+            if not about.exists():
+                about.write_text(json.dumps(_describe(workspace)))
+            key = (workspace, session_id)
+            if key in self._seen and self._seen[key] != _revision(path):
+                if not messages:
+                    return session_id  # nothing of ours to keep
+                session_id = max(self._ids(workspace), default=0) + 1
+                path = self._path(workspace, session_id)
+            storage.save_messages(path, messages)
+            self._seen[workspace, session_id] = _revision(path)
+        return session_id
 
     def sessions(self, workspace: str, limit: int = 10) -> list[dict[str, Any]]:
         """List a workspace's conversations that hold at least one message."""

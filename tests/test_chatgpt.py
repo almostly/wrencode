@@ -38,6 +38,7 @@ class Isolated(unittest.TestCase):
             patch.multiple(manager, ACTIVE="", PENDING=""),
             patch.object(auth, "ACCOUNT", "default"),
             patch.dict(auth._PINNED, clear=True),
+            patch.multiple(app, _STORE=None, _SESSION_ID=None),
             patch.multiple(
                 backends, **{k: v for k, v in vars(backends).items() if k.isupper()}
             ),
@@ -588,7 +589,7 @@ class TestSession(Isolated):
                 with redirect_stdout(io.StringIO()):
                     app.handle_slash_command("/connection " + alias, messages, None)
                 messages.append(first)
-                mine = app.history_file_path()
+                mine, number = app._history_workspace(), app._SESSION_ID
                 self.other()
                 with self.assertRaises(ValueError):
                     auth.access("default")  # the open conversation is refused
@@ -598,7 +599,7 @@ class TestSession(Isolated):
                     self.assertRaises(ValueError),
                 ):
                     app.handle_slash_command("/connection " + alias, messages, None)
-                self.assertEqual((messages, app.history_file_path()), ([first], mine))
+                self.assertEqual((messages, app._history_workspace()), ([first], mine))
                 with self.assertRaises(ValueError):
                     auth.access("default")
                 # Reopening works, saves the old conversation where it belongs
@@ -606,8 +607,8 @@ class TestSession(Isolated):
                 with redirect_stdout(io.StringIO()):
                     app.handle_slash_command("/connection " + alias, messages, None)
                 self.assertEqual(messages, [])
-                self.assertNotEqual(app.history_file_path(), mine)
-                self.assertEqual(json.loads(mine.read_text()), [first])
+                self.assertNotEqual(app._history_workspace(), mine)
+                self.assertEqual(app._STORE.load(number, mine), [first])
                 self.assertEqual(auth.access("default"), "secret-access")
 
     def test_session_files_follow_the_registration(self):

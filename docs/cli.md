@@ -630,6 +630,10 @@ needs an extra: each conversation is one file under
 and connection and `workspace.json` beside the files names it. Session numbers
 count per project.
 
+Two wrencode sessions can be open in one project. If both would write the same
+conversation, the second to save says so and continues as a new session, so
+neither one's messages are replaced.
+
 Earlier versions kept one conversation for every project in
 `~/.wrencode/history.json` (and one per named connection under
 `~/.wrencode/history/`). Those files are left where they are and are no longer

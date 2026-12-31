@@ -1268,6 +1268,10 @@ _SESSION_ID: int | None = None
 def _history_workspace() -> str:
     """Partition sessions by project folder and by explicitly selected connection."""
     key = manager.history_key()
+    if _in_files():
+        # Folder and connection as separate fields: joined into one string, a
+        # folder named like another folder's connection suffix would share it.
+        return json.dumps([str(workspace_root()), key])
     return str(workspace_root()) + ("#connection=" + key if key else "")
 
 
@@ -1287,9 +1291,11 @@ def history_file_path() -> pathlib.Path:
 
 def _open_history_store() -> history.Store | sessions.FileStore | None:
     """Pick where conversations live: Postgres, per-project files, or one named file."""
-    store = history.open_store()
-    if store is not None:
-        return store
+    return history.open_store() or _file_history_store()
+
+
+def _file_history_store() -> sessions.FileStore | None:
+    """Choose between per-project session files and one explicitly named file."""
     if os.environ.get("WRENCODE_HISTORY_FILE") and not manager.history_key():
         return None  # an explicit single file, as before
     return sessions.FileStore()
@@ -1340,12 +1346,19 @@ def load_history() -> list[dict[str, Any]]:
 
 def save_history(messages: list[dict[str, Any]]) -> None:
     """Persist a snapshot without hiding encryption errors or overwriting unreadable data."""
+    global _SESSION_ID
     from . import storage
 
     if _STORE is None or _SESSION_ID is None:
         storage.save_messages(history_file_path(), messages)
     elif isinstance(_STORE, sessions.FileStore):
-        _STORE.save(_SESSION_ID, messages, _history_workspace())
+        saved = _STORE.save(_SESSION_ID, messages, _history_workspace())
+        if saved != _SESSION_ID:
+            ui.print_system(
+                f"Another wrencode is using session #{_SESSION_ID} in this project. "
+                f"This conversation is saved as session #{saved}; both are kept."
+            )
+            _SESSION_ID = saved
     else:
         try:
             _STORE.save(_SESSION_ID, messages)
@@ -1898,7 +1911,7 @@ def handle_slash_command(
         save_history(messages)
         return "quit", configure._MLX_UNCHANGED
     if cmd == "/clear":
-        global _SESSION_ID
+        global _SESSION_ID, _STORE
         ui.SESSION_AUTO_APPROVE = False  # "allow all" ends with the conversation
         if _STORE is not None:  # the old session stays in the store; start a new one
             if _in_files():  # Postgres saved it turn by turn already
@@ -1965,7 +1978,7 @@ def handle_slash_command(
         # A switch either completes or leaves this connection as it was: the
         # target's history is read before anything of the current one is dropped.
         before = {k: v for k, v in vars(backends).items() if k.isupper()}
-        origin = (manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID)
+        origin = (manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID, _STORE)
         pins = dict(chatgpt._PINNED)
         try:
             try:
@@ -1974,7 +1987,10 @@ def handle_slash_command(
                 # The loader has already said why; a failed switch must not quit.
                 raise ValueError(f"Could not load the model for {alias}") from None
             # Resume what this connection last saved, as launching with -c NAME
-            # does. Starting empty would overwrite a file history at the next save.
+            # does. A run that began on one named history file moves to session
+            # files here, as that launch would, so no earlier file is loaded.
+            if _STORE is None:
+                _STORE = _file_history_store()
             if _STORE is not None:
                 workspace = _history_workspace()
                 _SESSION_ID = _STORE.latest_session(workspace) or _STORE.new_session(
@@ -1983,7 +1999,7 @@ def handle_slash_command(
             resumed = load_history()
         except BaseException:
             vars(backends).update(before)
-            manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID = origin
+            manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID, _STORE = origin
             chatgpt._PINNED.clear()
             chatgpt._PINNED.update(pins)
             raise
@@ -2764,8 +2780,16 @@ def _history_command(cmd: str, messages: list[dict[str, Any]]) -> None:
             ui.print_system(f"No session #{arg} for this workspace.")
             return
         save_history(messages)
+        previous = _SESSION_ID
         _SESSION_ID = int(arg)
-        messages[:] = load_history()
+        try:
+            # Read first: if this fails, the open conversation must still be
+            # saved under its own number, never over the one it tried to open.
+            resumed = load_history()
+        except BaseException:
+            _SESSION_ID = previous
+            raise
+        messages[:] = resumed
         chats = sum(1 for m in messages if m.get("role") == "user")
         ui.print_system(f"Resumed session #{_SESSION_ID} ({chats} chats)")
     else:

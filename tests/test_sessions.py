@@ -56,6 +56,19 @@ class TestProjectHistory(unittest.TestCase):
             app.handle_slash_command(command, messages, None)
         return out.getvalue()
 
+    def workspace(self, store: sessions.FileStore) -> str:
+        """Return the current workspace key, as the loop computes it for files."""
+        with mock.patch.object(app, "_STORE", store):
+            return app._history_workspace()
+
+    def clear_sessions(self, *stores: sessions.FileStore, ws: str = "") -> None:
+        """Remove a workspace's session files and what the stores remember of them."""
+        for store in stores:
+            store._seen.clear()
+            for path in store.directory(ws or self.workspace(store)).glob("*.json"):
+                if path.stem.isdigit():
+                    path.unlink()
+
     def talk(self, project: str, first: str, second: str) -> None:
         """Hold two conversations in a project and leave."""
         messages = self.start(project)
@@ -97,7 +110,8 @@ class TestProjectHistory(unittest.TestCase):
         assert isinstance(store, sessions.FileStore)
         directory = store.directory(app._history_workspace())
         self.assertEqual(
-            sorted(p.name for p in directory.iterdir()), ["1.json", "workspace.json"]
+            sorted(p.name for p in directory.iterdir()),
+            [".lock", "1.json", "workspace.json"],
         )
         # A restart continues the latest conversation that holds a message.
         messages = self.start("one")
@@ -190,14 +204,144 @@ class TestProjectHistory(unittest.TestCase):
         self.run_command("/sessions", messages)
         self.assertFalse((self.config / "sessions").exists())
 
+    def test_two_wrencodes_starting_together_get_their_own_sessions(self):
+        os.environ["WRENCODE_WORKSPACE"] = str(self.root / "one")
+        first, second = sessions.FileStore(), sessions.FileStore()
+        app._STORE = first
+        ws = self.workspace(first)
+        a = first.new_session(ws, "b", "m")
+        b = second.new_session(ws, "b", "m")
+        self.assertEqual((a, b), (1, 1))  # neither has written yet
+        for one, other in ((first, second), (second, first)):
+            with self.subTest(first_to_save=one is first):
+                self.clear_sessions(first, second, ws=ws)
+                one.new_session(ws, "b", "m")
+                other.new_session(ws, "b", "m")
+                kept = one.save(1, [said("from one")], ws)
+                moved = other.save(1, [said("from other")], ws)
+                self.assertEqual((kept, moved), (1, 2))
+                self.assertEqual(one.load(1, ws), [said("from one")])
+                self.assertEqual(one.load(2, ws), [said("from other")])
+                # Each keeps writing to its own session afterwards.
+                self.assertEqual(one.save(1, [said("from one"), said("more")], ws), 1)
+                self.assertEqual(other.save(2, [said("from other"), said("x")], ws), 2)
+
+    def test_two_wrencodes_resuming_one_session_do_not_overwrite_it(self):
+        os.environ["WRENCODE_WORKSPACE"] = str(self.root / "one")
+        app._STORE = seed = sessions.FileStore()
+        ws = self.workspace(seed)
+        for first_saver in (0, 1):
+            with self.subTest(first_saver=first_saver):
+                self.clear_sessions(seed, ws=ws)
+                seed.save(seed.new_session(ws, "b", "m"), [said("shared start")], ws)
+                pair = [sessions.FileStore(), sessions.FileStore()]
+                for store in pair:  # both resume the latest session
+                    self.assertEqual(store.load(1, ws), [said("shared start")])
+                early, late = pair[first_saver], pair[1 - first_saver]
+                mine = [said("shared start"), said("early writer")]
+                theirs = [said("shared start"), said("late writer")]
+                self.assertEqual(early.save(1, mine, ws), 1)
+                self.assertEqual(late.save(1, theirs, ws), 2)  # stale: kept apart
+                self.assertEqual(seed.load(1, ws), mine)
+                self.assertEqual(seed.load(2, ws), theirs)
+                # Saving an untouched, empty view on quit never replaces either.
+                third = sessions.FileStore()
+                third.load(1, ws)
+                early.save(1, [*mine, said("again")], ws)
+                self.assertEqual(third.save(1, [], ws), 1)
+                self.assertEqual(seed.load(1, ws), [*mine, said("again")])
+
+    def test_the_loop_follows_a_session_moved_by_a_conflict(self):
+        messages = self.start("one")
+        messages.append(said("mine"))
+        other = sessions.FileStore()
+        other.save(
+            other.new_session(app._history_workspace(), "b", "m"),
+            [said("theirs")],
+            app._history_workspace(),
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            app.save_history(messages)
+        self.assertEqual(app._SESSION_ID, 2)
+        self.assertIn("saved as session #2; both are kept", out.getvalue())
+        messages.append(said("more"))
+        app.save_history(messages)
+        self.assertEqual(self.start("one"), [said("mine"), said("more")])
+        listing = self.run_command("/sessions", [])
+        self.assertIn("theirs", listing)
+
+    def test_failed_resume_leaves_the_open_session_in_place(self):
+        self.talk("one", "first conversation", "second conversation")
+        messages = self.start("one")
+        self.assertEqual(app._SESSION_ID, 2)
+        with (
+            mock.patch.object(app, "load_history", side_effect=OSError("disk")),
+            self.assertRaises(OSError),
+        ):
+            self.run_command("/resume 1", messages)
+        self.assertEqual(app._SESSION_ID, 2)
+        messages.append(said("still the second"))
+        app.save_history(messages)
+        store = app._STORE
+        assert isinstance(store, sessions.FileStore)
+        ws = app._history_workspace()
+        self.assertEqual(store.load(1, ws), [said("first conversation")])
+        self.assertEqual(len(store.load(2, ws)), 2)
+
+    def test_folder_named_like_a_connection_suffix_stays_separate(self):
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+        messages = self.start("one")
+        with mock.patch.object(backends, "load_model", return_value=None):
+            self.run_command("/connection mini", messages)
+        messages.append(said("named connection in one"))
+        app.save_history(messages)
+        sibling = "one#connection=" + manager.history_key()
+        (self.root / sibling).mkdir()
+        manager.ACTIVE = ""
+        backends.BACKEND = "ollama"
+        self.assertEqual(self.start(sibling), [])
+        self.assertNotIn("named connection", self.run_command("/sessions", []))
+        self.assertIn("No matches", self.run_command("/search named", []))
+
+    def test_connection_switch_from_a_named_history_file_loads_no_earlier_file(self):
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+        os.environ["WRENCODE_HISTORY_FILE"] = str(self.root / "mine.json")
+        manager.ACTIVE = "mini"  # where the earlier version kept this connection
+        earlier = app.history_file_path()
+        earlier.parent.mkdir(parents=True)
+        earlier.write_text(json.dumps([said("earlier connection file")]))
+        manager.ACTIVE = ""
+        messages = self.start("one")
+        self.assertIsNone(app._STORE)
+        messages.append(said("single file"))
+        with mock.patch.object(backends, "load_model", return_value=None):
+            self.run_command("/connection mini", messages)
+            self.assertEqual(messages, [])  # as launching with -c mini does
+            self.assertIsInstance(app._STORE, sessions.FileStore)
+            manager.ACTIVE = "mini"
+            self.assertEqual(self.start("one"), [])
+            # A switch that fails goes back to the single file, store included.
+            manager.ACTIVE = ""
+            messages = self.start("one")
+            with (
+                mock.patch.object(app, "load_history", side_effect=ValueError("no")),
+                self.assertRaises(ValueError),
+            ):
+                self.run_command("/connection mini", messages)
+            self.assertIsNone(app._STORE)
+            self.assertIsNone(app._SESSION_ID)
+        self.assertEqual(messages, [said("single file")])
+
     def test_session_files_are_private_and_name_their_workspace(self):
         self.talk("one", "a", "b")
         store = app._STORE
         assert isinstance(store, sessions.FileStore)
         directory = store.directory(app._history_workspace())
         self.assertEqual(
-            json.loads((directory / "workspace.json").read_text())["workspace"],
-            str(self.root / "one"),
+            json.loads((directory / "workspace.json").read_text()),
+            {"folder": str(self.root / "one"), "connection": ""},
         )
         if os.name != "nt":
             self.assertEqual(directory.stat().st_mode & 0o077, 0)
