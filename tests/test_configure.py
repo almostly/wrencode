@@ -217,6 +217,30 @@ class TestModelPicker(unittest.TestCase):
             idx = ui.pick_from_list("Pick", ["a", "b", "c"], labels=["A", "B", "C"])
         self.assertEqual(idx, 1)
 
+    def test_switch_model_rejected_by_profile_is_not_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"model": {"name": "pinned"}}))
+            saved = {"backend": "ollama", "model": "pinned"}
+            (root / "config.json").write_text(json.dumps(saved))
+            env = {k: v for k, v in os.environ.items() if k != "MODEL"}
+            env["WRENCODE_PROFILE"] = str(profile)
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.multiple(
+                    backends,
+                    **{k: v for k, v in vars(backends).items() if k.isupper()},
+                ),
+                mock.patch.object(configure.manager, "ACTIVE", ""),
+            ):
+                backends.CONFIG_FILE = root / "config.json"
+                backends.apply_backend("ollama", model="pinned")
+                with self.assertRaises(ValueError):
+                    configure.switch_model_runtime("other")
+                self.assertEqual(backends.MODEL, "pinned")
+                self.assertEqual(json.loads(backends.CONFIG_FILE.read_text()), saved)
+
     def test_switch_model_direct_id(self):
         backends.apply_backend("anthropic", model="claude-haiku-4-5-20251001")
         self._orig = os.environ.pop("ANTHROPIC_API_KEY", None)

@@ -798,11 +798,13 @@ def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
         TIMELINE.model(started, **call)
         return
     if BACKEND == "bedrock":
+        counted = ("inputTokens", "outputTokens")
         uncached = int(u.get("inputTokens") or 0)
         cache_read = int(u.get("cacheReadInputTokens") or 0)
         cache_write = int(u.get("cacheWriteInputTokens") or 0)
         out = int(u.get("outputTokens") or 0)
-    elif BACKEND in ANTHROPIC_FORMAT_BACKENDS:
+    elif BACKEND in ANTHROPIC_FORMAT_BACKENDS or BACKEND == "local":
+        counted = ("input_tokens", "output_tokens")
         uncached = int(u.get("input_tokens") or 0)  # excludes the cached tokens
         cache_read = int(u.get("cache_read_input_tokens") or 0)
         cache_write = int(u.get("cache_creation_input_tokens") or 0)
@@ -814,6 +816,7 @@ def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
             else 0
         )
     else:  # OpenAI chat format: prompt_tokens includes the cached ones
+        counted = ("prompt_tokens", "completion_tokens")
         details = u.get("prompt_tokens_details") or {}
         cache_read = (
             int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
@@ -825,6 +828,10 @@ def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
     cost = call_cost(price_for(request_model), uncached, cache_read, cache_write, out)
     if cost is not None and searches:
         cost += searches * WEB_SEARCH_USD
+    if any(type(u.get(key)) is not int or u[key] < 0 for key in counted):
+        # A usage block without both token counts cannot be priced: reading the
+        # gap as zero would let a cost limit pass spending it never saw.
+        cost = None
     seconds = time.monotonic() - started if started else 0.0
     TIMELINE.model(
         started,
@@ -1769,6 +1776,7 @@ def get_response(
             },
             _anthropic_headers(),
         )
+        _record_usage(data)
         text = "".join(
             b["text"] for b in data.get("content", []) if b.get("type") == "text"
         )
@@ -1904,6 +1912,7 @@ def complete(
             _anthropic_headers(),
         )
         if BACKEND == "local":  # a proxied local model: plain text, maybe tool tags
+            _record_usage(data)
             text = "".join(
                 b["text"] for b in data.get("content", []) if b.get("type") == "text"
             )

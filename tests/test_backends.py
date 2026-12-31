@@ -602,6 +602,23 @@ class TestUsage(unittest.TestCase):
         self.assertEqual(backends.USAGE.turn_calls, 1)
         self.assertEqual(backends.USAGE.prompt, 17)
 
+    def test_usage_without_both_token_counts_is_unpriced(self):
+        whole = {"input_tokens": 10, "output_tokens": 5}
+        with (
+            mock.patch.object(backends, "BACKEND", "anthropic"),
+            mock.patch.dict(os.environ, {"WRENCODE_PRICE": "1,2"}),
+        ):
+            backends._record_usage({"usage": whole})
+            self.assertEqual(backends.USAGE.unpriced_calls, 0)
+            for partial in (
+                {"total_tokens": 5000},
+                {"output_tokens": 5},
+                {"input_tokens": "10", "output_tokens": 5},
+            ):
+                before = backends.USAGE.unpriced_calls
+                backends._record_usage({"usage": partial})
+                self.assertEqual(backends.USAGE.unpriced_calls, before + 1)
+
     def test_usage_line_reads_well(self):
         with (
             mock.patch.object(backends, "BACKEND", "anthropic"),

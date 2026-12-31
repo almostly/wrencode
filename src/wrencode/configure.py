@@ -441,13 +441,19 @@ def persist_backend_choice(cfg: dict[str, str]) -> None:
     # Drop empty workspace id so a blank configure answer clears a prior value.
     if "anthropic_workspace_id" in cfg and not cfg["anthropic_workspace_id"]:
         merged.pop("anthropic_workspace_id", None)
+    # Apply first: a choice the profile rejects is neither kept nor saved.
+    before = {k: v for k, v in vars(backends).items() if k.isupper()}
+    try:
+        backends.apply_backend(
+            merged["backend"],
+            merged.get("model", ""),
+            merged.get("api_key", ""),
+            anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
+        )
+    except BaseException:
+        vars(backends).update(before)
+        raise
     backends.save_config(merged)
-    backends.apply_backend(
-        merged["backend"],
-        merged.get("model", ""),
-        merged.get("api_key", ""),
-        anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
-    )
 
 
 def verify_api_key() -> tuple[str, str]:
