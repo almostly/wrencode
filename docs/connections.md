@@ -83,10 +83,17 @@ wrencode login chatgpt --account team
 
 `auth reset` needs a terminal and asks you to type the account name. It removes
 that account's registration, so the next sign-in is not checked against the
-earlier account or storage choice. A session that can still be read is signed
-out and revoked first. One that cannot be read is removed without revocation;
-disconnect Wrencode in ChatGPT settings to end that grant. Other accounts and
-the keyring entry are left alone.
+earlier account or storage choice. Other accounts and the keyring entry are
+left alone.
+
+Revocation is best effort, and the command says which case applied. A session
+that can still be read is revoked first; if the provider cannot be reached, or
+the record cannot be read at all, the grant may still be live, so disconnect
+Wrencode in ChatGPT settings to end it.
+
+The account starts a new conversation history after a reset, so a different
+ChatGPT account signed in under the same name never receives the earlier
+conversation. The earlier history file stays under `~/.wrencode/history`.
 
 ## Claude Code and Claude subscriptions
 

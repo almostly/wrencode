@@ -238,8 +238,8 @@ def _browser(client: str, host: str) -> tuple[dict[str, Any], str, str]:
 
 
 @contextmanager
-def _locked(account: str) -> Generator[tuple[Path, str, dict[str, Any]], None, None]:
-    """Serialize rotating grants across local threads and processes."""
+def _held(account: str) -> Generator[tuple[Path, str], None, None]:
+    """Hold one account's lock; anything raised here is setup, not the record."""
     from .. import backends
 
     try:
@@ -259,6 +259,13 @@ def _locked(account: str) -> Generator[tuple[Path, str, dict[str, Any]], None, N
         if not isinstance(host, str) or not host:
             raise ValueError("Invalid ChatGPT host registration")
     with FileLock(str(path.with_suffix(".lock")), timeout=10):
+        yield path, host
+
+
+@contextmanager
+def _locked(account: str) -> Generator[tuple[Path, str, dict[str, Any]], None, None]:
+    """Serialize rotating grants across local threads and processes."""
+    with _held(account) as (path, host):
         try:
             record = storage.load(path, host)
         except ValueError as err:
@@ -338,61 +345,85 @@ def _clear(path: Path, record: dict[str, Any]) -> None:
     )
 
 
+def _revoke(record: dict[str, Any]) -> str:
+    """Ask the provider to end the renewable grant: confirmed, unconfirmed or none."""
+    if not record.get("refresh_token"):
+        return "none"
+    for attempt in range(3):
+        try:
+            _request(
+                _endpoint("revocation_endpoint"),
+                {
+                    "token": record["refresh_token"],
+                    "token_type_hint": "refresh_token",
+                    "client_id": record["client_id"],
+                },
+            )
+            return "confirmed"
+        except (OSError, ValueError):
+            if attempt < 2:
+                time.sleep(2**attempt)
+    return "unconfirmed"
+
+
 def logout(account: str = "default") -> None:
     """End the renewable grant and clear local tokens even when revocation fails."""
     with _locked(account) as (path, _, record):
         if record.get("refresh_token"):
             try:
-                for attempt in range(3):
-                    try:
-                        _request(
-                            _endpoint("revocation_endpoint"),
-                            {
-                                "token": record["refresh_token"],
-                                "token_type_hint": "refresh_token",
-                                "client_id": record["client_id"],
-                            },
-                        )
-                        break
-                    except (OSError, ValueError):
-                        if attempt == 2:
-                            print(
-                                "Remote revocation unconfirmed. Disconnect Wrencode in ChatGPT settings.",
-                                file=sys.stderr,
-                            )
-                        else:
-                            time.sleep(2**attempt)
+                if _revoke(record) == "unconfirmed":
+                    print(
+                        "Remote revocation unconfirmed. Disconnect Wrencode in ChatGPT settings.",
+                        file=sys.stderr,
+                    )
             finally:
                 _clear(path, record)
     print(f"Signed out locally ({account}).")
 
 
-def reset(account: str = "default") -> bool:
-    """Remove one account's registration so the next sign-in starts over.
+def epoch(account: str) -> str:
+    """Name the registration an account's saved conversations belong to.
 
-    This is the deliberate way past a record that can no longer be read. It
-    drops the account and storage binding that login otherwise enforces, so
-    the caller confirms with the person first. A readable session is signed
-    out and its grant revoked before the record goes. Returns whether that
-    was possible; an unreadable record's grant cannot be revoked from here.
+    Empty until the account is first reset. Reset replaces it, so a later
+    sign-in under the same name starts with no earlier conversation.
     """
     from .. import backends
 
     try:
-        from filelock import FileLock
-    except ImportError:
-        raise ValueError(INSTALL) from None
-    path = backends.CONFIG_DIR / "auth" / (storage.name(account) + ".json")
-    if not path.exists():
-        raise ValueError(f"No ChatGPT registration is stored for {account}")
-    try:
-        logout(account)
-        revoked = True
-    except ValueError:
-        revoked = False
-    with FileLock(str(path.with_suffix(".lock")), timeout=10):
-        path.unlink(missing_ok=True)
-    return revoked
+        path = backends.CONFIG_DIR / "auth" / (storage.name(account) + ".epoch")
+        return str(storage.read(path).get("id", ""))
+    except (OSError, ValueError):
+        # Never fall back to the shared history when the marker is damaged.
+        return "unreadable"
+
+
+def reset(account: str = "default") -> str:
+    """Remove one account's registration so the next sign-in starts over.
+
+    This is the deliberate way past a record that can no longer be read. It
+    drops the account and storage binding that login otherwise enforces, so
+    the caller confirms with the person first. The account lock is held from
+    the first look at the record until it is gone, so a sign-in cannot land in
+    between. Returns what happened to the grant: "confirmed" when the provider
+    accepted the revocation, "unconfirmed" when it could not be reached,
+    "none" when the account was already signed out, and "unreadable" when the
+    record could not be opened and so nothing could be revoked from here.
+    Setup problems raise and leave the record alone.
+    """
+    with _held(account) as (path, host):
+        if not path.exists():
+            raise ValueError(f"No ChatGPT registration is stored for {account}")
+        try:
+            record = storage.load(path, host)
+        except ValueError:
+            outcome = "unreadable"
+        else:
+            outcome = _revoke(record)
+        # New conversations first: if removal fails, the old identity only
+        # loses its history view, and a new one never inherits it.
+        storage.write(path.with_suffix(".epoch"), {"id": uuid.uuid4().hex})
+        path.unlink()
+    return outcome
 
 
 def access(account: str, rejected: str = "") -> str:

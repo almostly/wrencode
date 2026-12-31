@@ -174,22 +174,30 @@ def command(args: list[str]) -> None:
             return
         if opts.provider != "chatgpt":
             raise ValueError("Use: wrencode auth reset chatgpt [--account NAME]")
-        account = storage.name(opts.account or "default")
+        account = storage.name("default" if opts.account is None else opts.account)
         if not sys.stdin.isatty():
             raise ValueError("Resetting a registration requires a terminal")
         print(
             f"This removes the stored ChatGPT registration for {account}. The next "
-            "sign-in is not checked against the earlier account or storage choice."
+            "sign-in is not checked against the earlier account or storage choice.\n"
+            "Saved conversations stay on disk but are no longer loaded for this "
+            "account. Revoking the session is best effort: you may still need to "
+            "disconnect Wrencode in ChatGPT settings."
         )
         if input(f"Type {account} to confirm: ").strip() != account:
             raise ValueError("Reset cancelled")
-        revoked = chatgpt.reset(account)
+        outcome = chatgpt.reset(account)
         print(f"Removed the ChatGPT registration for {account}.")
-        if not revoked:
-            print(
-                "The stored session could not be read, so its grant was not revoked. "
-                "Disconnect Wrencode in ChatGPT settings to end it."
-            )
+        print(
+            {
+                "confirmed": "The stored session was revoked.",
+                "none": "The account was already signed out, so there was no session to revoke.",
+                "unconfirmed": "Revoking the stored session could not be confirmed. "
+                "Disconnect Wrencode in ChatGPT settings to end it.",
+                "unreadable": "The stored session could not be read, so its grant was not "
+                "revoked. Disconnect Wrencode in ChatGPT settings to end it.",
+            }[outcome]
+        )
         print(f"Run wrencode login chatgpt --account {account} to register again.")
     elif action in {"login", "logout"}:
         parser.add_argument("provider", choices=SHORTCUTS)
@@ -326,5 +334,12 @@ def history_key() -> str:
 
     if not ACTIVE and backends.BACKEND != "chatgpt":
         return ""
-    fields = (ACTIVE or "chatgpt", backends.BACKEND, chatgpt.ACCOUNT, backends.API_BASE)
+    fields: tuple[str, ...] = (
+        ACTIVE or "chatgpt",
+        backends.BACKEND,
+        chatgpt.ACCOUNT,
+        backends.API_BASE,
+    )
+    if backends.BACKEND == "chatgpt" and (mark := chatgpt.epoch(chatgpt.ACCOUNT)):
+        fields += (mark,)
     return hashlib.sha256(repr(fields).encode()).hexdigest()[:32]
