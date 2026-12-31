@@ -117,6 +117,42 @@ class TestCliRuntime(unittest.TestCase):
         self.assertEqual((code, result["stop_reason"]), (1, "max_cost"))
         self.assertIn("usage", result["error"])
 
+    def proxy(self, usages, **options):
+        """Run against the local proxy's wire format, one usage block per reply."""
+        texts = [self.read, "done"]
+        sent = []
+
+        def post(url, payload, headers):
+            sent.append(payload)
+            reply = {"content": [{"type": "text", "text": texts[len(sent) - 1]}]}
+            if (usage := usages[len(sent) - 1]) is not None:
+                reply["usage"] = usage
+            return reply
+
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"WRENCODE_PRICE": "1,2"}),
+            mock.patch.object(backends, "_http_post", post),
+            mock.patch.object(backends, "USAGE", backends.Usage()),
+            mock.patch.object(app, "run_tool", return_value="contents"),
+            redirect_stdout(out),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = app.run_headless("do it", "json", extensions=False, **options)
+        (result,) = [json.loads(line) for line in out.getvalue().splitlines()]
+        return code, result["stop_reason"], len(sent)
+
+    def test_cost_limit_counts_local_proxy_usage(self):
+        whole = {"input_tokens": 10, "output_tokens": 5}
+        self.assertEqual(self.proxy([whole, whole], max_cost=1), (0, "done", 2))
+
+    def test_cost_limit_stops_on_incomplete_usage(self):
+        whole = {"input_tokens": 10, "output_tokens": 5}
+        for partial in ({"total_tokens": 5000}, {"output_tokens": 5}, None):
+            self.assertEqual(
+                self.proxy([partial, whole], max_cost=1), (1, "max_cost", 1)
+            )
+
     def test_cost_limit_allows_retry_after_size_rejection(self):
         attempts = []
 
