@@ -14,7 +14,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-from wrencode import app, backends, history, sessions
+from wrencode import app, backends, history, sessions, ui
 from wrencode.auth import manager
 
 
@@ -41,6 +41,7 @@ class TestProjectHistory(unittest.TestCase):
             mock.patch.multiple(manager, ACTIVE="", PENDING=""),
             mock.patch.multiple(app, _STORE=None, _SESSION_ID=None),
             mock.patch.object(app, "_WORKSPACE", None, create=True),
+            mock.patch.object(ui, "SESSION_AUTO_APPROVE", False),
             mock.patch.object(history, "open_store", return_value=None),
         ):
             patch.start()
@@ -657,7 +658,45 @@ class TestProjectHistory(unittest.TestCase):
                     mixed.append(str(path))
         return mixed
 
-    def interrupted_at_every_step(self, prepare, command, expected, groups=()):
+    def saved_sessions(self) -> dict[tuple[str, str], list[str]]:
+        """Return each session file's messages, in order, by workspace and number."""
+        return {
+            (path.parent.name, path.stem): [
+                m["content"] for m in json.loads(path.read_text())
+            ]
+            for path in (self.config / "sessions").glob("*/*.json")
+            if path.stem.isdigit()
+        }
+
+    def assert_only_appended(self, before, extra, where):
+        """Check, session by session, that one new message is all that changed.
+
+        Every file from before is as it was, or has the new message at its end.
+        A file that is new holds a conversation that existed, from its start and
+        in order, or one of `extra`, with or without the new message. The new
+        message was saved exactly once.
+        """
+        after = self.saved_sessions()
+        known = [*before.values(), *extra, []]
+        endings = 0
+        for key, texts in after.items():
+            typed = texts[-1:] == ["typed after"]
+            endings += typed
+            rest = texts[:-1] if typed else texts
+            self.assertNotIn("typed after", rest, where)
+            if key in before:
+                self.assertEqual(rest, before[key], f"{key} {where}")
+            else:
+                self.assertTrue(
+                    any(rest == old[: len(rest)] for old in known),
+                    f"new session {key} holds {texts} {where}",
+                )
+        self.assertEqual(set(before) - set(after), set(), where)
+        self.assertEqual(endings, 1, where)
+
+    def interrupted_at_every_step(
+        self, prepare, command, expected, groups=(), extra=()
+    ):
         """Deliver Ctrl-C at each line a transition executes, one run per line.
 
         After each run the loop's own Ctrl-C handler saves, the user types one
@@ -673,7 +712,10 @@ class TestProjectHistory(unittest.TestCase):
             app._STORE = app._SESSION_ID = app._WORKSPACE = None
             self.forget_sessions()
             messages = prepare()
-            seen = 0
+            before = self.saved_sessions()
+            opened = (app._STORE, app._SESSION_ID, app._WORKSPACE, manager.ACTIVE)
+            ui.SESSION_AUTO_APPROVE = True  # the user chose "allow all" here
+            seen = delivered = 0
 
             def tracer(frame, event, arg):
                 nonlocal seen
@@ -694,14 +736,20 @@ class TestProjectHistory(unittest.TestCase):
                 ):
                     app.handle_slash_command(command, messages, None)
             except KeyboardInterrupt:
-                pass
+                delivered += 1
             finally:
                 sys.settrace(None)
             self.assertIs(signal.getsignal(signal.SIGINT), handler)
+            # On this path, which has no other failure, no Ctrl-C is swallowed.
+            self.assertEqual(delivered, 1 if stop_at else 0, f"at line {stop_at}")
+            now = (app._STORE, app._SESSION_ID, app._WORKSPACE, manager.ACTIVE)
+            if now != opened:  # another conversation: the approval ended
+                self.assertFalse(ui.SESSION_AUTO_APPROVE, f"at line {stop_at}")
             with redirect_stdout(io.StringIO()):
                 app.save_history(messages)  # the loop's Ctrl-C handler
                 messages.append(said("typed after"))
                 app.save_history(messages)
+            self.assert_only_appended(before, extra, f"at line {stop_at}")
             missing = (expected | {"typed after"}) - self.everything_saved()
             self.assertFalse(
                 missing, f"lost {missing} when interrupted at line {stop_at}"
@@ -762,6 +810,7 @@ class TestProjectHistory(unittest.TestCase):
             "/resume legacy",
             {"first conversation", "second conversation"},
             ({"first conversation"}, {"second conversation"}, {"legacy"}),
+            extra=(["legacy"],),
         )
         self.assertEqual(
             json.loads((self.config / "history.json").read_text()), [said("legacy")]
@@ -803,6 +852,81 @@ class TestProjectHistory(unittest.TestCase):
             "/connection other",
             {"for mini", "for other", "added elsewhere"},
             ({"for mini"}, {"for other", "added elsewhere"}),
+        )
+
+    def test_approval_and_model_do_not_outlive_an_interrupted_connection_switch(self):
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+            manager.command(["connect", "other", "--backend", "ollama"])
+        os.environ["WRENCODE_WORKSPACE"] = str(self.root / "one")
+        rebase = getattr(sessions.FileStore, "rebase", None)
+        adopt = sessions.FileStore.adopt
+        armed, turns, loads = [], [], []
+
+        def load():
+            loads.append(1)
+            return ("model", len(loads))  # 1 at start, then one per switch
+
+        def interrupting(real):
+            def method(self, *args, **kwargs):
+                result = real(self, *args, **kwargs)
+                if armed:  # Ctrl-C as the target's baseline is recorded
+                    armed.clear()
+                    signal.raise_signal(signal.SIGINT)
+                return result
+
+            return method
+
+        def typed(_hint):
+            line = script.pop(0)
+            if line == "/connection other":  # typed on mini, with "allow all" on
+                ui.SESSION_AUTO_APPROVE = True
+                armed.append(True)
+            return line
+
+        def turn(messages, system_prompt, mlx_state, **_):
+            turns.append(
+                (manager.ACTIVE, ui.SESSION_AUTO_APPROVE, system_prompt, mlx_state)
+            )
+            messages.append({"role": "assistant", "content": "done"})
+
+        script = ["/connection mini", "on mini", "/connection other", "on other", "/q"]
+        patches = [
+            mock.patch.object(sys, "argv", ["wrencode"]),
+            mock.patch.object(app.configure, "resolve_configuration"),
+            mock.patch.object(app, "_setup_memory"),
+            mock.patch.object(app, "_setup_permissions"),
+            mock.patch.object(app, "_setup_mcp"),
+            mock.patch.object(app, "SHOW_USAGE", False),
+            mock.patch.object(backends, "load_model", load),
+            mock.patch.object(
+                app, "build_system_prompt", side_effect=lambda: f"for {manager.ACTIVE}"
+            ),
+            mock.patch.object(app, "run_agent_turn", turn),
+            mock.patch.object(ui, "read_user_input", typed),
+            mock.patch.object(sessions.FileStore, "adopt", interrupting(adopt)),
+        ]
+        if rebase is not None:
+            patches.append(
+                mock.patch.object(sessions.FileStore, "rebase", interrupting(rebase))
+            )
+        with redirect_stdout(io.StringIO()) as out:
+            try:
+                for patch in patches:
+                    patch.start()
+                app.main()
+            finally:
+                for patch in patches:
+                    patch.stop()
+        self.assertEqual(script, [], out.getvalue())
+        self.assertEqual(armed, [])  # the interrupt was raised
+        self.assertIn("(use /q to quit)", out.getvalue())  # and reached the loop
+        self.assertEqual(
+            turns,
+            [
+                ("mini", False, "for mini", ("model", 2)),
+                ("other", False, "for other", ("model", 3)),
+            ],
         )
 
     def test_interrupt_at_every_step_of_startup(self):

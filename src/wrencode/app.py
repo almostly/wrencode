@@ -180,6 +180,10 @@ MAX_AGENTS_MD_CHARS = 32_000
 # subagents run in threads: depth, tag ("1", "2", "1.2"...), the batch's cancel
 # event, and last_action (the tool call shown, repeated when approval is needed).
 _MLX_STATE: tuple[Any, Any] | None = None
+# Set when a connection switch replaced the model state above. The loop then
+# takes it and rebuilds its prompt before the next input, however the command
+# that switched came back: an interrupt can cut its return short.
+_MODEL_SWITCHED = False
 # Set by run_headless(--json-schema): the final answer must come through the
 # `respond` tool and match this JSON Schema. _STRUCTURED_RESULT holds it once accepted.
 RESPOND_TOOL = "respond"
@@ -1433,6 +1437,7 @@ def _switch(
     messages: list[dict[str, Any]],
     stage: Callable[[], _View],
     undo: Callable[[], None] | None = None,
+    also: Callable[[], None] | None = None,
 ) -> None:
     """Change the open conversation to what `stage` prepares, or change nothing.
 
@@ -1441,8 +1446,11 @@ def _switch(
     without touching what is open, and may be interrupted or fail. The live
     messages, the session, store and workspace they are saved under, and what
     the store knows of that session then change together, with interrupts held
-    back. `undo` puts back anything else `stage` had to change on its way, when
-    the switch does not complete; it must be safe to run twice.
+    back. "Allow all" ends in that same step: an approval given in one
+    conversation never reaches another, and stays as it was if nothing changed.
+    `also` runs in that step too, for whatever else belongs to the target.
+    `undo` puts back anything `stage` had to change on its way, when the switch
+    does not complete; it must be safe to run twice.
     """
     global _STORE, _SESSION_ID, _WORKSPACE
     transition = _Transition()
@@ -1462,6 +1470,9 @@ def _switch(
                     view.workspace,
                 )
                 messages[:] = view.messages
+                ui.SESSION_AUTO_APPROVE = False
+                if also is not None:
+                    also()
                 transition.committed = True
             except BaseException:
                 transition.hold()
@@ -1532,12 +1543,13 @@ def _legacy_history() -> pathlib.Path | None:
 
 
 def load_history() -> list[dict[str, Any]]:
-    """Read the open conversation again, repaired, and take it as the baseline."""
+    """Read the open conversation as saved, repaired, changing nothing.
+
+    Not a way to open a conversation: that is `_switch`.
+    """
     workspace = _history_workspace() if _STORE is not None else None
-    messages, revision = _read_view(_STORE, workspace, _SESSION_ID)
+    messages, _ = _read_view(_STORE, workspace, _SESSION_ID)
     backends.repair_history(messages)
-    if isinstance(_STORE, sessions.FileStore) and _SESSION_ID is not None:
-        _STORE.adopt(_SESSION_ID, workspace or "", messages, revision)
     return messages
 
 
@@ -2109,7 +2121,6 @@ def handle_slash_command(
         save_history(messages)
         return "quit", configure._MLX_UNCHANGED
     if cmd == "/clear":
-        ui.SESSION_AUTO_APPROVE = False  # "allow all" ends with the conversation
         if _STORE is not None:  # the old session stays in the store; start a new one
             if _in_files():  # Postgres saved it turn by turn already
                 save_history(messages)
@@ -2122,6 +2133,7 @@ def handle_slash_command(
                 "/sessions lists them."
             )
         else:
+            ui.SESSION_AUTO_APPROVE = False  # "allow all" ends with the conversation
             messages.clear()
             save_history(messages)
             ui.print_system("Cleared")
@@ -2201,11 +2213,15 @@ def handle_slash_command(
             store = _STORE if _STORE is not None else _file_history_store()
             return _stage_view(store, _workspace_for(store) if store else None)
 
-        # Never carry one connection's messages to another provider.
-        _switch(messages, stage, undo)
+        def arrive() -> None:
+            """Take up the target's model with its conversation."""
+            global _MLX_STATE, _MODEL_SWITCHED
+            _MLX_STATE, _MODEL_SWITCHED = loaded[-1], True
+            backends.USAGE = backends.Usage()
+
+        # Never carry one connection's messages, or approvals, to another provider.
+        _switch(messages, stage, undo, arrive)
         state = loaded[-1]
-        ui.SESSION_AUTO_APPROVE = False
-        backends.USAGE = backends.Usage()
         try:
             close_agent_sdk_session()
         except Exception as err:  # the switch is done; cleanup is not part of it
@@ -3082,7 +3098,7 @@ def print_help() -> None:
 
 def main() -> None:
     """Entry point — initialize the agent and run the interactive loop."""
-    global _MLX_STATE, _STORE, _SESSION_ID, _WORKSPACE
+    global _MLX_STATE, _MODEL_SWITCHED, _STORE, _SESSION_ID, _WORKSPACE
     args = sys.argv[1:]
     try:
         args = manager.process(args)
@@ -3253,8 +3269,13 @@ def main() -> None:
         )
         return backends.send_estimate(len(text), context)
 
+    _MODEL_SWITCHED = False
     while True:
         try:
+            if _MODEL_SWITCHED:  # by /connection, even one interrupted at its end
+                _MODEL_SWITCHED = False
+                mlx_state = _MLX_STATE
+                system_prompt = build_system_prompt()
             user_input = ui.read_user_input(typing_hint)
             if not user_input:
                 continue
