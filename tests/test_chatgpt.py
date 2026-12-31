@@ -138,6 +138,37 @@ class TestConnections(Isolated):
         self.assertEqual((manager.ACTIVE, backends.BACKEND), ("mini", "ollama"))
         self.assertTrue(messages)
 
+    def test_slash_switch_keeps_everything_when_it_cannot_finish(self):
+        with redirect_stdout(io.StringIO()):
+            manager.command(["connect", "mini", "--backend", "ollama"])
+            manager.command(["connect", "other", "--backend", "ollama"])
+        kept = {"role": "user", "content": "for mini"}
+        messages = []
+        with (
+            patch.object(backends, "load_model", return_value=None),
+            redirect_stdout(io.StringIO()),
+        ):
+            app.handle_slash_command("/connection mini", messages, None)
+        messages.append(kept)
+        backends.USAGE.session_calls = 3
+        for failure in (
+            patch.object(app, "load_history", side_effect=ValueError("unreadable")),
+            patch.object(backends, "load_model", side_effect=SystemExit(1)),
+        ):
+            with (
+                patch.object(backends, "load_model", return_value=None),
+                failure,
+                self.assertRaises(ValueError),
+            ):
+                app.handle_slash_command("/connection other", messages, None)
+            self.assertEqual((manager.ACTIVE, backends.BACKEND), ("mini", "ollama"))
+            self.assertEqual(messages, [kept])
+            self.assertEqual(backends.USAGE.session_calls, 3)
+            self.assertEqual(
+                app.history_file_path(),
+                self.root / "history" / (manager.history_key() + ".json"),
+            )
+
     def test_slash_switch_resumes_each_connection_history(self):
         with redirect_stdout(io.StringIO()):
             manager.command(["connect", "mini", "--backend", "ollama"])

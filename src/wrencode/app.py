@@ -1904,20 +1904,33 @@ def handle_slash_command(
             ui.print_system(f"Back in Wrencode (Claude Code exited with status {code})")
             return "handled", configure._MLX_UNCHANGED
         save_history(messages)
-        state = manager.select(alias, load=True)
+        # A switch either completes or leaves this connection as it was: the
+        # target's history is read before anything of the current one is dropped.
+        before = {k: v for k, v in vars(backends).items() if k.isupper()}
+        origin = (manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID)
+        try:
+            try:
+                state = manager.select(alias, load=True)
+            except SystemExit:
+                # The loader has already said why; a failed switch must not quit.
+                raise ValueError(f"Could not load the model for {alias}") from None
+            # Resume what this connection last saved, as launching with -c NAME
+            # does. Starting empty would overwrite a file history at the next save.
+            if _STORE is not None:
+                workspace = _history_workspace()
+                _SESSION_ID = _STORE.latest_session(workspace) or _STORE.new_session(
+                    workspace, backends.BACKEND, backends.MODEL
+                )
+            resumed = load_history()
+        except BaseException:
+            vars(backends).update(before)
+            manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID = origin
+            raise
         close_agent_sdk_session()
         ui.SESSION_AUTO_APPROVE = False
         # Never carry one connection's messages to another provider.
-        messages.clear()
+        messages[:] = resumed
         backends.USAGE = backends.Usage()
-        # Resume what this connection last saved, as launching with -c NAME does.
-        # Starting empty would overwrite a file history at the next save.
-        if _STORE is not None:
-            workspace = _history_workspace()
-            _SESSION_ID = _STORE.latest_session(workspace) or _STORE.new_session(
-                workspace, backends.BACKEND, backends.MODEL
-            )
-        messages[:] = load_history()
         ui.print_system(
             f"Using {alias} ({backends.MODEL}), "
             + (

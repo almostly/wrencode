@@ -132,8 +132,9 @@ class TestCliRuntime(unittest.TestCase):
             mock.patch.dict(os.environ, {"WRENCODE_PRICE": "1,2"}),
             mock.patch.object(app, "auto_compact"),
         ):
-            code, (result,) = self.execute(reply, max_cost=1, max_turns=3)
+            code, (result,) = self.execute(reply, max_cost=1, max_turns=1)
         self.assertEqual((code, result["stop_reason"], self.calls), (0, "done", 2))
+        self.assertEqual(result["num_turns"], 1)  # the refused round is not a turn
 
     def test_cost_limit_blocks_retry_after_unconfirmed_size_failure(self):
         def reply(*args, **kwargs):

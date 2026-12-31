@@ -92,7 +92,10 @@ def run_agent_turn(
                 if backends.RUN is not None and _SIZE_REJECTION.match(str(err)):
                     backends.RUN.rejected(backends.USAGE)
                 app.auto_compact(messages, mlx_state)
+                # The refused round is not a turn, here or in the run's count.
                 iters -= 1
+                if backends.RUN is not None and not ui._subagent_depth():
+                    backends.RUN.turns -= 1
                 continue
             except BaseException:  # Escape: what the worker still streams is dropped
                 if printer is not None:
