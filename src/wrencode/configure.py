@@ -1487,11 +1487,7 @@ _SAVED_STATE = (
 
 
 def _saved_state(folder: pathlib.Path) -> list[str]:
-    """Describe what is in the settings folder, one line for each kind of thing.
-
-    A link is removed and what it points to is kept, so links are listed as
-    links and never as the thing they lead to.
-    """
+    """Describe what is in the settings folder, one line for each kind of thing."""
     entries = list(folder.iterdir())
     links = sorted(entry.name for entry in entries if entry.is_symlink())
     present = {entry.name for entry in entries} - set(links)
@@ -1500,10 +1496,7 @@ def _saved_state(folder: pathlib.Path) -> list[str]:
     if others := len(present - known):
         lines.append(f"everything else kept there ({others} more)")
     if links:
-        lines.append(
-            f"links to files kept elsewhere: {', '.join(links)} "
-            "(only the links are removed, not what they point to)"
-        )
+        lines.append(f"links: {ui.visible(', '.join(links))}")
     return lines
 
 
@@ -1519,28 +1512,50 @@ def _same_folder(folder: pathlib.Path, seen: tuple[int, int]) -> bool:
         return False
 
 
-def _discard_typed_ahead() -> None:
-    """Drop what was typed before a question that must be answered on sight."""
+def _typed_delete() -> bool:
+    """Ask for the word delete on a line of its own; anything else is a no.
+
+    One ordinary line, so that nothing is interpreted on the way: a line with
+    any other character in it, Escape included, keeps everything. What was
+    typed before the question is dropped first where the terminal allows it.
+    """
     try:
         import termios
 
         termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
     except (ImportError, OSError, ValueError):
         pass
+    sys.stdout.write("Type delete to delete all of this, or press Enter to keep it: ")
+    sys.stdout.flush()
+    try:
+        line = sys.stdin.readline()
+    except KeyboardInterrupt:
+        line = ""
+    if not line.endswith("\n"):
+        print()
+    return line.strip().lower() == "delete"
 
 
 def uninstall() -> None:
     """Delete saved state, after asking, and print how to remove the program.
 
-    Nothing is deleted without a plain yes given after the question is shown,
-    nothing when there is no terminal to ask in, and nothing if the folder is
-    no longer the one that was listed.
+    Nothing is deleted unless the word delete is typed at the question,
+    nothing when there is no terminal to ask in, nothing when the settings
+    folder is a link, and nothing if it is no longer the folder that was listed.
     """
-    if not backends.CONFIG_DIR.exists():
-        ui.print_system(f"No saved config at {backends.CONFIG_DIR}")
+    link = backends.CONFIG_DIR
+    if link.is_symlink():
+        print(
+            f"{YELLOW}Nothing was deleted: {link} is a link to "
+            f"{ui.visible(os.path.realpath(link))}. Remove the link or what "
+            f"it points to yourself.{RESET}"
+        )
+        raise SystemExit(1)
+    if not link.exists():
+        ui.print_system(f"No saved config at {link}")
     else:
         # The folder is resolved once; that one is listed, checked and deleted.
-        folder = pathlib.Path(os.path.realpath(backends.CONFIG_DIR))
+        folder = pathlib.Path(os.path.realpath(link))
         try:
             found = os.stat(folder)
             kinds = _saved_state(folder)
@@ -1559,26 +1574,22 @@ def uninstall() -> None:
                 "Run it again in a terminal."
             )
             raise SystemExit(1)
-        _discard_typed_ahead()
-        answer = ui.ask_line("Delete all of this? y/n [n] ", cancel=True)
-        if (answer or "").strip().lower() not in ("y", "yes"):
+        if not _typed_delete():
             ui.print_system("Nothing was deleted.")
         elif not _same_folder(folder, (found.st_dev, found.st_ino)):
             print(
-                f"{YELLOW}Nothing was deleted: {backends.CONFIG_DIR} no longer "
-                f"leads to the folder that was listed.{RESET}"
+                f"{YELLOW}Nothing was deleted: {link} no longer leads to the "
+                f"folder that was listed.{RESET}"
             )
             raise SystemExit(1)
         else:
             try:
                 shutil.rmtree(folder)
-                if backends.CONFIG_DIR.is_symlink():
-                    backends.CONFIG_DIR.unlink()  # the link that led there
             except OSError as err:
                 print(
                     f"{YELLOW}The deletion did not finish: "
-                    f"{err.strerror or err}. Some files are already gone; "
-                    f"what is left is in {folder}.{RESET}"
+                    f"{err.strerror or err}. Some files may already be gone; "
+                    f"look in {folder}.{RESET}"
                 )
                 raise SystemExit(1) from None
             ui.print_system(f"✓ Removed saved config {folder}")
