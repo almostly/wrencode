@@ -1031,6 +1031,61 @@ def verify_api_key() -> tuple[str, str]:
         return ("unknown", str(err))
 
 
+def check_credit() -> tuple[str, str]:
+    """Ask the provider, where that costs nothing, whether the account has credit.
+
+    Returns (state, detail): "ok" with what is left, "none" when nothing is
+    left, or "unchecked" with the reason. No model is called and nothing is
+    spent: only the providers' own balance pages are read. A key being
+    accepted says nothing about credit, so this is reported beside it.
+    """
+
+    def read(url: str, method: str = "GET", **extra: str) -> Any:
+        """Read one of the provider's account pages as JSON."""
+        headers = {**backends._openai_headers(), **extra}
+        req = urllib.request.Request(url, headers=headers, method=method)
+        with open_url(req, timeout=10) as resp:
+            return json.load(resp)
+
+    try:
+        if backends.BACKEND == "openrouter":
+            key = read("https://openrouter.ai/api/v1/key").get("data") or {}
+            left = key.get("limit_remaining")
+            if isinstance(left, (int, float)) and left <= 0:
+                return ("none", "this key's own spending limit is used up")
+            account = read("https://openrouter.ai/api/v1/credits").get("data") or {}
+            remaining = sum(
+                float(account.get(bought) or 0) - float(account.get(used) or 0)
+                for bought, used in (
+                    ("total_credits", "total_usage"),
+                    ("grant_credits", "grant_usage"),
+                )
+            )
+            if remaining <= 0:
+                return ("none", "only free models will answer")
+            if isinstance(left, (int, float)):
+                remaining = min(remaining, left)  # the key's limit comes first
+            return ("ok", f"${remaining:.2f} left")
+        if backends.BACKEND == "nanogpt":
+            balance = read(
+                "https://nano-gpt.com/api/check-balance",
+                "POST",
+                **{"x-api-key": backends.API_KEY},
+            )
+            usd = float(balance.get("usd_balance") or 0)
+            nano = float(balance.get("nano_balance") or 0)
+            if usd <= 0 and nano <= 0:
+                return ("none", "the balance is empty")
+            return ("ok", f"${usd:.2f} left" + (f", {nano:g} Nano" if nano else ""))
+    except urllib.error.HTTPError as err:
+        if err.code in (401, 403):
+            return ("unchecked", "this key may not read the account's balance")
+        return ("unchecked", f"the provider answered HTTP {err.code}")
+    except Exception as err:  # advisory, like the key check
+        return ("unchecked", ui.visible(str(err))[:120] or "no answer")
+    return ("unchecked", "the provider offers no free way to check it")
+
+
 def pick_model_interactive(backend: str) -> str | None:
     """Arrow-key model picker for a backend; returns model id or None.
 

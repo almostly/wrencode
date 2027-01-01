@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import itertools
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
@@ -229,6 +231,92 @@ class TestFirstRunCli(unittest.TestCase):
                 self.assertIn("No backend configured.", err)
                 self.assertIn(commands._backend_next_step(), err)
                 self.assertEqual(err.count("Next step:"), 1)
+
+    def doctor_credit(self, backend, model, pages):
+        """Run doctor with an accepted key and the provider's account pages stubbed."""
+        asked = []
+
+        def open_url(request, timeout=0):
+            """Answer an account page; anything else would be a paid or real call."""
+            asked.append((request.get_method(), request.full_url))
+            answer = pages[request.full_url]
+            if isinstance(answer, Exception):
+                raise answer
+            return contextlib.nullcontext(io.BytesIO(json.dumps(answer).encode()))
+
+        key_env = backends.BACKEND_SPECS[backend]["key_env"]
+        with (
+            mock.patch.dict(
+                os.environ, {"BACKEND": backend, "MODEL": model, key_env: "sk-fake"}
+            ),
+            mock.patch.object(configure, "verify_api_key", return_value=("ok", "")),
+            mock.patch.object(configure, "open_url", open_url),
+            mock.patch.object(
+                commands.subprocess, "run", side_effect=FileNotFoundError
+            ),
+        ):
+            code, out, err = self.execute(["doctor"])
+        backends.BACKEND = ""
+        self.assertEqual(err, "")
+        self.assertNotIn("sk-fake", out)
+        self.assertIn("Credential probe  ok", out)
+        return code, out, asked
+
+    def test_doctor_reports_credit_where_the_provider_tells_it_for_free(self) -> None:
+        """An accepted key on an account with nothing to spend is not called ok."""
+        key = "https://openrouter.ai/api/v1/key"
+        credits = "https://openrouter.ai/api/v1/credits"
+        forbidden = urllib.error.HTTPError(credits, 403, "Forbidden", {}, None)
+
+        def account(bought, used, limit=None, **grants):
+            """Build OpenRouter's two account pages."""
+            return {
+                key: {"data": {"limit_remaining": limit, "is_free_tier": False}},
+                credits: {
+                    "data": {"total_credits": bought, "total_usage": used, **grants}
+                },
+            }
+
+        for pages, model, code, line in (
+            (account(10, 2.5), "a/b", 0, "Credit  $7.50 left"),
+            (account(10, 2.5, limit=1), "a/b", 0, "Credit  $1.00 left"),
+            (account(10, 10), "a/b", 1, "Credit  none left: only free models"),
+            (account(0, 0), "a/b:free", 0, "Credit  none left: only free models"),
+            (account(0, 0, grant_credits=5, grant_usage=1), "a/b", 0, "Credit  $4.00"),
+            (account(10, 2, limit=0), "a/b", 1, "Credit  none left: this key's own"),
+            (
+                {**account(1, 0), credits: forbidden},
+                "a/b",
+                0,
+                "Credit  not checked (this key may not",
+            ),
+            ({key: OSError("timed out")}, "a/b", 0, "Credit  not checked (timed out)"),
+        ):
+            with self.subTest(line=line, model=model):
+                got, out, asked = self.doctor_credit("openrouter", model, pages)
+                self.assertIn(line, out)
+                self.assertEqual(got, code)
+                self.assertTrue(all(method == "GET" for method, _ in asked))
+        balance = "https://nano-gpt.com/api/check-balance"
+        for answer, code, line in (
+            ({"usd_balance": "12.5", "nano_balance": "0"}, 0, "Credit  $12.50 left"),
+            ({"usd_balance": "0", "nano_balance": "0.00"}, 1, "Credit  none left"),
+        ):
+            with self.subTest(line=line):
+                got, out, asked = self.doctor_credit("nanogpt", "m", {balance: answer})
+                self.assertIn(line, out)
+                self.assertEqual((got, asked), (code, [("POST", balance)]))
+
+    def test_doctor_says_when_credit_was_not_checked(self) -> None:
+        """Providers with no free balance page get a plain statement, and no request."""
+        for backend in ("anthropic", "openai"):
+            with self.subTest(backend=backend):
+                code, out, asked = self.doctor_credit(backend, "m", {})
+                self.assertEqual((code, asked), (0, []))
+                self.assertIn(
+                    "Credit  not checked (the provider offers no free way to check it)",
+                    out,
+                )
 
     def test_configured_doctor_keeps_provider_checks(self) -> None:
         """Environment and saved backends retain the existing credential probe."""
