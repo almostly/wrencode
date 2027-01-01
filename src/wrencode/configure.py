@@ -1075,14 +1075,18 @@ def switch_model_runtime(model_id: str = "") -> Any:
         backends.PROFILE.validate(
             backends.BACKEND, model, backends.BACKEND in backends.NATIVE_TOOL_BACKENDS
         )
+    if manager.ACTIVE or backends.BACKEND == "chatgpt":
+        # A connection or a plan: MODEL in the shell does not apply to it and
+        # nothing in the file is about it, so there is nothing to lock or write.
+        backends.MODEL = model
+        ui.print_system(f"✓ Model → {backends.MODEL} (this session)")
+        return try_reload_model()
     if os.environ.get("MODEL"):
         print(f"{YELLOW}MODEL env var overrides saved choice.{RESET}")
     else:
         backends.MODEL = model
     why = ""
-    if manager.ACTIVE or backends.BACKEND == "chatgpt":
-        why = " "  # a connection or a plan: nothing in the file is about it
-    elif os.environ.get("BACKEND"):
+    if os.environ.get("BACKEND"):
         why = "BACKEND is set, so the saved default was left as it is."
 
     def change(saved: dict[str, str]) -> dict[str, str] | None:
@@ -1099,8 +1103,7 @@ def switch_model_runtime(model_id: str = "") -> Any:
         ui.print_system(f"✓ Model → {backends.MODEL}")
         return try_reload_model()
     ui.print_system(f"✓ Model → {backends.MODEL} (this session)")
-    if why != " ":
-        ui.print_system(why or NOT_THIS_SESSIONS)
+    ui.print_system(why or NOT_THIS_SESSIONS)
     return try_reload_model()
 
 

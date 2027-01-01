@@ -275,11 +275,12 @@ def _chatgpt() -> bool:
             print(f"{RED}Sign-in did not complete: {ui.visible(str(err))}{RESET}")
             return False
     try:
-        configure.persist_backend_choice({"backend": "chatgpt", "model": ""})
+        written = configure.persist_backend_choice({"backend": "chatgpt", "model": ""})
     except ValueError as err:
         print(f"{RED}{ui.visible(str(err))}{RESET}")
         return False
-    ui.print_system(f"✓ Saved to {backends.CONFIG_FILE}: ChatGPT plan")
+    if written:  # otherwise it has said that this is for the session only
+        ui.print_system(f"✓ Saved to {backends.CONFIG_FILE}: ChatGPT plan")
     return True
 
 

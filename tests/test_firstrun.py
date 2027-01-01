@@ -1294,6 +1294,74 @@ class FirstRun(unittest.TestCase):
             self.assertNotIn(key, shown)
             self.assertNotIn(key[-3:], shown)
 
+    def test_model_on_a_connection_or_chatgpt_ignores_model_in_the_shell(self):
+        saved = {"backend": "openai", "model": "gpt-x", "api_key": "sk-saved-A"}
+        backends.save_config(saved)
+        self.restart()
+        before = backends.CONFIG_FILE.read_bytes()
+        os.environ["MODEL"] = "shell-default"
+        for where, active, backend in (
+            ("a named connection", "work", "openai"),
+            ("ChatGPT", None, "chatgpt"),
+        ):
+            with (
+                self.subTest(where=where),
+                mock.patch.object(manager, "ACTIVE", active),
+                mock.patch.object(backends, "BACKEND", backend),
+                mock.patch.object(backends, "MODEL", "connection-model"),
+                mock.patch.object(
+                    backends, "update_config", side_effect=AssertionError("lock")
+                ),
+            ):
+                out = self.model("requested")
+                self.assertEqual(backends.MODEL, "requested")  # the live model
+                self.assertIn("✓ Model → requested (this session)", out)
+                self.assertNotIn("shell-default", out)
+                self.assertNotIn("MODEL env var", out)
+            self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+
+    def test_a_failed_save_is_not_called_saved(self):
+        from wrencode import app
+
+        (self.config / "auth").mkdir(parents=True, exist_ok=True)
+        (self.config / "auth" / "default.json").write_text("{}")
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            out = self.menu("chatgpt")
+            with redirect_stdout(io.StringIO()) as theme:
+                app.handle_slash_command("/theme light", [], None)
+        self.addCleanup(ui.apply_theme, "")
+        self.assertEqual(backends.BACKEND, "chatgpt")  # in use all the same
+        self.assertIn("The choice is in use for this session only.", out)
+        self.assertNotIn("Saved to", out)
+        said = strip_ansi(theme.getvalue())
+        self.assertIn("Could not save the theme: disk full", said)
+        self.assertIn("this session only; not saved", said)
+        self.assertNotIn("saved by /theme", said)
+        self.assertEqual(self.saved(), {})
+
+    def test_an_interrupt_as_the_temp_file_is_created_leaves_none_behind(self):
+        real = os.open
+
+        def interrupted(path, *how, **more):
+            """Create the file, then be interrupted before the caller hears of it."""
+            handle = real(path, *how, **more)
+            if str(path).endswith(".tmp"):
+                os.close(handle)
+                raise KeyboardInterrupt
+            return handle
+
+        backends.save_config({"backend": "ollama", "model": "phi"})
+        before = backends.CONFIG_FILE.read_bytes()
+        with (
+            mock.patch("os.open", interrupted),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            backends.update_config(lambda saved: {**saved, "theme": "dark"})
+        self.assertEqual(list(self.config.glob("*.tmp")), [])
+        self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+        backends.update_config(lambda saved: {**saved, "theme": "dark"})  # lock is free
+        self.assertEqual(self.saved()["theme"], "dark")
+
     def test_the_same_provider_keeps_its_key_and_workspace(self):
         backends.save_config(
             {

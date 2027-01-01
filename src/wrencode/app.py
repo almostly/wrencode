@@ -2794,6 +2794,10 @@ def _theme_command(cmd: str) -> None:
             backends.update_config(change)
         except OSError as err:
             ui.print_system(f"Could not save the theme: {err}")
+            ui.print_system(
+                f"Baseline {ui.THEME or 'dark'} (this session only; not saved)."
+            )
+            return
     how = {
         "env": "from WRENCODE_THEME",
         "saved": "saved by /theme",
