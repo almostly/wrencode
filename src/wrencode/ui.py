@@ -15,9 +15,10 @@ import select
 import sys
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, overload
 
 from . import permissions
 
@@ -782,8 +783,11 @@ def _redraw_input_line(
     sys.stdout.flush()
 
 
-def _read_tty_key(fd: int) -> str:
+def _read_tty_key(fd: int, unknown: str = "esc") -> str:
     """Read a printable character, named editing key or bracketed paste.
+
+    A complete key sequence with no name here (Page Up, F5, a focus report)
+    is returned as `unknown`.
 
     Read one key: printable text, or a name for the editing keys (up, down, left, right,
     home, end, delete, backspace, enter, alt_enter, esc, ctrl_*), or 'paste:' followed
@@ -798,8 +802,10 @@ def _read_tty_key(fd: int) -> str:
         seq = os.read(fd, 1)
         if seq in (b"\r", b"\n"):
             return "alt_enter"
+        if not seq:
+            return "esc"  # the input ended after it
         if seq not in (b"[", b"O"):
-            return "esc"
+            return unknown  # Alt and a letter
         if not select.select([fd], [], [], 0.02)[0]:
             return "esc"
         code = os.read(fd, 1)
@@ -812,7 +818,7 @@ def _read_tty_key(fd: int) -> str:
             return "paste:" + _read_paste(fd)
         if code not in _CSI_KEYS and b";" in code:  # a modifier: 1;5C is Ctrl+Right
             code = code.split(b";")[-1][-1:]
-        return _CSI_KEYS.get(code, "esc")
+        return _CSI_KEYS.get(code, unknown)
     if ch in "\r\n":
         return "enter"
     if ch in ("\x7f", "\x08"):
@@ -1124,27 +1130,65 @@ def loader_paused() -> Generator[None]:
             handle.resume()
 
 
+@overload
 def ask_line(prompt: str) -> str:
-    """Read one short answer at a plain prompt (y/n questions at startup)."""
+    """Without `cancel` the answer is always text."""
+
+
+@overload
+def ask_line(prompt: str, *, cancel: Literal[False]) -> str:
+    """Without `cancel` the answer is always text."""
+
+
+@overload
+def ask_line(prompt: str, *, cancel: Literal[True]) -> str | None:
+    """With `cancel`, None means Escape."""
+
+
+def ask_line(prompt: str, *, cancel: bool = False) -> str | None:
+    """Read one short answer at a plain prompt (y/n questions at startup).
+
+    With `cancel`, Escape returns None where the terminal can be read key by
+    key; without it there is no Escape and the answer is always text.
+    """
+    shown = f"{BRIGHT_CYAN}❯{RESET} {prompt}" if colors_enabled() else f"❯ {prompt}"
     with loader_paused():
         try:
-            return input(
-                f"{BRIGHT_CYAN}❯{RESET} {prompt}" if colors_enabled() else f"❯ {prompt}"
-            )
+            if cancel:
+                try:
+                    return _read_keys(shown, echo=True)
+                except _NoTerminal:
+                    pass
+                except KeyboardInterrupt:
+                    return ""  # the line was already ended
+            return input(shown)
         except (EOFError, KeyboardInterrupt):
             print()
             return ""
 
 
-def ask_secret(prompt: str) -> str | None:
-    """Read a key without showing it. None means Escape: go back.
+def _columns(text: str) -> int:
+    """Count the screen columns text takes: two for wide characters, none for marks."""
+    return sum(
+        0
+        if unicodedata.combining(c)
+        else 2
+        if unicodedata.east_asian_width(c) in "WF"
+        else 1
+        for c in text
+    )
+
+
+class _NoTerminal(Exception):
+    """The terminal cannot be read key by key here."""
+
+
+def _read_keys(prompt: str, echo: bool) -> str | None:
+    """Read one line key by key; None means Escape. Raises _NoTerminal.
 
     Enter ends it, Backspace and Ctrl+U edit, Ctrl+C interrupts as anywhere
-    else. Where the terminal cannot be read key by key (no terminal, Windows),
-    this is getpass, and only Enter on an empty line goes back.
+    else. With `echo` the text is shown as it is typed.
     """
-    import getpass
-
     try:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise OSError
@@ -1154,14 +1198,24 @@ def ask_secret(prompt: str) -> str | None:
         fd = sys.stdin.fileno()
         old = termios.tcgetattr(fd)
     except (ImportError, OSError, ValueError):
-        return getpass.getpass(prompt).strip()
+        raise _NoTerminal from None
+
+    def show(text: str) -> None:
+        """Write to the screen at once, when the line is being echoed."""
+        if echo:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+
     sys.stdout.write(prompt)
     sys.stdout.flush()
     typed = ""
     try:
-        tty.setcbreak(fd)
+        # TCSADRAIN, not the default flush: what was typed before the prompt
+        # appeared is still the answer, as it is at a plain input().
+        tty.setcbreak(fd, termios.TCSADRAIN)
         while True:
-            key = _read_tty_key(fd)
+            # A key with no meaning here is ignored, not taken for Escape.
+            key = _read_tty_key(fd, unknown="other")
             if key == "enter":
                 return typed.strip()
             if key in ("esc", "ctrl_d", ""):
@@ -1169,16 +1223,53 @@ def ask_secret(prompt: str) -> str | None:
             if key == "ctrl_c":
                 raise KeyboardInterrupt
             if key == "backspace":
-                typed = typed[:-1]
+                kept = typed[:-1]
             elif key == "ctrl_u":
-                typed = ""
+                kept = ""
+            elif key == "ctrl_w":
+                kept = typed.rstrip()
+                kept = kept[: kept.rfind(" ") + 1]
+            else:
+                kept = None
+            if kept is not None:
+                show("\b \b" * (_columns(typed) - _columns(kept)))
+                typed = kept
             elif key.startswith("paste:"):
-                typed += key[6:]
+                added = "".join(c for c in key[6:] if c.isprintable())
+                show(added)
+                typed += added
             elif len(key) == 1 and key.isprintable():
+                show(key)
                 typed += key
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         print()
+
+
+def ask_secret(prompt: str) -> str | None:
+    """Read a key without showing it. None means Escape: go back.
+
+    Where the terminal cannot be read key by key (no terminal, Windows), this
+    is getpass, and only Enter on an empty line goes back.
+    """
+    import getpass
+
+    try:
+        return _read_keys(prompt, echo=False)
+    except _NoTerminal:
+        return getpass.getpass(prompt).strip()
+
+
+def ask_text(prompt: str) -> str | None:
+    """Read a short answer that is shown as typed. None means Escape: go back.
+
+    Where the terminal cannot be read key by key this is input(), and there
+    is no Escape: what Enter on an empty line means is up to the caller.
+    """
+    try:
+        return _read_keys(prompt, echo=True)
+    except _NoTerminal:
+        return input(prompt).strip()
 
 
 def read_feedback_line() -> str:

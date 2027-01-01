@@ -164,7 +164,8 @@ def entries() -> list[Entry]:
 # -----------------------------------------------------------------------------------------------
 def _ask_host() -> str:
     """Ask for another Ollama address; "" for none, or one that is not usable."""
-    raw = ui.ask_line("Ollama address, or Enter to go back: ").strip()
+    raw = ui.ask_line("Ollama address, or Enter to go back: ", cancel=True)
+    raw = (raw or "").strip()  # Escape goes back as Enter does
     if not raw:
         return ""
     host = raw if "://" in raw else "http://" + raw
