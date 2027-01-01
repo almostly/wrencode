@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -26,6 +27,7 @@ ESC = None  # what the picker returns for Escape
 MISSING_PACKAGES = configure.missing_packages
 DISCOVER_OLLAMA = configure.discover_ollama_models
 VERIFY_API_KEY = configure.verify_api_key
+ROWS = 220  # rows in the table of key combinations
 MENU = ["ollama", "chatgpt", "claude", "key", "more"]
 
 
@@ -687,6 +689,176 @@ class FirstRun(unittest.TestCase):
         )
         self.assertEqual(self.saved(), {"backend": "openai", "model": "m"})
         self.assertEqual(backends.API_KEY, "sk-env-B")
+
+    # --- every combination of saved key, environment key, action and entry ------------
+
+    ENV, SAVED, NEW, BAD, LATER = (
+        "sk-env-B",
+        "sk-saved-A",
+        "sk-new-C",
+        "sk-bad-R",
+        "sk-later-X",
+    )
+
+    def expected(self, key, override, env, action, entry):
+        """Say what should happen: the rules of docs/cli.md, written out plainly.
+
+        Returns (keys typed, keys checked, key in the file, its override), or
+        None for the last two when the file and session must stay untouched.
+        """
+        if action == "/model":
+            return [], [], key, override  # not about the key: nothing changes
+        if action in ("another provider", "first run"):
+            key, override = "", False  # nothing saved counts for this provider
+        new = (self.NEW, bool(env))  # a typed key is saved, over the environment's
+        if entry == "Enter":
+            if env:
+                return [""], [env], "", False  # the environment's key, not saved
+            if key:
+                return [""], [key], key, override  # the saved key is kept
+            return [""], [], None, None  # no key at all
+        if entry == "typed":
+            return [self.NEW], [self.NEW], *new
+        if entry == "pasted env":
+            return [env], [env], "", False
+        if entry == "rejected, typed":
+            return [self.BAD, self.NEW], [self.BAD, self.NEW], *new
+        if entry == "rejected, pasted env":
+            return [self.BAD, env], [self.BAD, env], "", False
+        if entry == "rejected, given up":
+            return [self.BAD, ""], [self.BAD], None, None
+        return [self.NEW], [self.NEW], None, None  # declined: the check timed out
+
+    def act(self, action, typed, declined):
+        """Carry out one action against a fake provider; return the keys it checked."""
+        probed = []
+
+        def probe(request, timeout=0):
+            key = request.get_header("Authorization").removeprefix("Bearer ")
+            probed.append(key)
+            if declined:
+                raise TimeoutError("timed out")
+            if key == self.BAD:
+                raise urllib.error.HTTPError(
+                    request.full_url, 401, "no", {}, io.BytesIO()
+                )
+            return contextlib.nullcontext(io.BytesIO(b"{}"))
+
+        names = configure.available_backends()
+        with (
+            mock.patch("getpass.getpass", side_effect=[*typed, ""]),
+            mock.patch.object(configure, "verify_api_key", VERIFY_API_KEY),
+            mock.patch.object(configure, "open_url", probe),
+            mock.patch.object(ui, "ask_line", return_value="n"),
+            mock.patch.object(
+                configure, "pick_model_interactive", return_value="gpt-y"
+            ),
+            mock.patch.object(configure, "try_reload_model"),
+            redirect_stdout(io.StringIO()),
+        ):
+            if action == "/model":
+                configure.switch_model_runtime("gpt-y")
+            elif action == "first run":
+                try:
+                    with mock.patch.object(
+                        ui, "pick_from_list", side_effect=[MENU.index("key"), 1, None]
+                    ):
+                        firstrun.run()
+                except SystemExit:
+                    pass
+            else:  # /backend and /configure are one command
+                with mock.patch.object(
+                    ui, "pick_from_list", return_value=names.index("openai")
+                ):
+                    configure.switch_backend_runtime()
+        return probed
+
+    def test_every_combination_of_saved_key_environment_key_action_and_entry(self):
+        saved_states = [
+            ("", False),
+            ("same", False),
+            ("same", True),
+            (self.SAVED, False),
+            (self.SAVED, True),
+        ]
+        actions = ["/model", "/backend", "/configure", "another provider", "first run"]
+        entries = [
+            "Enter",
+            "typed",
+            "pasted env",
+            "rejected, typed",
+            "rejected, pasted env",
+            "rejected, given up",
+            "declined",
+        ]
+        rows = 0
+        for (state, override), env, action, entry in itertools.product(
+            saved_states, (None, "", self.ENV), actions, entries
+        ):
+            if state == "same" and not env:
+                continue  # no environment key to be the same as
+            key = env if state == "same" else state
+            if override and not key:
+                continue  # no key to override with
+            if "env" in entry and not env:
+                continue  # nothing to paste
+            if action == "/model" and (entry != "Enter" or not key):
+                continue  # /model asks nothing, and needs a working session
+            if action == "first run" and key:
+                continue  # a first run has no saved file
+            rows += 1
+            with self.subTest(
+                key=key, override=override, env=env, action=action, entry=entry
+            ):
+                provider = "anthropic" if action == "another provider" else "openai"
+                old = {"backend": provider, "model": "m-x"}
+                if key:
+                    old["api_key"] = key
+                if override:
+                    old["api_key_overrides_env"] = "1"
+                os.environ.pop("OPENAI_API_KEY", None)
+                if env is not None:
+                    os.environ["OPENAI_API_KEY"] = env
+                if action == "first run":
+                    backends.CONFIG_FILE.unlink(missing_ok=True)
+                    backends.BACKEND = backends.API_KEY = backends.MODEL = ""
+                else:
+                    backends.save_config(old)
+                    self.restart()
+                before = (backends.BACKEND, backends.API_KEY, self.saved())
+                typed, checked, file_key, file_override = self.expected(
+                    key, override, env, action, entry
+                )
+                self.assertEqual(self.act(action, typed, entry == "declined"), checked)
+                if file_key is None:  # rejected, declined or no key: all as it was
+                    self.assertEqual(
+                        (backends.BACKEND, backends.API_KEY, self.saved()), before
+                    )
+                    continue
+                now = self.saved()
+                self.assertEqual(now["backend"], "openai")
+                self.assertEqual(now.get("api_key", ""), file_key)
+                self.assertEqual(bool(now.get("api_key_overrides_env")), file_override)
+                if env and file_key != env:
+                    self.assertNotIn(env, backends.CONFIG_FILE.read_text())
+                # One rule reads the file: a saved key with the override, else the
+                # environment's key, else the saved key.
+                in_use = file_key if file_key and file_override else env or file_key
+                self.assertEqual(backends.API_KEY, in_use)  # the running session
+                if checked:
+                    self.assertEqual(checked[-1], in_use)  # and it is the one checked
+                self.restart()  # a fresh start, same environment
+                self.assertEqual(backends.API_KEY, in_use)
+                os.environ.pop("OPENAI_API_KEY", None)  # a start without the variable
+                self.restart()
+                self.assertEqual(backends.API_KEY, file_key)
+                os.environ["OPENAI_API_KEY"] = self.LATER  # and with another one
+                self.restart()
+                self.assertEqual(
+                    backends.API_KEY,
+                    file_key if file_key and file_override else self.LATER,
+                )
+        self.assertEqual(rows, ROWS)
 
     def test_the_same_provider_keeps_its_key_and_workspace(self):
         backends.save_config(

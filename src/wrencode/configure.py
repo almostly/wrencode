@@ -726,10 +726,12 @@ def _merged(cfg: dict[str, str], saved: dict[str, str]) -> dict[str, str]:
         if name in cfg and not cfg[name]:
             merged.pop(name, None)
     # Every write of the file passes here, so this holds whatever prompt or
-    # caller the key came from: the environment's key stays in the environment.
+    # caller a key came from: the environment's key stays in the environment.
+    # Only a key that is part of this choice is judged. A change that is not
+    # about the key, such as /model, leaves a saved key and its override alone.
     spec = backends.BACKEND_SPECS.get(merged.get("backend", ""), {})
     env_key = os.environ.get(spec.get("key_env", "") or "", "")
-    if env_key and merged.get("api_key") == env_key:
+    if env_key and cfg.get("api_key") == env_key:
         del merged["api_key"]
         merged.pop("api_key_overrides_env", None)
     return merged
