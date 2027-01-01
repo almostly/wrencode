@@ -380,6 +380,10 @@ delegates. Unknown pricing or an active fallback model fails setup. Missing
 usage blocks the next call, except after a prompt the provider rejects as too
 long with an HTTP 400, 413 or 422, which is compacted and retried once. The threshold covers model requests including
 compaction and delegates within the run. External tool charges are excluded.
+When no price is saved for an OpenRouter or NanoGPT model, as in a session set
+up from environment variables alone, the provider's price list is read once
+before the run; that request is free. If no price can be found the run does
+not start: the error names the model and the reason, and `WRENCODE_PRICE` sets one.
 
 The text summary goes to stderr. JSON adds a `summary` with elapsed seconds,
 top-level tool calls excluding `respond`, distinct successful write/edit targets

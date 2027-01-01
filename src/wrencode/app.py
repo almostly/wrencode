@@ -2743,14 +2743,11 @@ def run_headless(
                         "ChatGPT plan usage cannot be capped with --max-cost. Use --max-turns instead."
                     )
                 backends.HTTP_RETRIES = 0
-                if (
-                    not math.isfinite(max_cost)
-                    or max_cost <= 0
-                    or backends.price_for() is None
-                ):
-                    raise ValueError(
-                        "--max-cost requires a positive limit and known pricing (set WRENCODE_PRICE)"
-                    )
+                if not math.isfinite(max_cost) or max_cost <= 0:
+                    raise ValueError("--max-cost requires a positive limit")
+                if problem := configure.price_problem():
+                    # Never run without the limit that was asked for.
+                    raise ValueError(f"--max-cost requires known pricing: {problem}")
                 if (
                     backends.PROFILE.fallback_model
                     or backends.BACKEND in backends.LOCAL_ML_BACKENDS

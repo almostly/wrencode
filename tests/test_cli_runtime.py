@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -101,6 +102,70 @@ class TestCliRuntime(unittest.TestCase):
         result = events[-1]["result"]
         self.assertEqual((code, self.calls, result["stop_reason"]), (1, 2, "max_turns"))
         self.assertEqual(result["summary"]["verification_attempts"], 1)
+
+    def catalog(self, answer):
+        """Run with a spending limit on OpenRouter, set up from the environment alone."""
+        asked = []
+
+        def open_url(request, timeout=0):
+            """Stand in for the provider's model list; no network."""
+            asked.append((request.full_url, request.get_header("Authorization")))
+            if isinstance(answer, Exception):
+                raise answer
+            return contextlib.nullcontext(io.BytesIO(json.dumps(answer).encode()))
+
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        with (
+            mock.patch.multiple(
+                backends,
+                BACKEND="openrouter",
+                MODEL="acme/new-model",
+                API_KEY="sk-fake",
+                PRICES_FILE=pathlib.Path(home.name) / "prices.json",
+                _PRICES_FILE_CACHE=(-1.0, {}),
+            ),
+            mock.patch.object(configure, "open_url", open_url),
+        ):
+            code, events = self.execute(["done"], max_cost=1)
+            price = backends.price_for()
+        return code, events[-1], asked, price
+
+    def test_a_capped_run_finds_its_price_without_the_setup_menu(self):
+        listed = {
+            "data": [
+                {
+                    "id": "acme/new-model",
+                    "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+                }
+            ]
+        }
+        _, result, asked, price = self.catalog(listed)
+        self.assertEqual(self.calls, 1)  # the model was asked, with the limit in force
+        self.assertNotIn("pricing", result.get("error") or "")
+        self.assertEqual(
+            asked, [("https://openrouter.ai/api/v1/models", "Bearer sk-fake")]
+        )
+        self.assertEqual((price.input, price.output), (1.0, 2.0))
+
+    def test_a_capped_run_without_a_price_says_why_and_does_not_run(self):
+        for answer, why in (
+            (
+                {"data": [{"id": "other/model", "pricing": {"prompt": "1"}}]},
+                "has no price for",
+            ),
+            ({"data": []}, "has no price for"),
+            (OSError("no route to host"), "could not be read (no route to host)"),
+        ):
+            with self.subTest(why=why):
+                code, result, asked, price = self.catalog(answer)
+                self.assertEqual((code, self.calls, len(asked)), (1, 0, 1))
+                self.assertIsNone(price)
+                self.assertIn("--max-cost requires known pricing", result["error"])
+                self.assertIn(why, result["error"])
+                self.assertIn("openrouter/acme/new-model", result["error"])
+                self.assertIn('WRENCODE_PRICE="input,output"', result["error"])
+                self.assertNotIn("sk-fake", result["error"])
 
     def test_unpriced_run_fails_before_request(self):
         code, (result,) = self.execute([], max_cost=1)

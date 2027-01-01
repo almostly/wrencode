@@ -337,6 +337,47 @@ def _save_catalog_prices(backend: str, entries: list[Any]) -> int:
     return len(found)
 
 
+# Catalogs that list a price for each model, in OpenRouter's format.
+_PRICED_CATALOGS = {
+    "openrouter": "https://openrouter.ai/api/v1/models",
+    "nanogpt": "https://nano-gpt.com/api/v1/models",
+}
+
+
+def price_problem() -> str:
+    """Say why the session's model has no known price, or "" when it has one.
+
+    A run with a spending limit needs a price. One is normally saved when the
+    model list is fetched during setup, which a session started from
+    environment variables alone never did; so when none is known and the
+    provider lists prices, its list is asked once here. That request is free.
+    """
+    if backends.price_for() is not None:
+        return ""
+    backend, model = backends.BACKEND, backends.MODEL
+    name = f"{backend}/{model}"
+    fix = 'Set WRENCODE_PRICE="input,output" (USD per million tokens) to give one.'
+    url = _PRICED_CATALOGS.get(backend)
+    if url is None:
+        return f"no price is known for {name}. {fix}"
+    try:
+        req = urllib.request.Request(
+            url, headers={"Authorization": f"Bearer {_api_key_for_backend(backend)}"}
+        )
+        with open_url(req, timeout=15) as resp:
+            entries = json.load(resp).get("data", [])
+        _save_catalog_prices(backend, entries if isinstance(entries, list) else [])
+    except (OSError, ValueError, AttributeError) as err:
+        detail = err.reason if isinstance(err, urllib.error.URLError) else err
+        return (
+            f"no price is known for {name}, and the provider's price list "
+            f"could not be read ({ui.visible(str(detail))[:120]}). {fix}"
+        )
+    if backends.price_for() is not None:
+        return ""
+    return f"the provider's price list has no price for {name}. {fix}"
+
+
 def _api_key_for_backend(backend: str) -> str:
     """Resolve an API key for model fetches without requiring BACKEND == backend."""
     # The session's key first: it is the one that was chosen and checked.
