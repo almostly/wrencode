@@ -75,7 +75,7 @@ def settings(alias: str) -> dict[str, Any]:
         return {"backend": alias, "account": "default"}
     path = _path(alias)
     if not path.exists():
-        raise ValueError(f"Unknown connection {alias}")
+        raise ValueError("Unknown connection. Run `wrencode connections` to list them.")
     data = storage.read(path)
     _validate(data)
     return data

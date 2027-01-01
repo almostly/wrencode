@@ -530,9 +530,9 @@ def run_synthesize(
         raise SystemExit(f"synthesize: unknown mode '{mode}' (merge, diff, or log)")
     file_args = [p for p in paths if pathlib.Path(p).is_file()]
     dir_args = [p for p in paths if pathlib.Path(p).is_dir()]
-    for p in paths:
+    for position, p in enumerate(paths, 1):
         if p not in file_args and p not in dir_args:
-            print(f"{YELLOW}skip (not found): {p}{RESET}")
+            print(f"{YELLOW}skip path {position}: not found{RESET}")
 
     if file_args and not dir_args:
         selected = file_args  # user named specific files — honor them as-is

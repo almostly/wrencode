@@ -25,9 +25,9 @@ def read(path: Path) -> dict[str, Any]:
     except FileNotFoundError:
         return {}
     except ValueError:
-        raise ValueError(f"Invalid record in {path.name}") from None
+        raise ValueError("Invalid stored record") from None
     if not isinstance(data, dict) or not data:
-        raise ValueError(f"Invalid record in {path.name}")
+        raise ValueError("Invalid stored record")
     return data
 
 
@@ -90,7 +90,7 @@ def service_key(
         ) from None
     if not key:
         raise ValueError(
-            f"No stored API key. Run wrencode login {provider} --account {account}"
+            "No stored API key. Run `wrencode login PROVIDER --account NAME`."
         )
     return key
 

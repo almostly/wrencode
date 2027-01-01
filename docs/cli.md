@@ -67,10 +67,15 @@ selectors are removed before other values are bound, so `-p -c openai hi`
 means a prompt of `hi` on the `openai` connection. Account-management commands
 such as `login` do not accept a connection selector. `-o FILE` aliases
 synthesis's `--out FILE`, and `--auto-approve` aliases `--yes`.
-Synthesis also accepts `--out=FILE`; missing output values are errors.
-Recognised commands run regardless of where their valid options stand, for
-example `--yes doctor` and `--configure tools`. Headless options cannot be mixed
-with inspection or synthesis commands, and repeated commands are errors.
+Synthesis also accepts `--out=FILE`; missing or empty output values are errors.
+For output names starting with a dash, use `--out=-name` rather than a separate
+value. A lone `--out -` still writes to a file literally named `-`.
+Account commands (`login`, `logout`, `auth`, `connect`, `connections` and
+`disconnect`) must go first, before their options; each has its own `--help`.
+Inspection commands still accept valid options before the verb, for
+example `--yes doctor`, `--profile x doctor` and `--configure tools`. Headless
+options cannot be mixed with inspection or synthesis commands, and repeated
+commands are errors.
 `uninstall` aliases `--uninstall`. Either must be used alone: both remove the
 entire saved configuration directory, including conversations, without asking.
 Adding `--help` or `-h` shows help instead; any other accompanying argument
@@ -567,7 +572,7 @@ wrencode synthesize diff a.jsonl b.jsonl     # only where the chats diverge
 wrencode synthesize log --out DECISIONS.md   # a decision timeline, written to a file
 ```
 
-Three modes, chosen by the first word after `synthesize`:
+Three modes, chosen only by a word directly after `synthesize` (before options):
 
 - **merge** (default) — `Reinforced decisions` that two or more chats agree on,
   `Unique contributions`, `⚠ Conflicts` where chats contradict each other (a
@@ -577,6 +582,11 @@ Three modes, chosen by the first word after `synthesize`:
   like `git diff`.
 - **log** — one chronological timeline of decisions, oldest first, noting where
   a later chat supersedes an earlier one, and ending with the net state.
+
+`wrencode synthesize --all log` treats `log` as an input path, not a mode.
+Missing inputs are reported by position (for example, `skip path 1: not found`)
+without repeating the supplied path. File errors report the operating-system
+reason without filenames.
 
 Inputs can be files, directories (every `*.jsonl` inside, newest first), or
 nothing, which lists this project's Claude Code transcripts from

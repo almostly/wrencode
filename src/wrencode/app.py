@@ -2281,7 +2281,7 @@ _CLI_OPTIONS = (
     (("--backend",), ("connect",), "parsed"),
     (("--host",), ("connect",), "parsed"),
     (("--model",), ("connect",), "parsed"),
-    (("--out", "-o"), ("synthesize",), "raw"),
+    (("--out", "-o"), ("synthesize",), "value"),
     (("--all",), ("synthesize",), "flag"),
 )
 _CLI_COMMANDS = (
@@ -2321,10 +2321,17 @@ def _argument_error(argument: str, choices: tuple[str, ...], position: int) -> N
 
 def _dash_value_error(option: str) -> NoReturn:
     """Explain how to pass a value that starts with a dash."""
-    long = next(names[-1] for names, _, _ in _CLI_OPTIONS if option in names)
+    long = next(
+        name
+        for names, _, _ in _CLI_OPTIONS
+        if option in names
+        for name in names
+        if name.startswith("--")
+    )
+    value = "NAME" if long == "--out" else "VALUE"
     print(
         f"{option} needs a value; the following argument starts with a dash. "
-        f"Write {long}=VALUE for a value like that. See `wrencode --help`.",
+        f"Write {long}={value} for a value like that. See `wrencode --help`.",
         file=sys.stderr,
     )
     raise SystemExit(2)
@@ -2362,6 +2369,7 @@ class _CLIArgs(NamedTuple):
     connection: str
     remaining: list[str]
     account: argparse.Namespace | None
+    synth_mode: str
 
 
 def _cli_error(message: str) -> NoReturn:
@@ -2370,24 +2378,11 @@ def _cli_error(message: str) -> NoReturn:
     raise SystemExit(2)
 
 
-def _error_text(error: Exception, parsed: _CLIArgs) -> str:
-    """Keep an error's advice but hide values typed on the command line."""
-    known = {
-        *_CLI_COMMANDS,
-        *manager.SHORTCUTS,
-        *backends.BACKEND_SPECS,
-        *synthesize.SYNTH_MODES,
-        "metadata",
-        "content",
-    }
-    typed = {parsed.connection, *parsed.positionals}
-    typed.update(v for values in parsed.options.values() for v in values if v)
-    text = str(error)
-    for value in sorted(typed - known, key=len, reverse=True):
-        if len(value) >= 6:  # shorter words are not keys and would garble the text
-            for form in (value, repr(value)[1:-1]):
-                text = text.replace(form, "(hidden)")
-    return ui.visible(text)
+def _error_message(error: OSError | ValueError) -> str:
+    """Show OS reasons without filenames and preserve application validation advice."""
+    if isinstance(error, OSError):
+        return ui.visible(error.strerror or "Operating system error")
+    return ui.visible(str(error))
 
 
 def _validate_cli_args(args: list[str]) -> _CLIArgs:
@@ -2423,6 +2418,7 @@ def _validate_cli_args(args: list[str]) -> _CLIArgs:
         for name in names
     }
     command = "run"
+    synth_mode = "merge"
     options: dict[str, list[str | None]] = {}
     positional: list[tuple[int, str]] = []
     seen: list[tuple[int, str, str]] = []
@@ -2446,10 +2442,16 @@ def _validate_cli_args(args: list[str]) -> _CLIArgs:
             bound = value if equals else None
             if mode != "flag" and not equals:
                 following = indexed[i + 1][1] if i + 1 < len(indexed) else None
+                if (
+                    canonical == "--out"
+                    and following is not None
+                    and following.startswith("-")
+                    and following != "-"
+                ):
+                    _dash_value_error(lookup)
                 if following is not None and (
                     not following.startswith("-")
                     or following == "-"
-                    or (mode == "raw" and following.partition("=")[0] not in spellings)
                     or (
                         mode == "parsed" and re.fullmatch(r"-\d+|-?\d*\.\d+", following)
                     )
@@ -2464,6 +2466,8 @@ def _validate_cli_args(args: list[str]) -> _CLIArgs:
                     _cli_error(f"{lookup} requires a value")
                 if bound is None and canonical != "--print":
                     _cli_error(f"{lookup} requires a value")
+            if canonical == "--out" and not bound:
+                _cli_error("--out requires a non-empty output name")
             options.setdefault(canonical, []).append(bound)
             seen.append((position, lookup, argument))
         elif (
@@ -2473,7 +2477,23 @@ def _validate_cli_args(args: list[str]) -> _CLIArgs:
         ):
             _argument_error(argument, tuple(spellings), position)
         elif command == "run" and argument in _CLI_COMMANDS:
+            if i != 0 and argument in {
+                "login",
+                "logout",
+                "auth",
+                "connect",
+                "connections",
+                "disconnect",
+            }:
+                _cli_error(f"The {argument} command goes first")
             command = argument
+            if (
+                command == "synthesize"
+                and i + 1 < len(indexed)
+                and indexed[i + 1][1] in synthesize.SYNTH_MODES
+            ):
+                synth_mode = indexed[i + 1][1]
+                i += 1
         elif command == "run":
             _argument_error(argument, _CLI_COMMANDS, position)
         else:
@@ -2559,7 +2579,9 @@ def _validate_cli_args(args: list[str]) -> _CLIArgs:
         account = manager._parse_command(
             [*bound, *(["--", *positionals] if positionals else [])]
         )
-    return _CLIArgs(command, options, positionals, connection, remaining, account)
+    return _CLIArgs(
+        command, options, positionals, connection, remaining, account, synth_mode
+    )
 
 
 def _arg_value(
@@ -3416,12 +3438,21 @@ def main() -> None:
     parsed = _validate_cli_args(sys.argv[1:])
     args = parsed.options
     if "--help" in args and not parsed.connection:
+        if parsed.command in {
+            "login",
+            "logout",
+            "auth",
+            "connect",
+            "connections",
+            "disconnect",
+        }:
+            manager._parse_command([parsed.command, "--help"])
         print_help()
         return
     try:
         manager.process(parsed)
     except (ValueError, OSError) as exc:
-        print(_error_text(exc, parsed), file=sys.stderr)
+        print(_error_message(exc), file=sys.stderr)
         raise SystemExit(2) from exc
     if "--help" in args or "-h" in args:
         print_help()
@@ -3444,24 +3475,21 @@ def main() -> None:
                 commands.inspect_command([parsed.command, *parsed.positionals])
             )
         except (OSError, ValueError) as err:
-            print(_error_text(err, parsed), file=sys.stderr)
+            print(_error_message(err), file=sys.stderr)
             raise SystemExit(2) from err
     if "--yes" in args or "--auto-approve" in args:
         os.environ["WRENCODE_AUTO_APPROVE"] = "1"
     if parsed.command == "synthesize":
         paths = parsed.positionals
         out = args["--out"][-1] if "--out" in args else None
-        mode = "merge"
-        if paths and paths[0] in synthesize.SYNTH_MODES:
-            mode, paths = paths[0], paths[1:]
         try:
             configure.resolve_configuration()
+            synthesize.run_synthesize(
+                paths, out, interactive="--all" not in args, mode=parsed.synth_mode
+            )
         except (OSError, ValueError) as err:
-            print(_error_text(err, parsed), file=sys.stderr)
+            print(_error_message(err), file=sys.stderr)
             raise SystemExit(2) from err
-        synthesize.run_synthesize(
-            paths, out, interactive="--all" not in args, mode=mode
-        )
         return
 
     os.environ.setdefault("WRENCODE_WORKSPACE", str(pathlib.Path.cwd().resolve()))
@@ -3491,7 +3519,7 @@ def main() -> None:
                 )
                 schema = json.loads(text)
             except (OSError, ValueError) as err:
-                print(f"{RED}--json-schema: {_error_text(err, parsed)}{RESET}")
+                print(f"{RED}--json-schema: {_error_message(err)}{RESET}")
                 raise SystemExit(2) from err
             if not isinstance(schema, dict):
                 print(f"{RED}--json-schema must be a JSON object (a schema).{RESET}")
@@ -3530,7 +3558,7 @@ def main() -> None:
                     raise ValueError("--trace requires --output-format json or jsonl")
                 options["trace"] = trace
         except ValueError as err:
-            print(f"{RED}{_error_text(err, parsed)}{RESET}", file=sys.stderr)
+            print(f"{RED}{_error_message(err)}{RESET}", file=sys.stderr)
             raise SystemExit(2) from err
         raise SystemExit(
             run_headless(prompt, fmt, int(turns), schema, verify, **options)
@@ -3541,7 +3569,7 @@ def main() -> None:
     try:
         configure.resolve_configuration()
     except ValueError as err:
-        print(_error_text(err, parsed), file=sys.stderr)
+        print(_error_message(err), file=sys.stderr)
         raise SystemExit(2) from err
 
     sys.stdout.write("\033]0;wrencode\007")  # set terminal tab/window title
@@ -3551,7 +3579,7 @@ def main() -> None:
     try:
         mlx_state = backends.load_model()
     except (ValueError, OSError) as exc:
-        print(ui.visible(str(exc)), file=sys.stderr)
+        print(_error_message(exc), file=sys.stderr)
         raise SystemExit(1) from exc
     _MLX_STATE = mlx_state  # expose to the task() subagent tool
     _setup_memory()

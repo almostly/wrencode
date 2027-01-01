@@ -16,7 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from wrencode import app, backends, configure, ui
-from wrencode.auth import claude, manager
+from wrencode.auth import chatgpt, claude, manager, storage
 from wrencode.cli import commands
 from wrencode.profiles import ModelProfile
 
@@ -31,6 +31,9 @@ class TestFirstRunCli(unittest.TestCase):
         self.root = pathlib.Path(temporary.name).resolve()
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()
+        previous = pathlib.Path.cwd()
+        os.chdir(self.workspace)
+        self.addCleanup(os.chdir, previous)
         backend_state = {
             key: value for key, value in vars(backends).items() if key.isupper()
         }
@@ -66,6 +69,21 @@ class TestFirstRunCli(unittest.TestCase):
             mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")),
             mock.patch.object(
                 backends, "get_response", side_effect=AssertionError("provider")
+            ),
+            mock.patch.object(
+                backends, "complete", side_effect=AssertionError("provider")
+            ),
+            mock.patch.object(chatgpt, "login", side_effect=AssertionError("login")),
+            mock.patch.object(chatgpt, "logout", side_effect=AssertionError("logout")),
+            mock.patch.object(chatgpt, "reset", side_effect=AssertionError("reset")),
+            mock.patch.object(
+                claude, "authenticate", side_effect=AssertionError("login/logout")
+            ),
+            mock.patch.object(
+                storage, "native_vault", side_effect=AssertionError("keyring")
+            ),
+            mock.patch.object(
+                manager.getpass, "getpass", side_effect=AssertionError("API key")
             ),
             mock.patch.object(app, "_setup_theme", side_effect=AssertionError("theme")),
             mock.patch.object(
@@ -104,7 +122,11 @@ class TestFirstRunCli(unittest.TestCase):
             try:
                 app.main()
             except SystemExit as exc:
-                code = int(exc.code or 0)
+                if isinstance(exc.code, str):
+                    print(exc.code, file=sys.stderr)
+                    code = 1
+                else:
+                    code = int(exc.code or 0)
         return code, out.getvalue(), err.getvalue()
 
     def test_doctor_without_backend_in_terminal_or_pipe(self) -> None:
@@ -318,19 +340,6 @@ class TestFirstRunCli(unittest.TestCase):
                 self.assertIn(expected, err.getvalue())
                 self.assertNotIn("--profile", err.getvalue())
 
-    def test_errors_keep_their_advice_and_hide_typed_values(self) -> None:
-        """Known words stay readable while anything else typed is hidden."""
-        secret = "sk-DEMOSECRET"
-        parsed = app._validate_cli_args(["-c", secret, "doctor"])
-        for message, expected in (
-            (f"Unknown connection {secret}", "Unknown connection (hidden)"),
-            (f"No such file: {secret!r}", "No such file: '(hidden)'"),
-        ):
-            self.assertEqual(app._error_text(ValueError(message), parsed), expected)
-        parsed = app._validate_cli_args(["login", "chatgpt"])
-        advice = "Install the chatgpt extra"
-        self.assertEqual(app._error_text(ValueError(advice), parsed), advice)
-
     def test_a_missing_profile_does_not_repeat_its_path(self) -> None:
         """Headless runs report a profile error without the typed value."""
         from wrencode.profiles import load_profile
@@ -452,8 +461,8 @@ class TestFirstRunCli(unittest.TestCase):
             ["connect", "--backend=ollama", "--", "server"],
             ["login", "--", "chatgpt"],
             ["connections", "--"],
-            ["synthesize", "a.json", "directory", "--out", "-output", "--all"],
-            ["synthesize", "diff", "a.json", "-o", "-output"],
+            ["synthesize", "a.json", "directory", "--out=-output", "--all"],
+            ["synthesize", "diff", "a.json", "--out=-output"],
             ["synthesize", "log", "a.json", "b.json"],
             ["--profile", "profile.json", "synthesize", "--all", "-o", "out"],
         )
@@ -500,7 +509,7 @@ class TestFirstRunCli(unittest.TestCase):
 
     def test_synthesize_and_uninstall_dispatch(self) -> None:
         """Only exact uninstall invocations reach the destructive action."""
-        args = ["synthesize", "diff", "chat.json", "--out", "-output", "--all"]
+        args = ["synthesize", "diff", "chat.json", "--out=-output", "--all"]
         with (
             mock.patch.object(configure, "resolve_configuration"),
             mock.patch.object(app.synthesize, "run_synthesize") as synthesize,
@@ -583,7 +592,6 @@ class TestFirstRunCli(unittest.TestCase):
         for args in cases:
             with (
                 self.subTest(args=args),
-                mock.patch.object(manager, "settings", side_effect=ValueError(secret)),
                 mock.patch.object(
                     configure,
                     "resolve_configuration",
@@ -729,6 +737,9 @@ class TestFirstRunCli(unittest.TestCase):
                     mock.patch.object(configure, "resolve_configuration") as resolve,
                     mock.patch.object(configure, "uninstall") as uninstall,
                     mock.patch.object(app, "print_help") as help_command,
+                    mock.patch.object(
+                        manager, "_parse_command", wraps=manager._parse_command
+                    ) as account_parser,
                     mock.patch.object(app, "run_headless", return_value=0) as headless,
                     mock.patch.object(
                         app, "_setup_theme", side_effect=SystemExit(73)
@@ -749,6 +760,11 @@ class TestFirstRunCli(unittest.TestCase):
                         "setup": setup,
                     }
                     actual = [name for name, action in actions.items() if action.called]
+                    if (
+                        mock.call([parsed.command, "--help"] if parsed else [])
+                        in account_parser.call_args_list
+                    ):
+                        actual.append("help")
                     if parsed is None:
                         self.assertEqual((code, actual), (2, []))
                         resolve.assert_not_called()
@@ -774,3 +790,298 @@ class TestFirstRunCli(unittest.TestCase):
                             expected = "setup"
                         self.assertEqual(actual, [expected])
                     self.assertNotIn("sk-DEMOSECRET", out + err)
+
+    def test_synthesis_mode_is_bound_only_next_to_command(self) -> None:
+        """Mode-named paths select explicit content, never unrelated history."""
+        project = (
+            self.root / ".claude" / "projects" / str(self.workspace).replace("/", "-")
+        )
+        project.mkdir(parents=True)
+        (project / "history.jsonl").write_text(
+            json.dumps({"role": "user", "content": "PROJECT_HISTORY_TRANSCRIPT"}) + "\n"
+        )
+        for mode in app.synthesize.SYNTH_MODES:
+            (self.workspace / mode).write_text(
+                json.dumps([{"role": "user", "content": "EXPLICIT_TRANSCRIPT"}])
+            )
+            for args, content, expected_mode in (
+                (["synthesize", "--all", mode], "EXPLICIT_TRANSCRIPT", "merge"),
+                (
+                    ["synthesize", "--out=result", mode, "--all"],
+                    "EXPLICIT_TRANSCRIPT",
+                    "merge",
+                ),
+                (["synthesize", mode, "--all"], "PROJECT_HISTORY_TRANSCRIPT", mode),
+            ):
+                with (
+                    self.subTest(args=args),
+                    mock.patch.object(configure, "resolve_configuration"),
+                    mock.patch.object(
+                        backends, "complete", return_value="{}"
+                    ) as provider,
+                    mock.patch.object(
+                        app.synthesize,
+                        "_synth_extract",
+                        wraps=app.synthesize._synth_extract,
+                    ) as extract,
+                ):
+                    code, _, err = self.execute(args)
+                self.assertEqual((code, err), (0, ""))
+                extract.assert_called_once()
+                self.assertEqual(extract.call_args.args[0]["turns"][0]["text"], content)
+                self.assertEqual(
+                    provider.call_args_list[0].args[0],
+                    app.synthesize.SYNTH_EXTRACT_SYS,
+                )
+                self.assertIn(content, provider.call_args_list[0].args[1])
+                other = (
+                    "PROJECT_HISTORY_TRANSCRIPT"
+                    if content == "EXPLICIT_TRANSCRIPT"
+                    else "EXPLICIT_TRANSCRIPT"
+                )
+                self.assertNotIn(other, provider.call_args_list[0].args[1])
+                self.assertEqual(
+                    provider.call_args_list[-1].args[0],
+                    app.synthesize.SYNTH_MODES[expected_mode],
+                )
+                parsed = app._validate_cli_args(args)
+                self.assertEqual(parsed.synth_mode, expected_mode)
+
+    def test_synthesis_output_values_fail_before_dispatch(self) -> None:
+        """Empty or separately dash-prefixed output names cannot reach providers."""
+        for output in (
+            ["--out="],
+            ["--out", ""],
+            ["-o", ""],
+            ["--out", "--hep"],
+            ["-o", "--hep"],
+            ["--out", "-name"],
+            ["--out", "--all"],
+        ):
+            with (
+                self.subTest(output=output),
+                mock.patch.object(
+                    manager, "process", side_effect=AssertionError("dispatch")
+                ),
+                mock.patch.object(
+                    configure,
+                    "resolve_configuration",
+                    side_effect=AssertionError("resolve"),
+                ),
+            ):
+                code, out, err = self.execute(["synthesize", "--all", *output])
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("--out", err)
+            if output[-1].startswith("-") and output[-1] != "--out=":
+                self.assertIn("--out=NAME", err)
+            else:
+                self.assertIn("non-empty", err)
+
+    def test_synthesis_dash_output_names_keep_their_meaning(self) -> None:
+        """Inline dash names and the baseline literal dash are output filenames."""
+        (self.workspace / "chat.json").write_text(
+            json.dumps([{"role": "user", "content": "chosen transcript"}])
+        )
+        for option, filename in (
+            (["--out=-name"], "-name"),
+            (["--out", "-"], "-"),
+            (["-o", "-"], "-"),
+        ):
+            with (
+                self.subTest(option=option),
+                mock.patch.object(configure, "resolve_configuration"),
+                mock.patch.object(backends, "complete", return_value="{}"),
+            ):
+                code, _, err = self.execute(
+                    ["synthesize", "--all", "chat.json", *option]
+                )
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual((self.workspace / filename).read_text(), "{}")
+
+    def test_schema_and_skipped_paths_never_echo_secret_forms(self) -> None:
+        """File errors and skipped paths reveal neither a key nor its path wrapper."""
+        secret = "sk-DEMOSECRET"
+        for value in (
+            secret,
+            f"https://user:{secret}@host.invalid/schema",
+            f"./{secret}",
+        ):
+            for args, expected, status in (
+                (["-p", "hi", "--json-schema", value], "No such file or directory", 2),
+                (["synthesize", value], "skip path 1: not found", 1),
+                (["--profile", value, "tools"], "cannot load model profile", 2),
+                (["-c", value, "doctor"], "1-48 lowercase", 2),
+            ):
+                with (
+                    self.subTest(args=args),
+                    mock.patch.object(
+                        app.synthesize,
+                        "_claude_project_dir",
+                        side_effect=AssertionError("unrelated history"),
+                    ),
+                    mock.patch.object(configure, "resolve_configuration"),
+                ):
+                    code, out, err = self.execute(args)
+                self.assertEqual(code, status)
+                self.assertIn(expected, out + err)
+                for stream in (out, err):
+                    self.assertNotIn(secret, stream)
+                    self.assertNotIn(value, stream)
+
+    def test_skipped_paths_use_their_input_positions(self) -> None:
+        """Skip ordinals include earlier valid paths without exposing missing names."""
+        (self.workspace / "chat").write_text("chosen transcript")
+        with (
+            mock.patch.object(configure, "resolve_configuration"),
+            mock.patch.object(backends, "complete", return_value="{}"),
+        ):
+            code, out, err = self.execute(["synthesize", "chat", "sk-DEMOSECRET"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("skip path 2: not found", out)
+        self.assertNotIn("sk-DEMOSECRET", out + err)
+
+    def test_trusted_validation_keeps_actionable_advice(self) -> None:
+        """Trusted messages retain installation, reset and numeric guidance."""
+        for args, expected in (
+            (
+                ["-p", "hi", "--temperature=sk-DEMOSECRET"],
+                "--temperature must be a number",
+            ),
+            (
+                ["-p", "hi", "--max-output-tokens=sk-DEMOSECRET"],
+                "--max-output-tokens must be a whole number",
+            ),
+            (
+                ["-p", "hi", "--temperature=nan"],
+                "temperature must be finite and between 0 and 2",
+            ),
+            (["auth", "reset", "chatgpt"], "requires a terminal"),
+            (
+                ["-c", "missing", "doctor"],
+                "Unknown connection. Run `wrencode connections` to list them.",
+            ),
+        ):
+            with self.subTest(args=args):
+                code, out, err = self.execute(args)
+            self.assertEqual(code, 2)
+            self.assertIn(expected, out + err)
+            self.assertNotIn("sk-DEMOSECRET", out + err)
+        with mock.patch.object(
+            chatgpt, "login", side_effect=ValueError("Install the chatgpt extra")
+        ):
+            code, out, err = self.execute(["login", "chatgpt"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("Install the chatgpt extra", err)
+
+    def test_os_errors_show_only_the_reason(self) -> None:
+        """Account, inspection and setup boundaries never print OS filenames."""
+        for owner, attribute, args in (
+            (manager, "settings", ["-c", "openai", "doctor"]),
+            (commands, "inspect_command", ["doctor"]),
+            (configure, "resolve_configuration", ["synthesize", "--all"]),
+        ):
+            with (
+                self.subTest(args=args),
+                mock.patch.object(
+                    owner,
+                    attribute,
+                    side_effect=OSError(13, "Permission denied", "sk-DEMOSECRET"),
+                ),
+            ):
+                code, out, err = self.execute(args)
+            self.assertEqual((code, out), (2, ""))
+            self.assertEqual(err.strip(), "Permission denied")
+        (self.workspace / "sk-DEMOSECRET").write_text("chosen transcript")
+        with (
+            mock.patch.object(configure, "resolve_configuration"),
+            mock.patch.object(
+                app.synthesize,
+                "_synth_normalize",
+                side_effect=OSError(13, "Permission denied", "sk-DEMOSECRET"),
+            ),
+        ):
+            code, out, err = self.execute(["synthesize", "sk-DEMOSECRET"])
+        self.assertEqual(code, 2)
+        self.assertNotIn("sk-DEMOSECRET", out + err)
+        self.assertEqual(err.strip(), "Permission denied")
+
+    def test_stored_record_errors_do_not_include_names(self) -> None:
+        """Damaged records and absent API keys use fixed, useful diagnostics."""
+        for text in ("{", "[]", "{}"):
+            path = self.root / "sk-DEMOSECRET.json"
+            path.write_text(text)
+            with self.subTest(text=text), self.assertRaises(ValueError) as raised:
+                storage.read(path)
+            self.assertEqual(str(raised.exception), "Invalid stored record")
+        with (
+            mock.patch.object(storage, "native_vault") as vault,
+            self.assertRaises(ValueError) as raised,
+        ):
+            vault.return_value.get_password.return_value = None
+            storage.service_key("openai", "work")
+        self.assertEqual(
+            str(raised.exception),
+            "No stored API key. Run `wrencode login PROVIDER --account NAME`.",
+        )
+
+    def test_account_commands_must_go_first(self) -> None:
+        """Account options cannot turn a later verb into an account action."""
+        cases = [
+            ["--account", "work", "logout", "openai"],
+            ["--file-store", "login", "chatgpt"],
+        ]
+        for command in (
+            "login",
+            "logout",
+            "auth",
+            "connect",
+            "connections",
+            "disconnect",
+        ):
+            cases.extend(
+                [
+                    ["--yes", command],
+                    ["--profile", "x", command],
+                    ["-c", "openai", "--account", "work", command],
+                ]
+            )
+        for args in cases:
+            with (
+                self.subTest(args=args),
+                mock.patch.object(
+                    manager, "process", side_effect=AssertionError("account dispatch")
+                ),
+            ):
+                code, out, err = self.execute(args, terminal=True)
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("command goes first", err)
+        for args in (["--profile", "x", "doctor"], ["--yes", "doctor"]):
+            with (
+                self.subTest(args=args),
+                mock.patch.object(
+                    commands, "inspect_command", return_value=0
+                ) as inspect,
+            ):
+                self.assertEqual(self.execute(args)[0], 0)
+                inspect.assert_called_once_with(["doctor"])
+
+    def test_account_commands_keep_their_own_help(self) -> None:
+        """Every account verb shows its own argparse help without dispatching."""
+        for command, flag in itertools.product(
+            ("login", "logout", "auth", "connect", "connections", "disconnect"),
+            ("--help", "-h"),
+        ):
+            with (
+                self.subTest(command=command, flag=flag),
+                mock.patch.object(
+                    manager, "process", side_effect=AssertionError("account dispatch")
+                ),
+            ):
+                code, out, err = self.execute([command, flag])
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn(f"usage: wrencode {command}", out)
+            self.assertNotIn("Subcommands:", out)
+            if command == "login":
+                self.assertIn("--file-store", out)
+            if command == "connect":
+                self.assertIn("--backend", out)
