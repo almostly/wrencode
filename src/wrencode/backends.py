@@ -178,8 +178,12 @@ def apply_backend(
     connection: dict[str, Any] | None = None,
     saved_host: str = "",
     saved: dict[str, str] | None = None,
+    profile: ModelProfile | None = None,
 ) -> None:
     """Set the module-level backend globals from a backend name plus overrides.
+
+    `profile` is the model profile already read, for a caller that must not
+    wait on a file here; without it the profile file is read now.
 
     Precedence for each value: explicit environment variable > saved/chosen
     value > built-in default. The one exception is an API key entered in
@@ -191,7 +195,8 @@ def apply_backend(
     global OPENAI_FORMAT_BACKENDS, NATIVE_TOOL_BACKENDS, OLLAMA_OVERRIDE, OLLAMA_SAVED
     spec = BACKEND_SPECS[backend]
     path = os.environ.get("WRENCODE_PROFILE", "")
-    profile = load_profile(path)
+    if profile is None:
+        profile = load_profile(path)
     selected = (
         (model or profile.name or spec["model"])
         if connection is not None
