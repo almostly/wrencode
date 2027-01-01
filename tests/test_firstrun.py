@@ -257,6 +257,44 @@ class FirstRun(unittest.TestCase):
         configure.resolve_configuration()
         self.assertEqual(backends.API_BASE, "http://env:1/v1/chat/completions")
 
+    def test_with_ollama_host_set_the_server_listed_is_the_server_used(self):
+        os.environ["OLLAMA_HOST"] = "http://127.0.0.1:7/secret-token?k=v"
+        asked = []
+
+        def probe(host="", timeout=5):
+            asked.append(host)
+            return found("phi")
+
+        with mock.patch.object(configure, "discover_ollama_models", probe):
+            out = self.menu("ollama", 0)
+        # No other address is offered, so none can be listed and then not used.
+        self.assertEqual(self.shown[1], ["phi"])
+        self.assertEqual(set(asked), {""})  # only the OLLAMA_HOST server was asked
+        self.assertIn("The address comes from OLLAMA_HOST", out)
+        self.assertEqual(self.saved(), {"backend": "ollama", "model": "phi"})
+        self.assertEqual(
+            backends.API_BASE,
+            "http://127.0.0.1:7/secret-token?k=v/v1/chat/completions",
+        )
+        # The address is shown without its path or query.
+        self.assertIn("Ollama at http://127.0.0.1:7)", self.titles[1])
+        self.assertNotIn("secret-token", out + repr(self.titles))
+        with mock.patch.object(
+            configure, "discover_ollama_models", return_value=found(reachable=False)
+        ):
+            out = self.menu("ollama", 1, ESC)  # Check again, Back: nothing else
+        self.assertEqual(self.shown[-2], ["Check again", "Back"])
+        self.assertNotIn("secret-token", out)
+
+    def test_an_ollama_address_with_a_path_or_query_is_refused(self):
+        for raw in ("http://127.0.0.1:9/tok", "127.0.0.1:9?k=v"):
+            with (
+                mock.patch.object(ui, "ask_line", return_value=raw),
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(firstrun._ask_host(), "")
+            self.assertIn("address only", out.getvalue())
+
     def test_a_bad_ollama_address_is_refused_and_nothing_changes(self):
         with (
             mock.patch.object(ui, "ask_line", return_value="ftp://x y"),
@@ -337,7 +375,7 @@ class FirstRun(unittest.TestCase):
         out = self.key_run(
             ["sk-x"], [("unknown", "timed out")], answers=["n"], leaves=True
         )
-        self.assertIn("Could not check OPENAI_API_KEY (timed out)", out)
+        self.assertIn("OPENAI_API_KEY could not be checked for openai (timed out)", out)
         self.key_run(["sk-x"], [("unknown", "timed out")], answers=["y"])
         self.assertEqual(self.saved()["api_key"], "sk-x")
 
@@ -390,18 +428,205 @@ class FirstRun(unittest.TestCase):
         self.assertEqual(backends.BACKEND, "ollama")
         self.assertIn("Cancelled.", out.getvalue())
 
-    def test_a_provider_with_no_check_is_saved_with_a_note(self):
+    def test_an_unchecked_key_needs_a_plain_yes(self):
+        good = {"backend": "anthropic", "model": "claude-x", "api_key": "sk-kept"}
+        cases = [
+            ("openai", ("unknown", ""), "", False),  # a failure with no text
+            ("openai", ("unknown", ""), "n", False),
+            ("openai", ("unknown", "timed out"), "maybe", False),
+            ("tinker", ("unknown", ""), "", False),  # no check exists for it
+            ("tinker", ("unknown", ""), "y", True),
+            ("openai", ("unknown", ""), "yes", True),
+        ]
+        for backend, check, answer, saved in cases:
+            with self.subTest(backend=backend, check=check, answer=answer):
+                backends.save_config(good)
+                asked = []
+                with (
+                    mock.patch("getpass.getpass", return_value="k-new"),
+                    mock.patch.object(
+                        configure, "pick_model_interactive", return_value="m"
+                    ),
+                    mock.patch.object(configure, "verify_api_key", return_value=check),
+                    mock.patch.object(
+                        ui,
+                        "ask_line",
+                        side_effect=lambda q, asked=asked, answer=answer: (
+                            asked.append(q) or answer
+                        ),
+                    ),
+                    redirect_stdout(io.StringIO()) as out,
+                ):
+                    self.assertEqual(configure.setup_backend(backend), saved)
+                self.assertEqual(len(asked), 1)  # always asked, once
+                self.assertIn("could not be checked", out.getvalue())
+                if saved:
+                    self.assertEqual(self.saved()["api_key"], "k-new")
+                else:
+                    self.assertEqual(self.saved(), good)
+        # With no one to ask, it is not saved.
+        backends.save_config(good)
         with (
-            mock.patch("getpass.getpass", return_value="tk-1"),
+            mock.patch.object(sys.stdin, "isatty", return_value=False),
+            mock.patch("getpass.getpass", return_value="k-new"),
             mock.patch.object(configure, "pick_model_interactive", return_value="m"),
             mock.patch.object(
                 configure, "verify_api_key", return_value=("unknown", "")
             ),
-            redirect_stdout(io.StringIO()) as out,
+            redirect_stdout(io.StringIO()),
         ):
-            self.assertTrue(configure.setup_backend("tinker"))
-        self.assertIn("cannot be checked for tinker", out.getvalue())
-        self.assertEqual(self.saved()["api_key"], "tk-1")
+            self.assertFalse(configure.setup_backend("openai"))
+        self.assertEqual(self.saved(), good)
+
+    # --- one provider's key never reaches another ------------------------------------
+
+    def sent(self) -> tuple[str, dict]:
+        """Make a model request and return the address and headers it was sent with."""
+        with mock.patch.object(
+            backends,
+            "_http_post",
+            return_value={"choices": [{"message": {"content": "ok"}}]},
+        ) as post:
+            backends.complete("sys", "user", max_tokens=5)
+        return post.call_args.args[0], post.call_args.args[2]
+
+    def restart(self) -> None:
+        """Start again from the saved file, as a new process would."""
+        backends.BACKEND = backends.API_KEY = backends.API_BASE = backends.MODEL = ""
+        with mock.patch.object(sys.stdin, "isatty", return_value=False):
+            configure.resolve_configuration()
+
+    def test_a_saved_key_is_not_sent_to_a_server_chosen_later(self):
+        backends.save_config(
+            {
+                "backend": "openai",
+                "model": "gpt-x",
+                "api_key": "sk-openai",
+                "theme": "light",
+            }
+        )
+        backends.apply_backend("openai", "gpt-x", "sk-openai")
+        os.environ["OPENAI_COMPATIBLE_BASE_URL"] = "http://127.0.0.1:9/v1"
+        names = configure.available_backends()
+        with (
+            mock.patch.object(
+                ui, "pick_from_list", return_value=names.index("openai-compatible")
+            ),
+            mock.patch.object(
+                configure, "pick_model_interactive", return_value="served"
+            ),
+            mock.patch.object(configure, "verify_api_key", return_value=("ok", "")),
+            redirect_stdout(io.StringIO()),
+        ):
+            configure.switch_backend_runtime()
+        for moment in ("after the change", "after a restart"):
+            with self.subTest(moment=moment):
+                url, headers = self.sent()
+                self.assertEqual(url, "http://127.0.0.1:9/v1/chat/completions")
+                self.assertEqual(headers["Authorization"], "Bearer EMPTY")
+                self.assertNotIn("sk-openai", repr(headers))
+                self.assertNotIn("sk-openai", backends.CONFIG_FILE.read_text())
+                self.assertEqual(
+                    self.saved(),
+                    {
+                        "backend": "openai-compatible",
+                        "model": "served",
+                        "theme": "light",
+                    },
+                )
+                self.restart()
+
+    def test_a_saved_key_is_not_kept_for_a_provider_using_its_own_environment_key(self):
+        backends.save_config(
+            {
+                "backend": "openai",
+                "model": "gpt-x",
+                "api_key": "sk-openai",
+                "api_key_overrides_env": "1",
+            }
+        )
+        backends.apply_backend("openai", "gpt-x", "sk-openai")
+        os.environ["OPENROUTER_API_KEY"] = "sk-or-env"
+        with (
+            mock.patch("getpass.getpass", return_value=""),  # Enter: use that one
+            mock.patch.object(configure, "pick_model_interactive", return_value="a/b"),
+            mock.patch.object(configure, "verify_api_key", return_value=("ok", "")),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(configure.setup_backend("openrouter"))
+        self.assertEqual(self.sent()[1]["Authorization"], "Bearer sk-or-env")
+        self.assertNotIn("sk-openai", backends.CONFIG_FILE.read_text())
+        self.assertNotIn("api_key", self.saved())
+        del os.environ["OPENROUTER_API_KEY"]  # a later start without the variable
+        self.restart()
+        url, headers = self.sent()
+        self.assertIn("openrouter.ai", url)
+        self.assertNotIn("sk-openai", repr(headers))
+        self.assertEqual(backends.API_KEY, "")
+
+    def test_the_same_provider_keeps_its_key_and_workspace(self):
+        backends.save_config(
+            {
+                "backend": "anthropic",
+                "model": "claude-x",
+                "api_key": "sk-ant",
+                "anthropic_workspace_id": "wrk",
+            }
+        )
+        configure.persist_backend_choice({"backend": "anthropic", "model": "claude-y"})
+        self.assertEqual(self.saved()["api_key"], "sk-ant")
+        self.assertEqual(self.saved()["anthropic_workspace_id"], "wrk")
+        configure.persist_backend_choice(
+            {"backend": backends.AGENT_SDK_BACKEND, "model": "claude-y"}
+        )
+        self.assertEqual(self.saved()["api_key"], "sk-ant")  # one account, one key
+        configure.persist_backend_choice({"backend": "ollama", "model": "phi"})
+        self.assertEqual(self.saved(), {"backend": "ollama", "model": "phi"})
+
+    # --- damaged or stale tool metadata ----------------------------------------------
+
+    def test_damaged_or_stale_tool_metadata_is_ignored(self):
+        cache = self.config / "models.json"
+        side = configure._tools_cache(cache)
+        self.addCleanup(configure._NO_TOOLS.clear)
+        self.addCleanup(configure._LIVE.clear)
+        cache.write_text(json.dumps(["a/one", "a/two"]))
+        for damaged in ("null", "true", "[1, 2]", '{"a": 1}', "not json", '["a/one"]'):
+            with self.subTest(damaged=damaged):
+                side.write_text(damaged)
+                configure._NO_TOOLS["openrouter"] = {"left/over"}
+                ids = configure._fetch_hosted_models(
+                    "openrouter", "https://x", cache, "X"
+                )
+                self.assertEqual(ids, ["a/one", "a/two"])
+                expected = {"a/one"} if damaged == '["a/one"]' else set()
+                self.assertEqual(configure._NO_TOOLS["openrouter"], expected)
+        os.utime(side, (0, 0))  # valid, but from 1970
+        configure._fetch_hosted_models("openrouter", "https://x", cache, "X")
+        self.assertEqual(configure._NO_TOOLS["openrouter"], set())
+        side.unlink()
+        configure._NO_TOOLS["openrouter"] = {"left/over"}
+        configure._fetch_hosted_models("openrouter", "https://x", cache, "X")
+        self.assertEqual(configure._NO_TOOLS["openrouter"], set())
+
+    # --- a scripted prompt never opens setup ------------------------------------------
+
+    def test_a_headless_prompt_in_a_terminal_does_not_open_setup(self):
+        from wrencode import app
+
+        with (
+            mock.patch.object(firstrun, "run", side_effect=AssertionError("setup")),
+            mock.patch.object(
+                configure, "discover_ollama_models", side_effect=AssertionError("probe")
+            ),
+            mock.patch.object(app, "_setup_permissions"),
+            redirect_stdout(io.StringIO()),
+            mock.patch("sys.stderr", io.StringIO()) as err,
+        ):
+            code = app.run_headless("hello", extensions=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("No backend configured.", err.getvalue())
+        self.assertEqual(self.saved(), {})
 
     def test_bedrock_without_credentials_is_not_saved(self):
         with (

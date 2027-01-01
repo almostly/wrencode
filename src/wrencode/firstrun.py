@@ -11,6 +11,7 @@ command, and looks at which variables and files exist.
 from __future__ import annotations
 
 import os
+import urllib.parse
 from typing import Callable, NamedTuple
 
 from . import backends, configure, ui
@@ -169,6 +170,11 @@ def _ask_host() -> str:
     host = raw if "://" in raw else "http://" + raw
     try:
         validate_endpoint(host)
+        parts = urllib.parse.urlsplit(host)
+        if parts.path.strip("/") or parts.query or parts.fragment:
+            raise ValueError(
+                "Give the server's address only, such as http://host:11434"
+            )
     except ValueError as err:
         print(f"{RED}{ui.visible(str(err))}{RESET}")
         return ""
@@ -176,18 +182,31 @@ def _ask_host() -> str:
 
 
 def _ollama() -> bool:
-    """Pick one of the models Ollama really has, or say how to get one."""
+    """Pick one of the models Ollama really has, or say how to get one.
+
+    The address is OLLAMA_HOST when that is set, since the environment comes
+    before anything saved: another address is then not offered, because the
+    one chosen here would be listed and saved but not the one chatted with.
+    """
     host = ""  # "" is the usual address, or OLLAMA_HOST
+    fixed = bool(os.environ.get("OLLAMA_HOST"))
+    other = [] if fixed else ["Use another address"]
     while True:
-        address = host or backends.ollama_host()
+        address = configure.catalog_endpoint(host or backends.ollama_host())
         found = configure.discover_ollama_models(host, timeout=5)
         found.models[:] = _chat_models(found.models)
+        if fixed:
+            print(
+                f"{DIM}The address comes from OLLAMA_HOST. Unset or change it to "
+                f"use another server.{RESET}"
+            )
         if found.models:
-            other = "Use another address"
             idx = ui.pick_from_list(
                 f"Choose a model (Ollama at {address})",
-                [*found.models, other],
-                labels=_table([*_sized(found.models, found.sizes), (other, "")]),
+                [*found.models, *other],
+                labels=_table(
+                    [*_sized(found.models, found.sizes), *((o, "") for o in other)]
+                ),
                 initial_index=_preferred(found.models, found.sizes),
                 escape=_BACK,
             )
@@ -222,12 +241,11 @@ def _ollama() -> bool:
                 f"  and get a model with  {ui.BOLD}ollama pull "
                 f"{backends.BACKEND_SPECS['ollama']['model']}{RESET}"
             )
-        idx = ui.pick_from_list(
-            "Then", ["Check again", "Use another address", "Back"], escape=_BACK
-        )
-        if idx is None or idx == 2:
+        choices = ["Check again", *other, "Back"]
+        idx = ui.pick_from_list("Then", choices, escape=_BACK)
+        if idx is None or choices[idx] == "Back":
             return False
-        if idx == 1:
+        if choices[idx] in other:
             host = _ask_host() or host
 
 

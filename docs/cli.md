@@ -51,7 +51,7 @@ With nothing configured, `wrencode` in a terminal opens a short menu:
 
 | Choice | What it does |
 |---|---|
-| Use a local model (Ollama) | Lists the chat models your Ollama server really has, with their sizes, and saves the one you pick. The largest that fits in about half this computer's memory is preselected. With none, it shows `ollama pull llama3.2`; with no server, `ollama serve`. "Use another address" saves a different server as `ollama_host`. |
+| Use a local model (Ollama) | Lists the chat models your Ollama server really has, with their sizes, and saves the one you pick. The largest that fits in about half this computer's memory is preselected. With none, it shows `ollama pull llama3.2`; with no server, `ollama serve`. "Use another address" saves a different server as `ollama_host`; when `OLLAMA_HOST` is set it decides the server, so that choice is not offered. |
 | Connect ChatGPT | Signs in with your browser if you have not yet, then uses your ChatGPT plan. Needs the `chatgpt` extra. |
 | Open Claude Code | Runs the `claude` command, and returns to the menu when it exits. |
 | Use an API key | Anthropic, OpenAI or OpenRouter. |
@@ -65,8 +65,15 @@ the install command and returns to the menu.
 
 A key is checked with its provider before anything is written. A rejected key
 is asked for again and never saved, and a configuration you already had stays
-as it was. If the provider cannot be reached, wrencode says so and asks
-whether to save the key unchecked. The same check applies to `/configure`.
+as it was. A key that could not be checked, because the provider cannot be
+reached or offers no check, is saved only if you answer yes; with no terminal
+to ask on, it is not saved. The same check applies to `/configure` and
+`/backend`.
+
+Changing provider drops what was saved for the old one: its key, workspace,
+server address and model. One provider's key is never sent to another. A
+prompt given with `-p` never opens this menu; with nothing configured it
+stops with a message.
 
 The model list comes from the provider. A long one, such as OpenRouter's,
 starts as a few suggestions, the newest plain model of each well-known family,

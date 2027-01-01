@@ -264,8 +264,12 @@ def _read_models_cache(cache: pathlib.Path) -> list[str] | None:
         age = time.time() - cache.stat().st_mtime
         if age < 86400:
             cached = json.loads(cache.read_text())
-            if isinstance(cached, list) and cached:
-                return [str(m) for m in cached]
+            if (
+                isinstance(cached, list)
+                and cached
+                and all(isinstance(m, str) for m in cached)
+            ):
+                return cached
     return None
 
 
@@ -363,10 +367,9 @@ def _fetch_hosted_models(
     if cached is not None:
         _LIVE.add(backend)
         # Kept beside the ids: what the same answer said about tool support.
-        with contextlib.suppress(OSError, ValueError):
-            _NO_TOOLS[backend] = {
-                str(m) for m in json.loads(_tools_cache(cache).read_text())
-            }
+        # Missing, damaged or older than a day, it says nothing.
+        unfit = _read_models_cache(_tools_cache(cache))
+        _NO_TOOLS[backend] = set(unfit or ())
         return cached
 
     key = _api_key_for_backend(backend)
@@ -684,9 +687,34 @@ def _prompt_anthropic_workspace_if_needed(
         cfg.pop("anthropic_workspace_id", None)
 
 
+# Saved settings that belong to one provider: its key, whether that key comes
+# before the environment's, its workspace, its server, its model.
+_PROVIDER_SETTINGS = (
+    "api_key",
+    "api_key_overrides_env",
+    "anthropic_workspace_id",
+    "ollama_host",
+    "model",
+)
+
+
+def _same_provider(one: str, other: str) -> bool:
+    """Whether two backends use the same account and key."""
+    shared = backends.ANTHROPIC_KEY_BACKENDS
+    return one == other or (one in shared and other in shared)
+
+
 def persist_backend_choice(cfg: dict[str, str]) -> None:
-    """Merge cfg into saved config and apply module-level backend globals."""
-    merged = {**backends.load_config(), **cfg}
+    """Merge cfg into saved config and apply module-level backend globals.
+
+    Settings saved for another provider are dropped first, so one provider's
+    key is never applied, sent or saved for another. What stays is what this
+    choice brings, and anything not tied to a provider.
+    """
+    saved = backends.load_config()
+    if not _same_provider(saved.get("backend", ""), cfg.get("backend", "")):
+        saved = {k: v for k, v in saved.items() if k not in _PROVIDER_SETTINGS}
+    merged = {**saved, **cfg}
     # Drop empty workspace id so a blank configure answer clears a prior value.
     if "anthropic_workspace_id" in cfg and not cfg["anthropic_workspace_id"]:
         merged.pop("anthropic_workspace_id", None)
@@ -954,7 +982,12 @@ def _apply_credentials_for_model_fetch(
             if existing.get("backend") in backends.ANTHROPIC_KEY_BACKENDS
             else "",
         ),
-        saved_host=cfg.get("ollama_host", existing.get("ollama_host", "")),
+        saved_host=cfg.get(
+            "ollama_host",
+            existing.get("ollama_host", "")
+            if existing.get("backend") == backend
+            else "",
+        ),
     )
 
 
@@ -978,14 +1011,17 @@ def _credential_accepted(
                 ui.print_system(f"✓ {name} accepted")
             return True
         if state == "unknown":
-            if not detail:
-                ui.print_system(f"{name} cannot be checked for {backend}; using it.")
-                return True
-            print(f"{YELLOW}⚠ Could not check {name} ({ui.visible(detail)}).{RESET}")
+            why = f" ({ui.visible(detail)})" if detail else ""
+            print(f"{YELLOW}⚠ {name} could not be checked for {backend}{why}.{RESET}")
             if not sys.stdin.isatty():
-                return True
+                ui.print_system("Nothing was saved: there is no one to ask.")
+                return False
+            # Only a plain yes saves a credential nobody has checked.
             answer = ui.ask_line("Save it without checking? y/n [n] ").strip().lower()
-            return answer.startswith("y")
+            if answer not in ("y", "yes"):
+                ui.print_system("Nothing was saved.")
+                return False
+            return True
         if detail == "no key":
             ui.print_system("No key entered. Nothing was saved.")
             return False
@@ -1133,7 +1169,11 @@ def choose_backend_interactive() -> None:
 
 
 def resolve_configuration(*, interactive: bool = True) -> None:
-    """Decide which backend to use: env override > saved config > interactive > error."""
+    """Decide which backend to use: env override > saved config > interactive > error.
+
+    A headless run (`-p`) never asks anything, whatever stdin is attached to.
+    """
+    interactive = interactive and not ui.HEADLESS
     if manager.PENDING:
         manager.select(manager.PENDING)
         return
