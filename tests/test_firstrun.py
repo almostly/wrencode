@@ -8,11 +8,13 @@ import itertools
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
 import termios
 import textwrap
+import time
 import tty
 import unittest
 import urllib.error
@@ -1574,6 +1576,94 @@ class FirstRun(unittest.TestCase):
         )
         with redirect_stdout(io.StringIO()):  # saving it is what switches
             self.assertTrue(configure.persist_backend_choice(cfg, self.raw()))
+        self.assertEqual((backends.BACKEND, backends.API_KEY), ("openrouter", "sk-or"))
+
+    def test_ctrl_c_during_the_restore_after_the_model_picker_still_restores(self):
+        from wrencode import app
+
+        backends.save_config(
+            {"backend": "openai", "model": "gpt-x", "api_key": "sk-openai"}
+        )
+        self.restart()
+        session = {k: v for k, v in vars(backends).items() if k.isupper()}
+        enter = app._Transition.__enter__
+        sent = []
+
+        def interrupted(guard):
+            """Start the guard as usual, then have Ctrl-C arrive inside it."""
+            enter(guard)
+            if not sent:
+                sent.append(backends.BACKEND)
+                os.kill(os.getpid(), signal.SIGINT)
+
+        for picked in ("a/b", None):  # a model chosen, and the picker cancelled
+            with self.subTest(picked=picked):
+                sent.clear()
+                with (
+                    mock.patch("getpass.getpass", return_value="sk-or"),
+                    mock.patch.object(ui, "ask_secret", return_value="sk-or"),
+                    mock.patch.object(
+                        configure, "verify_api_key", return_value=("ok", "")
+                    ),
+                    mock.patch.object(
+                        configure, "pick_model_interactive", return_value=picked
+                    ),
+                    mock.patch.object(app._Transition, "__enter__", interrupted),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    cfg = configure.gather_backend_choice("openrouter", self.raw())
+                self.assertEqual(sent, ["openrouter"])  # it arrived mid-restore
+                self.assertIsNone(cfg)  # and counts as a cancel
+                self.assertEqual(
+                    {k: v for k, v in vars(backends).items() if k.isupper()}, session
+                )
+                self.assertNotIn("OPENROUTER_API_KEY", os.environ)
+
+    def test_ctrl_c_right_after_the_file_is_replaced_leaves_session_and_file_agreeing(
+        self,
+    ):
+        backends.save_config(
+            {"backend": "openai", "model": "gpt-x", "api_key": "sk-openai"}
+        )
+        self.restart()
+        replace = os.replace
+
+        def replaced(*names):
+            """Replace the file, then have Ctrl-C arrive at once."""
+            replace(*names)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        choice = {"backend": "openrouter", "model": "a/b", "api_key": "sk-or"}
+        with (
+            mock.patch.object(os, "replace", replaced),
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),  # raised, once both have changed
+        ):
+            configure.persist_backend_choice(choice, self.raw())
+        self.assertEqual(self.saved(), choice)
+        self.assertEqual(
+            (backends.BACKEND, backends.MODEL, backends.API_KEY),
+            ("openrouter", "a/b", "sk-or"),
+        )
+        # Waiting for the lock is still interruptible, and changes nothing.
+        before = backends.CONFIG_FILE.read_bytes()
+
+        def waiting():
+            """Stand in for a lock another session holds; Ctrl-C arrives meanwhile."""
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(5)
+            raise AssertionError("the wait was not interrupted")
+
+        with (
+            mock.patch.object(backends, "_config_lock", waiting),
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            configure.persist_backend_choice(
+                {"backend": "openai", "model": "gpt-x", "api_key": "sk-openai"},
+                self.raw(),
+            )
+        self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
         self.assertEqual((backends.BACKEND, backends.API_KEY), ("openrouter", "sk-or"))
 
     # --- a settings file that cannot be read is not written over ----------------------

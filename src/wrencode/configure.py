@@ -756,15 +756,31 @@ def _session_snapshot(backend: str) -> Callable[[], None]:
     env_key = os.environ.get(key_env) if key_env else None
 
     def restore() -> None:
-        """Put the session back exactly as it was noted."""
-        if key_env:
-            if env_key is None:
-                os.environ.pop(key_env, None)
-            else:
-                os.environ[key_env] = env_key
-        vars(backends).update(state)
+        """Put the session back exactly as it was noted.
+
+        All of it or none: an interrupt that arrives meanwhile waits until the
+        session is whole again, then is raised.
+        """
+        with _interrupt_guard():
+            if key_env:
+                if env_key is None:
+                    os.environ.pop(key_env, None)
+                else:
+                    os.environ[key_env] = env_key
+            vars(backends).update(state)
 
     return restore
+
+
+def _interrupt_guard() -> Any:
+    """Return the guard that keeps Ctrl-C from splitting a change of several things.
+
+    The one used for changing the open conversation. It starts out holding an
+    interrupt back and delivers it when its block ends.
+    """
+    from .app import _Transition  # app imports this module
+
+    return _Transition()
 
 
 def _merged(cfg: dict[str, str], saved: dict[str, str]) -> dict[str, str]:
@@ -859,6 +875,19 @@ def persist_backend_choice(
     Returns whether the file was written. When it could not be, the choice is
     in use for this session and the user is told it was not saved.
     """
+    # Waiting for the settings lock can be interrupted. From the moment the
+    # lock is had, the file and the session change together: an interrupt in
+    # between waits, and is raised once they agree.
+    guard = _interrupt_guard()
+    with guard:
+        guard.release()
+        return _persist_guarded(cfg, existing, guard)
+
+
+def _persist_guarded(
+    cfg: dict[str, str], existing: dict[str, str] | None, guard: Any
+) -> bool:
+    """Do persist_backend_choice's work; `guard` holds interrupts once it starts."""
     restore = _session_snapshot(cfg.get("backend", ""))
     applied = False
 
@@ -868,6 +897,7 @@ def persist_backend_choice(
         A choice the profile rejects is neither kept nor saved.
         """
         nonlocal applied
+        guard.hold()
         if existing is not None:
             ours = ("backend", *_PROVIDER_SETTINGS)
             saved = {
@@ -1284,7 +1314,11 @@ def gather_backend_choice(
     except (KeyboardInterrupt, EOFError):
         print()
     finally:
-        restore()
+        try:
+            restore()
+        except KeyboardInterrupt:  # it waited for the restore: a cancel
+            model = None
+            print()
     if model is None:
         return None
     cfg["model"] = model
