@@ -13,6 +13,7 @@ import pathlib
 import platform
 import re
 import shutil
+import stat
 import sys
 import time
 import urllib.error
@@ -1512,6 +1513,19 @@ def _same_folder(folder: pathlib.Path, seen: tuple[int, int]) -> bool:
         return False
 
 
+def _is_link(path: pathlib.Path) -> bool:
+    """Say whether a path is a link to somewhere else, not a folder of its own.
+
+    A symlink, or on Windows a directory junction or any other reparse point,
+    which is_symlink() does not report.
+    """
+    try:
+        attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+    except OSError:
+        return False
+    return path.is_symlink() or bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def _typed_delete() -> bool:
     """Ask for the word delete on a line of its own; anything else is a no.
 
@@ -1544,7 +1558,7 @@ def uninstall() -> None:
     folder is a link, and nothing if it is no longer the folder that was listed.
     """
     link = backends.CONFIG_DIR
-    if link.is_symlink():
+    if _is_link(link):
         print(
             f"{YELLOW}Nothing was deleted: {link} is a link to "
             f"{ui.visible(os.path.realpath(link))}. Remove the link or what "
@@ -1584,7 +1598,8 @@ def uninstall() -> None:
             raise SystemExit(1)
         else:
             try:
-                shutil.rmtree(folder)
+                # By the path as given: rmtree refuses a link there itself.
+                shutil.rmtree(link)
             except OSError as err:
                 print(
                     f"{YELLOW}The deletion did not finish: "

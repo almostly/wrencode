@@ -7,6 +7,7 @@ import os
 import pathlib
 import select
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -157,6 +158,32 @@ class Uninstall(unittest.TestCase):
             out, status = self.run_it("uninstall", "delete\n")
         self.assertEqual((self.asked, status), (0, 1))
         self.assertTrue(link.is_symlink())
+
+    def test_a_windows_junction_is_left_alone_like_a_link(self):
+        everything = self.kept()
+        lstat = os.lstat
+
+        def junction(path, *a, **how):
+            """Report the settings folder as Windows reports a directory junction."""
+            real = lstat(path, *a, **how)
+            if pathlib.Path(path) != self.folder:
+                return real
+            return mock.Mock(
+                st_mode=real.st_mode,  # a directory: is_symlink() says no
+                st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            )
+
+        with mock.patch.object(os, "lstat", junction):
+            self.assertFalse(self.folder.is_symlink())
+            out, status = self.run_it("uninstall", "delete\n")
+        self.assertEqual((self.asked, status), (0, 1))
+        self.assertIn(f"Nothing was deleted: {self.folder} is a link to", out)
+        self.assertEqual(self.kept(), everything)
+
+    def test_the_folder_is_removed_by_the_path_as_given(self):
+        with mock.patch.object(shutil, "rmtree") as removed:
+            self.run_it("uninstall", "delete\n")
+        removed.assert_called_once_with(backends.CONFIG_DIR)  # rmtree checks it too
 
     def test_a_folder_that_changed_after_it_was_listed_is_not_deleted(self):
         real = self.home / "real"
