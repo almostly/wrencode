@@ -133,7 +133,7 @@ BACKEND=anthropic python3 -m wrencode
 BACKEND=openai MODEL=gpt-4o python3 -m wrencode
 
 # OpenRouter
-BACKEND=openrouter MODEL=anthropic/claude-3-haiku python3 -m wrencode
+BACKEND=openrouter MODEL=anthropic/claude-haiku-4.5 python3 -m wrencode
 
 # NanoGPT
 BACKEND=nanogpt MODEL=z-ai/glm-5.3-flash-uncensored python3 -m wrencode

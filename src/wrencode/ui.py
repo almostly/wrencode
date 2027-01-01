@@ -1136,6 +1136,51 @@ def ask_line(prompt: str) -> str:
             return ""
 
 
+def ask_secret(prompt: str) -> str | None:
+    """Read a key without showing it. None means Escape: go back.
+
+    Enter ends it, Backspace and Ctrl+U edit, Ctrl+C interrupts as anywhere
+    else. Where the terminal cannot be read key by key (no terminal, Windows),
+    this is getpass, and only Enter on an empty line goes back.
+    """
+    import getpass
+
+    try:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise OSError
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+    except (ImportError, OSError, ValueError):
+        return getpass.getpass(prompt).strip()
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    typed = ""
+    try:
+        tty.setcbreak(fd)
+        while True:
+            key = _read_tty_key(fd)
+            if key == "enter":
+                return typed.strip()
+            if key in ("esc", "ctrl_d", ""):
+                return None
+            if key == "ctrl_c":
+                raise KeyboardInterrupt
+            if key == "backspace":
+                typed = typed[:-1]
+            elif key == "ctrl_u":
+                typed = ""
+            elif key.startswith("paste:"):
+                typed += key[6:]
+            elif len(key) == 1 and key.isprintable():
+                typed += key
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        print()
+
+
 def read_feedback_line() -> str:
     """Read decline feedback after choosing n in the approval picker."""
     with loader_paused():

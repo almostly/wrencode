@@ -51,7 +51,7 @@ With nothing configured, `wrencode` in a terminal opens a short menu:
 
 | Choice | What it does |
 |---|---|
-| Use a local model (Ollama) | Lists the models your Ollama server really has and saves the one you pick. With none, it shows `ollama pull llama3.2`; with no server, `ollama serve`. "Use another address" saves a different server as `ollama_host`. |
+| Use a local model (Ollama) | Lists the chat models your Ollama server really has, with their sizes, and saves the one you pick. The largest that fits in about half this computer's memory is preselected. With none, it shows `ollama pull llama3.2`; with no server, `ollama serve`. "Use another address" saves a different server as `ollama_host`. |
 | Connect ChatGPT | Signs in with your browser if you have not yet, then uses your ChatGPT plan. Needs the `chatgpt` extra. |
 | Open Claude Code | Runs the `claude` command, and returns to the menu when it exits. |
 | Use an API key | Anthropic, OpenAI or OpenRouter. |
@@ -68,8 +68,15 @@ is asked for again and never saved, and a configuration you already had stays
 as it was. If the provider cannot be reached, wrencode says so and asks
 whether to save the key unchecked. The same check applies to `/configure`.
 
-Escape goes back one step. At the top it leaves without saving and prints how
-to start later. Colours follow the terminal, or dark when it does not say;
+The model list comes from the provider. A long one, such as OpenRouter's,
+starts as a few suggestions, the newest plain model of each well-known family,
+with "Show all" one step further; there you can type part of a name to narrow
+it. Only models the provider lists are offered or preselected. If a built-in
+default is no longer in the provider's list, wrencode leaves it out and says
+so, so that it can be reported.
+
+Escape goes back one step, at the hidden key prompt too. At the top it leaves
+without saving and prints how to start later. Colours follow the terminal, or dark when it does not say;
 `/theme light` changes that.
 
 The choice is saved to `~/.wrencode/config.json`. Use `/configure` inside

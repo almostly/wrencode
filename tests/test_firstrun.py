@@ -8,6 +8,8 @@ import os
 import pathlib
 import sys
 import tempfile
+import termios
+import tty
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -18,7 +20,35 @@ from wrencode.auth import chatgpt, claude, manager
 from .support import strip_ansi
 
 ESC = None  # what the picker returns for Escape
+# The real functions, for the tests of them: setUp replaces both for the rest.
+MISSING_PACKAGES = configure.missing_packages
+DISCOVER_OLLAMA = configure.discover_ollama_models
 MENU = ["ollama", "chatgpt", "claude", "key", "more"]
+
+
+# A provider's list as it might arrive: old and new names, variants, aliases.
+OPENROUTER = [
+    "anthropic/claude-3-opus",
+    "anthropic/claude-haiku-4.5",
+    "anthropic/claude-haiku-5.5",
+    "anthropic/claude-sonnet-4.5",
+    "anthropic/claude-sonnet-5.6",
+    "anthropic/claude-sonnet-5.6:thinking",
+    "deepseek/deepseek-chat-v3",
+    "google/gemini-2.5-flash",
+    "google/gemini-3-flash",
+    "google/gemini-3-flash-preview",
+    "google/gemini-3-pro",
+    "meta-llama/llama-3.3-70b-instruct",
+    "meta-llama/llama-4-70b-instruct:free",
+    "openai/gpt-4o-mini",
+    "openai/gpt-5.5",
+    "openai/gpt-5.5-mini",
+    "openai/gpt-5.5-pro",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3-coder",
+    "zzz/cheapest-alias",
+]
 
 
 def found(*models: str, reachable: bool = True) -> configure.ModelDiscovery:
@@ -468,6 +498,268 @@ class FirstRun(unittest.TestCase):
             out = self.leaves("more", 0)
         self.assertIn("install it", out)
 
+    # --- which model is offered -------------------------------------------------------
+
+    def test_suggestions_are_the_newest_plain_model_of_each_family(self):
+        self.assertEqual(
+            configure.suggested_models("openrouter", OPENROUTER),
+            [
+                "anthropic/claude-haiku-5.5",
+                "anthropic/claude-sonnet-5.6",
+                "openai/gpt-5.5-mini",
+                "openai/gpt-5.5",
+                "google/gemini-3-flash",
+                "google/gemini-3-pro",
+                "deepseek/deepseek-chat-v3",
+                "qwen/qwen3-coder",
+                "meta-llama/llama-3.3-70b-instruct",
+            ],
+        )
+        # Nothing is invented: every suggestion is in the list it was given.
+        self.assertEqual(configure.suggested_models("openrouter", ["a/b"]), [])
+        self.assertEqual(configure.suggested_models("ollama", OPENROUTER), [])
+        self.assertEqual(
+            configure.suggested_models("openai", ["gpt-4o-mini", "gpt-5-mini", "o3"]),
+            ["gpt-5-mini"],
+        )
+        only_variants = ["anthropic/claude-haiku-9:free"]
+        self.assertEqual(
+            configure.suggested_models("openrouter", only_variants), only_variants
+        )
+
+    def pick_model(self, backend, live, *choices, typed=()):
+        """Run the model picker over a provider's list; return (model, output)."""
+        answers, typed = list(choices), iter(typed)
+        self.shown.clear()
+        self.initial = []
+
+        def pick(title, options, **kwargs):
+            self.shown.append(list(options))
+            self.initial.append(options[kwargs.get("initial_index", 0)])
+            return answers.pop(0)
+
+        def fetch(*args):
+            if live is not None:
+                configure._LIVE.add(backend)
+            return list(backends.BACKEND_MODELS[backend] if live is None else live)
+
+        with (
+            mock.patch.object(configure, "_fetch_hosted_models", fetch),
+            mock.patch.object(configure, "fetch_openai_models", fetch),
+            mock.patch.object(ui, "pick_from_list", pick),
+            mock.patch.object(ui, "ask_line", side_effect=lambda *a: next(typed)),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            model = configure.pick_model_interactive(backend)
+        self.assertEqual(answers, [])
+        return model, strip_ansi(out.getvalue())
+
+    def test_a_retired_default_is_never_offered_or_preselected(self):
+        default = backends.BACKEND_SPECS["openrouter"]["model"]
+        live = [m for m in OPENROUTER if m != default]
+        backends.apply_backend("openrouter", "", "sk-x")
+        self.assertEqual(backends.MODEL, default)  # what setup starts from
+        model, out = self.pick_model("openrouter", live, 0)
+        self.assertEqual(model, "anthropic/claude-haiku-5.5")
+        for options in self.shown:
+            self.assertNotIn(default, options)
+        self.assertIn(self.initial[0], live)
+        self.assertIn(f"openrouter no longer lists {default}", out)
+        self.assertIn("Please report this", out)
+
+    def test_every_preselected_model_is_one_the_provider_lists(self):
+        cases = {
+            "openrouter": OPENROUTER,
+            "openai": ["gpt-5-mini", "gpt-5", "o3"],  # the built-in default is gone
+            "nanogpt": ["z/only-model"],
+        }
+        for backend, live in cases.items():
+            with self.subTest(backend=backend):
+                backends.apply_backend(backend, "", "sk-x")
+                model, _ = self.pick_model(backend, live, 0)
+                self.assertIn(self.initial[0], live)
+                self.assertIn(model, live)
+
+    def test_a_long_list_starts_short_and_the_rest_is_one_step_on(self):
+        backends.apply_backend("openrouter", "", "sk-x")
+        model, _ = self.pick_model("openrouter", OPENROUTER, 0)
+        short = self.shown[0]
+        self.assertEqual(len(short), 9 + 2)
+        self.assertEqual(
+            short[-2:], ["Show all 20 models", configure.CUSTOM_MODEL_OPTION]
+        )
+        self.assertNotIn("zzz/cheapest-alias", short)
+        # Show all, narrowed by part of a name, then one of the matches.
+        model, _ = self.pick_model(
+            "openrouter",
+            OPENROUTER,
+            short.index("Show all 20 models"),
+            1,
+            typed=["gemini"],
+        )
+        self.assertEqual(
+            self.shown[1],
+            [m for m in OPENROUTER if "gemini" in m],
+        )
+        self.assertEqual(model, "google/gemini-3-flash")
+        # A part that matches nothing asks again; Enter shows everything; Escape
+        # there comes back to the short list.
+        model, out = self.pick_model(
+            "openrouter",
+            OPENROUTER,
+            len(short) - 2,
+            ESC,
+            ESC,
+            typed=["nothing-like-this", ""],
+        )
+        self.assertIsNone(model)
+        self.assertIn("No model name contains nothing-like-this", out)
+        self.assertEqual(self.shown[1], OPENROUTER)
+        self.assertEqual(self.shown[2], short)
+
+    def test_a_short_list_and_an_offline_list_are_shown_whole(self):
+        backends.apply_backend("openrouter", "", "sk-x")
+        model, out = self.pick_model("openrouter", None, 0)  # provider not reached
+        fallback = backends.BACKEND_MODELS["openrouter"]
+        self.assertEqual(self.shown[0], [*fallback, configure.CUSTOM_MODEL_OPTION])
+        self.assertEqual(model, backends.BACKEND_SPECS["openrouter"]["model"])
+        self.assertNotIn("no longer lists", out)
+
+    def test_a_model_the_user_chose_stays_offered_and_selected(self):
+        backends.apply_backend("openrouter", "my/own-model", "sk-x")
+        self.pick_model("openrouter", OPENROUTER[:5], 0)
+        self.assertEqual(self.initial[0], "my/own-model")
+        backends.apply_backend("openrouter", "qwen/qwen3-coder", "sk-x")
+        self.pick_model("openrouter", OPENROUTER, 0)
+        self.assertEqual(self.initial[0], "qwen/qwen3-coder")
+        self.assertEqual(self.shown[0][0], "qwen/qwen3-coder")
+
+    def test_built_in_defaults_are_in_their_own_fallback_lists(self):
+        for backend, models in backends.BACKEND_MODELS.items():
+            with self.subTest(backend=backend):
+                self.assertEqual(backends.BACKEND_SPECS[backend]["model"], models[0])
+        self.assertNotIn("claude-3-haiku", repr(backends.BACKEND_MODELS))
+
+    # --- which local model is preselected ---------------------------------------------
+
+    def test_ollama_preselects_the_most_capable_model_that_fits(self):
+        gb = 10**9
+        models = ["qwen3:0.6b", "qwen3:4b", "big:70b"]
+        sizes = {"qwen3:0.6b": gb // 2, "qwen3:4b": 3 * gb, "big:70b": 40 * gb}
+        with mock.patch.object(firstrun, "_memory", return_value=16 * gb):
+            self.assertEqual(firstrun._preferred(models, sizes), 1)  # 70b is too big
+        with mock.patch.object(firstrun, "_memory", return_value=128 * gb):
+            self.assertEqual(firstrun._preferred(models, sizes), 2)
+        with mock.patch.object(firstrun, "_memory", return_value=0):  # not known
+            self.assertEqual(firstrun._preferred(models, sizes), 2)
+        with mock.patch.object(firstrun, "_memory", return_value=gb // 10):
+            self.assertEqual(firstrun._preferred(models, sizes), 0)  # nothing fits
+        self.assertEqual(firstrun._preferred(models, {}), 0)  # sizes not told
+        self.assertGreater(firstrun._memory(), 0)
+
+    def test_ollama_list_shows_sizes_and_leaves_embedding_models_out(self):
+        gb = 10**9
+        reply = configure.ModelDiscovery(
+            ["mxbai-embed-large:latest", "nomic-embed-text", "qwen3:0.6b", "qwen3:4b"],
+            True,
+            sizes={"qwen3:0.6b": gb // 2, "qwen3:4b": 3 * gb, "nomic-embed-text": gb},
+        )
+        seen = {}
+
+        def pick(title, options, **kwargs):
+            if "Choose a model" in title:
+                seen.update(kwargs, options=options)
+                return kwargs["initial_index"]
+            return 0
+
+        with (
+            mock.patch.object(
+                configure, "discover_ollama_models", side_effect=lambda *a, **k: reply
+            ),
+            mock.patch.object(firstrun, "_memory", return_value=16 * gb),
+            mock.patch.object(ui, "pick_from_list", pick),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(
+                strip_ansi(firstrun._ollama_entry().note), "ready: 2 models installed"
+            )
+            firstrun.run()
+        self.assertEqual(
+            seen["options"], ["qwen3:0.6b", "qwen3:4b", "Use another address"]
+        )
+        self.assertEqual(
+            [strip_ansi(x) for x in seen["labels"]],
+            [
+                "qwen3:0.6b           0.5 GB",
+                "qwen3:4b             3.0 GB",
+                "Use another address",
+            ],
+        )
+        self.assertEqual(self.saved()["model"], "qwen3:4b")  # Enter takes the 4b
+
+    def test_ollama_probe_reads_sizes(self):
+        body = json.dumps(
+            {
+                "models": [
+                    {"name": "a", "size": 5},
+                    {"name": "b"},
+                    {"name": "c", "size": "x"},
+                ]
+            }
+        ).encode()
+        with mock.patch.object(configure, "open_url") as opened:
+            opened.return_value.__enter__.return_value = io.BytesIO(body)
+            reply = DISCOVER_OLLAMA("http://127.0.0.1:1")
+        self.assertEqual((reply.models, reply.sizes), (["a", "b", "c"], {"a": 5}))
+
+    # --- the hidden key prompt --------------------------------------------------------
+
+    def secret(self, *keys):
+        """Type keys at the hidden prompt of a terminal; return (answer, screen)."""
+        feed = iter(keys)
+        screen = io.StringIO()
+        screen.isatty = lambda: True
+        with (
+            mock.patch("sys.stdout", screen),
+            mock.patch("sys.stdin", mock.Mock(isatty=lambda: True, fileno=lambda: 0)),
+            mock.patch.object(termios, "tcgetattr", return_value=[]),
+            mock.patch.object(termios, "tcsetattr") as restored,
+            mock.patch.object(tty, "setcbreak"),
+            mock.patch.object(ui, "_read_tty_key", side_effect=lambda fd: next(feed)),
+        ):
+            try:
+                answer = ui.ask_secret("key: ")
+            finally:
+                restored.assert_called_once()  # the terminal is put back
+        return answer, screen.getvalue()
+
+    def test_escape_at_the_hidden_key_prompt_goes_back(self):
+        self.assertEqual(self.secret("s", "k", "esc")[0], None)
+        answer, screen = self.secret("s", "k", "-", "x", "backspace", "1", "enter")
+        self.assertEqual(answer, "sk-1")
+        self.assertNotIn("sk-1", screen)  # never echoed
+        self.assertEqual(self.secret("a", "ctrl_u", "paste: sk-2 ", "enter")[0], "sk-2")
+        self.assertEqual(self.secret("enter")[0], "")
+        with self.assertRaises(KeyboardInterrupt):
+            self.secret("a", "ctrl_c")
+        with mock.patch("getpass.getpass", side_effect=None, return_value=" typed "):
+            self.assertEqual(ui.ask_secret("key: "), "typed")  # no terminal: getpass
+
+    def test_escape_at_the_key_step_returns_to_the_menu(self):
+        with mock.patch.object(ui, "ask_secret", return_value=None):
+            self.leaves("key", 1)
+        answers = iter(["sk-bad", None])  # Escape when asked again
+        with (
+            mock.patch.object(ui, "ask_secret", side_effect=lambda *a: next(answers)),
+            mock.patch.object(
+                configure,
+                "verify_api_key",
+                side_effect=None,
+                return_value=("invalid", "HTTP 401"),
+            ),
+        ):
+            self.leaves("key", 1)
+
     # --- who never sees the menu -------------------------------------------------------
 
     def test_existing_setups_and_scripts_never_see_the_menu(self):
@@ -486,9 +778,9 @@ class FirstRun(unittest.TestCase):
             ):
                 configure.resolve_configuration()  # a named connection
             select.assert_called_once_with("chatgpt")
-            for interactive, tty in ((False, True), (True, False)):
+            for interactive, terminal in ((False, True), (True, False)):
                 with (
-                    mock.patch.object(sys.stdin, "isatty", return_value=tty),
+                    mock.patch.object(sys.stdin, "isatty", return_value=terminal),
                     redirect_stdout(io.StringIO()) as out,
                     self.assertRaises(SystemExit) as stop,
                 ):
@@ -504,21 +796,18 @@ class FirstRun(unittest.TestCase):
     # --- packages ----------------------------------------------------------------------
 
     def test_missing_packages_names_the_exact_command(self):
-        mock.patch.stopall()
         with mock.patch("importlib.util.find_spec", return_value=None):
-            said = configure.missing_packages("chatgpt")
-            self.assertIn("pip install 'wrencode[chatgpt]'", said)
             self.assertIn(
-                "pip install 'wrencode[mlx]'", configure.missing_packages("mlx")
+                "pip install 'wrencode[chatgpt]'", MISSING_PACKAGES("chatgpt")
             )
+            self.assertIn("pip install 'wrencode[mlx]'", MISSING_PACKAGES("mlx"))
             with mock.patch.object(configure, "is_frozen", return_value=True):
                 self.assertIn(
-                    "standalone program does not carry",
-                    configure.missing_packages("chatgpt"),
+                    "standalone program does not carry", MISSING_PACKAGES("chatgpt")
                 )
-        self.assertEqual(configure.missing_packages("ollama"), "")
+            self.assertEqual(MISSING_PACKAGES("ollama"), "")  # needs nothing
         with mock.patch("importlib.util.find_spec", return_value=object()):
-            self.assertEqual(configure.missing_packages("chatgpt"), "")
+            self.assertEqual(MISSING_PACKAGES("chatgpt"), "")
 
 
 if __name__ == "__main__":

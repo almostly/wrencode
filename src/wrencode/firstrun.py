@@ -59,6 +59,39 @@ def _chat_models(models: list[str]) -> list[str]:
     return [m for m in models if "embed" not in m.lower()]
 
 
+def _memory() -> int:
+    """Return this computer's memory in bytes, or 0 where that cannot be read."""
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, ValueError, OSError):
+        return 0
+
+
+def _preferred(models: list[str], sizes: dict[str, int]) -> int:
+    """Choose which installed model to preselect: the most capable that fits.
+
+    Size on disk stands in for capability. The largest model is preferred,
+    unless it is more than about half this computer's memory, where it would
+    run slowly or not at all. With no sizes known, the first in the list.
+    """
+    known = [m for m in models if sizes.get(m)]
+    if not known:
+        return 0
+    limit = _memory() * 0.6
+    fits = [m for m in known if not limit or sizes[m] <= limit]
+    best = (
+        max(fits, key=lambda m: sizes[m])
+        if fits
+        else min(known, key=lambda m: sizes[m])
+    )
+    return models.index(best)
+
+
+def _sized(models: list[str], sizes: dict[str, int]) -> list[tuple[str, str]]:
+    """Pair each model with its size on disk, where the server told it."""
+    return [(m, f"{sizes[m] / 1e9:.1f} GB" if sizes.get(m) else "") for m in models]
+
+
 def _ollama_entry() -> Entry:
     """Ask the local Ollama server, briefly, which models it has."""
     found = configure.discover_ollama_models(timeout=1.5)
@@ -154,6 +187,8 @@ def _ollama() -> bool:
             idx = ui.pick_from_list(
                 f"Choose a model (Ollama at {address})",
                 [*found.models, other],
+                labels=_table([*_sized(found.models, found.sizes), (other, "")]),
+                initial_index=_preferred(found.models, found.sizes),
                 escape=_BACK,
             )
             if idx is None:
@@ -263,7 +298,7 @@ def _api_key() -> bool:
     )
     if idx is None:
         return False
-    ui.print_system("The key is checked before it is saved. Enter alone goes back.")
+    ui.print_system("The key is checked before it is saved. Esc goes back.")
     return configure.setup_backend(KEY_PROVIDERS[idx])
 
 

@@ -7,7 +7,6 @@ API-key prompts and verification, model lists, and the saved config in ~/.wrenco
 from __future__ import annotations
 
 import contextlib
-import getpass
 import json
 import os
 import pathlib
@@ -19,7 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from . import backends, ui
@@ -39,6 +38,7 @@ class ModelDiscovery:
     models: list[str]
     reachable: bool
     error: str = ""
+    sizes: dict[str, int] = field(default_factory=dict)  # bytes on disk, if told
 
 
 def catalog_endpoint(address: str) -> str:
@@ -173,6 +173,58 @@ def missing_packages(backend: str) -> str:
     return f"This needs an optional package. Install it with: {command}"
 
 
+# Backends whose model list, this run, came from the provider and not from the
+# built-in fallback. Only then is it known which names the provider still has.
+_LIVE: set[str] = set()
+
+# What to offer first from a long live list, by backend: one pattern per family,
+# most useful first. The newest plain model of each family is suggested. A
+# pattern names a family and never a version, so nothing here goes stale when
+# a model is retired; it can only stop matching, and then it is left out.
+_FAMILIES: dict[str, tuple[str, ...]] = {
+    "openrouter": (
+        r"anthropic/claude-haiku-",
+        r"anthropic/claude-sonnet-",
+        r"openai/gpt-\d[\d.]*-mini$",
+        r"openai/gpt-\d[\d.]*$",
+        r"google/gemini-[\d.]+-flash$",
+        r"google/gemini-[\d.]+-pro$",
+        r"deepseek/deepseek-",
+        r"qwen/qwen",
+        r"meta-llama/llama-",
+    ),
+    "openai": (r"gpt-\d[\d.]*-mini$", r"gpt-\d[\d.]*$", r"gpt-\d[\d.]*-nano$"),
+    "anthropic": (r"claude-sonnet-", r"claude-opus-", r"claude-haiku-"),
+}
+_FAMILIES[backends.AGENT_SDK_BACKEND] = _FAMILIES["anthropic"]
+_VARIANT = re.compile(r":|preview|beta|exp\b|latest|free", re.IGNORECASE)
+LONG_LIST = 12  # more models than this are offered as a short list first
+
+
+def suggested_models(backend: str, models: list[str]) -> list[str]:
+    """Pick the few models worth offering first, all taken from `models`.
+
+    For each family the backend lists, the newest plain one: highest version
+    numbers, then the shortest name, with previews and priced variants used
+    only when a family has nothing else.
+    """
+
+    def newest(ids: list[str]) -> str:
+        """Return the id with the highest version, shortest name on a tie."""
+        return max(
+            ids,
+            key=lambda m: ([int(n) for n in re.findall(r"\d+", m)], -len(m)),
+        )
+
+    picked: list[str] = []
+    for pattern in _FAMILIES.get(backend, ()):
+        family = [m for m in models if re.match(pattern, m)]
+        plain = [m for m in family if not _VARIANT.search(m)]
+        if family and (choice := newest(plain or family)) not in picked:
+            picked.append(choice)
+    return picked
+
+
 def _read_models_cache(cache: pathlib.Path) -> list[str] | None:
     """Return cached model ids if the cache file is fresh (<24h), else None."""
     if not cache.exists():
@@ -273,6 +325,7 @@ def _fetch_hosted_models(
     fallback = list(backends.BACKEND_MODELS.get(backend, []))
     cached = _read_models_cache(cache)
     if cached is not None:
+        _LIVE.add(backend)
         return cached
 
     key = _api_key_for_backend(backend)
@@ -286,6 +339,7 @@ def _fetch_hosted_models(
         entries = data.get("data", [])
         ids = sorted(m.get("id", "") for m in entries if m.get("id"))
         if ids:
+            _LIVE.add(backend)
             _write_models_cache(cache, ids)
             _save_catalog_prices(backend, entries)
         return ids or fallback
@@ -299,6 +353,7 @@ def fetch_anthropic_models() -> list[str]:
     fallback = list(backends.BACKEND_MODELS.get("anthropic", []))
     cached = _read_models_cache(backends.ANTHROPIC_MODELS_CACHE)
     if cached is not None:
+        _LIVE.update(backends.ANTHROPIC_KEY_BACKENDS)
         return cached
 
     key = _api_key_for_backend(
@@ -330,6 +385,7 @@ def fetch_anthropic_models() -> list[str]:
                 break
             after = data["last_id"]
         if ids:
+            _LIVE.update(backends.ANTHROPIC_KEY_BACKENDS)
             _write_models_cache(backends.ANTHROPIC_MODELS_CACHE, ids)
         return ids or fallback
     except Exception as err:  # any failure falls back to the built-in list
@@ -342,6 +398,7 @@ def fetch_openai_models() -> list[str]:
     fallback = list(backends.BACKEND_MODELS.get("openai", []))
     cached = _read_models_cache(backends.OPENAI_MODELS_CACHE)
     if cached is not None:
+        _LIVE.add("openai")
         return cached
 
     key = _api_key_for_backend("openai")
@@ -378,6 +435,7 @@ def fetch_openai_models() -> list[str]:
             if m.get("id") and not any(s in m["id"].lower() for s in skip_substrings)
         )
         if ids:
+            _LIVE.add("openai")
             _write_models_cache(backends.OPENAI_MODELS_CACHE, ids)
         return ids or fallback
     except Exception as err:  # any failure falls back to the built-in list
@@ -412,7 +470,12 @@ def discover_ollama_models(host: str = "", timeout: float = 5) -> ModelDiscovery
         with open_url(f"{base}/api/tags", timeout=timeout) as resp:
             data = json.load(resp)
         names = backends._catalog_model_ids(data, "models", "name")
-        return ModelDiscovery(names, True)
+        sizes = {
+            entry["name"]: entry["size"]
+            for entry in data["models"]
+            if isinstance(entry.get("size"), int)
+        }
+        return ModelDiscovery(names, True, sizes=sizes)
     except urllib.error.HTTPError as err:
         err.close()
         return ModelDiscovery([], False, f"HTTP {err.code}")
@@ -453,6 +516,7 @@ def fetch_openai_compatible_models() -> list[str]:
 def list_models_for_backend(backend: str) -> list[str]:
     """Return selectable models for a backend (includes a custom-id option)."""
     spec = backends.BACKEND_SPECS[backend]
+    _LIVE.discard(backend)  # set again below if the provider answers
     if backend == "chatgpt":
         return responses.models()
     if backend in backends.ANTHROPIC_KEY_BACKENDS:
@@ -474,7 +538,11 @@ def list_models_for_backend(backend: str) -> list[str]:
         models = [spec["model"]] if spec["model"] else []
     models = list(dict.fromkeys(models))
     current = backends.MODEL if backend == backends.BACKEND else spec["model"]
-    if current and current not in models:
+    # A model the user chose is always offered. The built-in default is not
+    # added to a list the provider just sent without it: it has been retired
+    # there, and choosing it would only fail at the first message.
+    retired = backend in _LIVE and current == spec["model"]
+    if current and current not in models and not retired:
         models.insert(0, current)
     if CUSTOM_MODEL_OPTION not in models:
         models.append(CUSTOM_MODEL_OPTION)
@@ -503,10 +571,10 @@ def _prompt_api_key_if_needed(
         return
     key_env = spec["key_env"]
     if env_key := os.environ.get(key_env):
-        key = getpass.getpass(
+        key = _ask_key(
             f"{BLUE}❯{RESET} {key_env} found in environment (…{env_key[-4:]}). "
             "Enter to use it, or paste a new key (input hidden): "
-        ).strip()
+        )
         if key:
             _use_entered_key(key_env, key, cfg)
         else:
@@ -517,14 +585,20 @@ def _prompt_api_key_if_needed(
         existing.get("api_key", "") if existing.get("backend") == backend else ""
     )
     keep_hint = " (leave blank to keep saved key)" if saved_key else ""
-    key = getpass.getpass(
-        f"{BLUE}❯{RESET} {key_env}{keep_hint} (input hidden): "
-    ).strip()
+    key = _ask_key(f"{BLUE}❯{RESET} {key_env}{keep_hint} (input hidden): ")
     if key:
         _use_entered_key(key_env, key, cfg)
     elif saved_key:
         cfg["api_key"] = saved_key
         ui.print_system(f"✓ Keeping saved {key_env}")
+
+
+def _ask_key(prompt: str) -> str:
+    """Read a key unseen. Escape leaves the whole step, as Ctrl+C does."""
+    key = ui.ask_secret(prompt)
+    if key is None:
+        raise EOFError
+    return key
 
 
 def _use_entered_key(key_env: str, key: str, cfg: dict[str, str]) -> None:
@@ -683,24 +757,77 @@ def verify_api_key() -> tuple[str, str]:
 
 
 def pick_model_interactive(backend: str) -> str | None:
-    """Arrow-key model picker for a backend; returns model id or None."""
+    """Arrow-key model picker for a backend; returns model id or None.
+
+    A long list is offered as a few suggestions first, with the whole list one
+    step further. What is preselected always comes from the list shown: the
+    model in use if it is there, else the first suggestion.
+    """
     models = list_models_for_backend(backend)
-    labels = _model_labels(backend, models)
-    initial = models.index(backends.MODEL) if backends.MODEL in models else 0
-    idx = ui.pick_from_list(
-        f"Choose model ({backend})",
-        models,
-        labels=labels,
-        initial_index=initial,
+    spec = backends.BACKEND_SPECS[backend]
+    real = [m for m in models if m != CUSTOM_MODEL_OPTION]
+    if backend in _LIVE and spec["model"] and spec["model"] not in real:
+        ui.print_system(
+            f"{backend} no longer lists {spec['model']}, the built-in default, "
+            "so it is not offered. Please report this to the wrencode project."
+        )
+    short = suggested_models(backend, real)
+    # The model in use leads the list when the user chose it. The built-in
+    # default that setup starts from is only a suggestion like any other.
+    saved = backends.load_config()
+    chosen = spec["model"] != backends.MODEL or (
+        saved.get("backend") == backend and saved.get("model") == backends.MODEL
     )
-    if idx is None:
-        return None
-    choice = models[idx]
+    current = backends.MODEL if backends.MODEL in real and chosen else ""
+    while True:
+        if len(real) > LONG_LIST and short:
+            more = f"Show all {len(real)} models"
+            shown = list(dict.fromkeys(([current] if current else []) + short))
+            options = [*shown, more, CUSTOM_MODEL_OPTION]
+            initial = 0
+        else:
+            more = ""
+            options = models
+            initial = models.index(current or (short or real or models)[0])
+        idx = ui.pick_from_list(
+            f"Choose model ({backend})",
+            options,
+            labels=_model_labels(backend, options),
+            initial_index=initial,
+        )
+        if idx is None:
+            return None
+        choice = options[idx]
+        if more and choice == more:
+            picked = _pick_from_all(backend, real)
+            if picked is None:
+                continue  # Escape there comes back to the short list
+            return picked
+        break
     if choice == CUSTOM_MODEL_OPTION:
-        default = backends.BACKEND_SPECS[backend]["model"]
+        default = spec["model"] if spec["model"] in real or not real else real[0]
         custom = input(f"{BLUE}❯{RESET} model id [{default}]: ").strip()
         return custom or default
     return choice
+
+
+def _pick_from_all(backend: str, models: list[str]) -> str | None:
+    """Offer every model, narrowed first by part of a name when there are many."""
+    while True:
+        part = ui.ask_line(
+            f"Part of a name to narrow {len(models)} models, or Enter for all: "
+        ).strip()
+        matches = [m for m in models if part.lower() in m.lower()]
+        if matches:
+            break
+        ui.print_system(f"No model name contains {ui.visible(part)}.")
+    idx = ui.pick_from_list(
+        f"Choose model ({backend})",
+        matches,
+        labels=_model_labels(backend, matches),
+        escape="goes back",
+    )
+    return None if idx is None else matches[idx]
 
 
 def _model_labels(backend: str, models: list[str]) -> list[str]:
@@ -838,9 +965,9 @@ def _credential_accepted(
                 return False
             cfg["anthropic_workspace_id"] = ws
         else:
-            key = getpass.getpass(
-                f"{BLUE}❯{RESET} {name} again, or Enter to go back (input hidden): "
-            ).strip()
+            key = ui.ask_secret(
+                f"{BLUE}❯{RESET} {name} again, or Esc to go back (input hidden): "
+            )
             if not key:
                 return False
             _use_entered_key(spec["key_env"], key, cfg)
