@@ -34,7 +34,12 @@ def _optional_int(
 # Tools
 # -----------------------------------------------------------------------------------------------
 def read(args: dict[str, Any]) -> str:
-    """Read a file with line numbers or list a directory."""
+    """Read a file with line numbers or list a directory.
+
+    `offset` is the number of the first line to return, counted from 1 as the
+    numbers shown are, so a line seen in one read can be asked for in the
+    next. Leaving it out, or 0, starts at the first line.
+    """
     from .. import app
 
     path = app.resolve_tool_path(_require_str(args, "path"))
@@ -50,9 +55,13 @@ def read(args: dict[str, Any]) -> str:
     if size > app.MAX_READ_BYTES:
         return f"error: file too large ({size} bytes, max {app.MAX_READ_BYTES})"
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-    offset = _optional_int(args, "offset", 0) or 0
-    if not (0 <= offset <= len(lines)):
-        return f"error: offset {offset} out of range (file has {len(lines)} lines)"
+    first = _optional_int(args, "offset", 0) or 1
+    if not (1 <= first <= len(lines) + 1):
+        return (
+            f"error: offset {first} out of range (file has {len(lines)} lines; "
+            "offset is the first line to read, counted from 1)"
+        )
+    offset = first - 1  # lines before the first one asked for
     limit_val = _optional_int(args, "limit")
     cap = min(
         limit_val
@@ -65,7 +74,10 @@ def read(args: dict[str, Any]) -> str:
         for i, line in enumerate(lines[offset : offset + cap])
     )
     if offset + cap < len(lines):
-        out += f"\n... ({len(lines) - offset - cap} more lines; use offset/limit or raise MAX_READ_LINES)"
+        out += (
+            f"\n... ({len(lines) - offset - cap} more lines; continue with "
+            f"offset={offset + cap + 1}, or raise MAX_READ_LINES)"
+        )
     return out
 
 

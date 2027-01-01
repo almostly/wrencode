@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import os
@@ -19,6 +20,52 @@ from wrencode import (
     backends,
     sandbox,
 )
+
+
+class TestReadLineNumbers(unittest.TestCase):
+    """Line numbers mean one thing everywhere: the first line is 1."""
+
+    def setUp(self):
+        """Write a seven-line file in a workspace of its own."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.file = pathlib.Path(folder.name).resolve() / "f.txt"
+        self.file.write_text("".join(f"line{n}\n" for n in range(1, 8)))
+        patch = mock.patch.dict(
+            os.environ, {"WRENCODE_WORKSPACE": str(self.file.parent)}
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def read(self, **args):
+        """Call the read tool on the file."""
+        return app.TOOLS["read"][2]({"path": str(self.file), **args})
+
+    def test_offset_is_the_number_of_the_first_line_shown(self):
+        self.assertEqual(
+            self.read(offset=4, limit=2).split("\n")[:2], ["   4| line4", "   5| line5"]
+        )
+        for start in ({}, {"offset": 0}, {"offset": 1}, {"offset": None}):
+            with self.subTest(start=start):
+                self.assertTrue(self.read(limit=1, **start).startswith("   1| line1"))
+        self.assertEqual(self.read(offset=7), "   7| line7\n")
+        self.assertEqual(self.read(offset=8), "")  # just past the end: nothing more
+        self.assertIn("offset 9 out of range (file has 7 lines", self.read(offset=9))
+        self.assertIn("out of range", self.read(offset=-1))
+
+    def test_the_hint_for_more_gives_an_offset_that_continues_without_a_gap(self):
+        shown = self.read(offset=2, limit=3)
+        self.assertIn("(3 more lines; continue with offset=5,", shown)
+        self.assertTrue(self.read(offset=5).startswith("   5| line5"))
+
+    def test_search_results_edit_hints_and_prompts_count_the_same_way(self):
+        found = app.TOOLS["grep"][2]({"pat": "line4", "path": str(self.file)})
+        self.assertIn("4:line4", found)  # the number grep gives is the one read takes
+        self.assertIn("counted from 1", app.TOOLS["read"][0])
+        prompt = inspect.getsource(app.build_system_prompt)  # as written
+        self.assertIn('"offset": 1, "limit": 20', prompt)
+        self.assertNotIn('"offset": 0', prompt)
+        self.assertIn("offset is the first line to read, counted from 1", prompt)
 
 
 class TestToolArgs(unittest.TestCase):
