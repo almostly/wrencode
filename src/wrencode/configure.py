@@ -342,8 +342,6 @@ def _api_key_for_backend(backend: str) -> str:
         return backends.API_KEY
     if env_key := backends._env_api_key(backend):
         return env_key
-    if backend == backends.BACKEND and backends.API_KEY:
-        return backends.API_KEY
     cfg = backends.load_config()
     if cfg.get("backend") == backend:
         return cfg.get("api_key", "")
@@ -623,14 +621,7 @@ def _prompt_api_key_if_needed(
             f"{BLUE}❯{RESET} {key_env} found in environment (…{env_key[-4:]}). "
             "Enter to use it, or paste a new key (input hidden): "
         )
-        if key and key != env_key:
-            _use_entered_key(key_env, key, cfg)
-        else:
-            # The environment's key is the choice: it is used from there and
-            # never written to the file, and a key saved earlier to stand in
-            # for it is dropped, so a later start cannot use another one.
-            cfg["api_key"] = cfg["api_key_overrides_env"] = ""
-            ui.print_system(f"✓ Using {key_env} from environment")
+        _use_entered_key(key_env, key, cfg)
         return
     saved_key = (
         existing.get("api_key", "") if existing.get("backend") == backend else ""
@@ -653,10 +644,21 @@ def _ask_key(prompt: str) -> str:
 
 
 def _use_entered_key(key_env: str, key: str, cfg: dict[str, str]) -> None:
-    """Save a key typed in /configure so it beats a stale one in the env or .env."""
+    """Record the key given at any key prompt, the first or a retry.
+
+    Nothing, or the environment's own key pasted, means the environment's key:
+    it is used from there and never written to the file, and a key saved
+    earlier to stand in for it is dropped. Any other key is saved, and beats a
+    different one in the environment or .env.
+    """
+    env_key = os.environ.get(key_env, "")
+    if env_key and key in ("", env_key):
+        cfg["api_key"] = cfg["api_key_overrides_env"] = ""
+        ui.print_system(f"✓ Using {key_env} from environment")
+        return
     cfg["api_key"] = key
     cfg["api_key_overrides_env"] = ""
-    if os.environ.get(key_env) and os.environ[key_env] != key:
+    if env_key:
         cfg["api_key_overrides_env"] = "1"
         ui.print_system(
             f"✓ Saved key will be used instead of {key_env} from the environment"
@@ -723,6 +725,13 @@ def _merged(cfg: dict[str, str], saved: dict[str, str]) -> dict[str, str]:
     for name in ("anthropic_workspace_id", "api_key", "api_key_overrides_env"):
         if name in cfg and not cfg[name]:
             merged.pop(name, None)
+    # Every write of the file passes here, so this holds whatever prompt or
+    # caller the key came from: the environment's key stays in the environment.
+    spec = backends.BACKEND_SPECS.get(merged.get("backend", ""), {})
+    env_key = os.environ.get(spec.get("key_env", "") or "", "")
+    if env_key and merged.get("api_key") == env_key:
+        del merged["api_key"]
+        merged.pop("api_key_overrides_env", None)
     return merged
 
 

@@ -654,6 +654,40 @@ class FirstRun(unittest.TestCase):
         self.assertEqual(self.saved(), old)
         everywhere("sk-saved-A")
 
+    def test_the_environment_key_is_never_saved_from_any_prompt(self):
+        old = {
+            "backend": "openai",
+            "model": "gpt-x",
+            "api_key": "sk-saved-A",
+            "api_key_overrides_env": "1",
+        }
+        cases = {
+            "first prompt": ["sk-env-B"],
+            "first retry": ["sk-bad-C", "sk-env-B"],
+            "last retry": ["sk-bad-C", "sk-bad-D", "sk-env-B"],
+        }
+        for where, typed in cases.items():
+            with self.subTest(where=where):
+                backends.save_config(old)
+                os.environ["OPENAI_API_KEY"] = "sk-env-B"
+                self.restart()
+                self.assertEqual(self.rechoose_openai(typed, {"sk-env-B"}), typed)
+                self.assertEqual(self.sent()[1]["Authorization"], "Bearer sk-env-B")
+                self.assertEqual(self.saved(), {"backend": "openai", "model": "gpt-y"})
+                self.assertNotIn("sk-", backends.CONFIG_FILE.read_text())
+                del os.environ["OPENAI_API_KEY"]  # a fresh start without it
+                self.restart()
+                self.assertEqual(backends.API_KEY, "")
+                self.assertNotIn("sk-env-B", repr(self.sent()[1]))
+        # And with no saved key to begin with, by whatever route a key is saved.
+        backends.save_config({})
+        os.environ["OPENAI_API_KEY"] = "sk-env-B"
+        configure.persist_backend_choice(
+            {"backend": "openai", "model": "m", "api_key": "sk-env-B"}
+        )
+        self.assertEqual(self.saved(), {"backend": "openai", "model": "m"})
+        self.assertEqual(backends.API_KEY, "sk-env-B")
+
     def test_the_same_provider_keeps_its_key_and_workspace(self):
         backends.save_config(
             {
