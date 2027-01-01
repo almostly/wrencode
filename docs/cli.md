@@ -73,7 +73,7 @@ HTTPS or a [loopback SSH forward](../evals/README.md#live-runs).
 `BACKEND=ollama wrencode doctor` checks the catalog at that address.
 
 On first run WrenCode asks you to pick a backend and saves the choice to
-`~/.wrencode/config.json`. Use `/configure` during a session to change it.
+`~/.wrencode/config.json`. Run `wrencode --configure` any time to change it.
 Set `BACKEND` (and the matching API key) in the environment to override the
 saved choice, e.g. for CI.
 
