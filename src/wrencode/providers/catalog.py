@@ -114,7 +114,6 @@ BACKEND_MODELS: dict[str, list[str]] = {
         "anthropic/claude-haiku-4.5",
         "anthropic/claude-sonnet-4.5",
         "openai/gpt-5-mini",
-        "google/gemini-2.5-flash",
         "meta-llama/llama-3.3-70b-instruct",
     ],
     "tinker": [

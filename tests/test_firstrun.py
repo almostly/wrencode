@@ -527,6 +527,74 @@ class FirstRun(unittest.TestCase):
             configure.suggested_models("openrouter", only_variants), only_variants
         )
 
+    def test_guard_and_tool_less_models_are_not_suggested(self):
+        live = [
+            "meta-llama/llama-3.3-70b-instruct",
+            "meta-llama/llama-guard-4-12b",  # a safety classifier, and the newest
+            "openai/gpt-5.5",
+            "openai/gpt-9",  # the provider says it cannot call tools
+            "openai/omni-moderation-latest",
+            "qwen/qwen3-coder",
+            "qwen/qwen9-embedding",
+        ]
+        self.addCleanup(configure._NO_TOOLS.clear)
+        configure._NO_TOOLS["openrouter"] = {"openai/gpt-9"}
+        self.assertEqual(
+            configure.suggested_models("openrouter", live),
+            ["openai/gpt-5.5", "qwen/qwen3-coder", "meta-llama/llama-3.3-70b-instruct"],
+        )
+        configure._NO_TOOLS.clear()  # not told: only the names can say
+        self.assertIn("openai/gpt-9", configure.suggested_models("openrouter", live))
+        # A family with nothing but a guard model suggests nothing, not the guard.
+        self.assertEqual(
+            configure.suggested_models("openrouter", ["meta-llama/llama-guard-4-12b"]),
+            [],
+        )
+        # They all stay under "Show all".
+        backends.apply_backend("openrouter", "", "sk-x")
+        many = [*live, *(f"x/model-{n}" for n in range(10))]
+        self.pick_model(
+            "openrouter", many, len(self.short_of(many)) - 2, ESC, ESC, typed=[""]
+        )
+        self.assertIn("meta-llama/llama-guard-4-12b", self.shown[1])
+        self.assertNotIn("meta-llama/llama-guard-4-12b", self.shown[0])
+
+    def short_of(self, live):
+        """Return the short list the picker shows for a provider's list."""
+        backends.apply_backend("openrouter", "", "sk-x")
+        self.pick_model("openrouter", live, ESC)
+        return self.shown[0]
+
+    def test_tool_support_is_read_from_the_catalog_and_kept_with_the_cache(self):
+        reply = {
+            "data": [
+                {"id": "a/tools", "supported_parameters": ["tools", "temperature"]},
+                {"id": "a/plain", "supported_parameters": ["temperature"]},
+                {"id": "a/unsaid"},
+            ]
+        }
+        cache = self.config / "models.json"
+        self.addCleanup(configure._NO_TOOLS.clear)
+        self.addCleanup(configure._LIVE.clear)
+        backends.apply_backend("openrouter", "", "sk-x")
+        with mock.patch.object(configure, "open_url") as opened:
+            opened.return_value.__enter__.return_value = io.BytesIO(
+                json.dumps(reply).encode()
+            )
+            ids = configure._fetch_hosted_models("openrouter", "https://x", cache, "X")
+        self.assertEqual(ids, ["a/plain", "a/tools", "a/unsaid"])
+        self.assertEqual(configure._NO_TOOLS["openrouter"], {"a/plain"})
+        configure._NO_TOOLS.clear()  # the next run, within the cache's day
+        with mock.patch.object(configure, "open_url", side_effect=AssertionError):
+            configure._fetch_hosted_models("openrouter", "https://x", cache, "X")
+        self.assertEqual(configure._NO_TOOLS["openrouter"], {"a/plain"})
+        self.assertIsNone(configure._without_tools([{"id": "a"}]))  # not told
+
+    def test_openrouter_fallbacks_hold_no_name_reported_missing(self):
+        self.assertNotIn(
+            "google/gemini-2.5-flash", backends.BACKEND_MODELS["openrouter"]
+        )
+
     def pick_model(self, backend, live, *choices, typed=()):
         """Run the model picker over a provider's list; return (model, output)."""
         answers, typed = list(choices), iter(typed)

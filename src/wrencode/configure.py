@@ -198,7 +198,34 @@ _FAMILIES: dict[str, tuple[str, ...]] = {
 }
 _FAMILIES[backends.AGENT_SDK_BACKEND] = _FAMILIES["anthropic"]
 _VARIANT = re.compile(r":|preview|beta|exp\b|latest|free", re.IGNORECASE)
+# Models that are not for holding a conversation with tools, whatever family
+# they belong to: safety classifiers, embedders and the like. Never suggested.
+_NOT_AN_AGENT = re.compile(
+    r"guard|moderation|safety|classif|embed|rerank", re.IGNORECASE
+)
+# Models each provider's own list says cannot call tools. Never suggested.
+_NO_TOOLS: dict[str, set[str]] = {}
 LONG_LIST = 12  # more models than this are offered as a short list first
+
+
+def _without_tools(entries: list[Any]) -> list[str] | None:
+    """Name the models a catalog says cannot call tools; None if it does not say.
+
+    OpenRouter, and catalogs in its format, give each model a
+    `supported_parameters` list; one without "tools" cannot run an agent.
+    """
+    told = [
+        m
+        for m in entries
+        if isinstance(m, dict) and isinstance(m.get("supported_parameters"), list)
+    ]
+    if not told:
+        return None
+    return sorted(
+        str(m["id"])
+        for m in told
+        if m.get("id") and "tools" not in m["supported_parameters"]
+    )
 
 
 def suggested_models(backend: str, models: list[str]) -> list[str]:
@@ -206,8 +233,12 @@ def suggested_models(backend: str, models: list[str]) -> list[str]:
 
     For each family the backend lists, the newest plain one: highest version
     numbers, then the shortest name, with previews and priced variants used
-    only when a family has nothing else.
+    only when a family has nothing else. Safety classifiers and other models
+    that are not agents, and models the provider says cannot call tools, are
+    never suggested; they stay in the full list.
     """
+    unfit = _NO_TOOLS.get(backend, set())
+    models = [m for m in models if m not in unfit and not _NOT_AN_AGENT.search(m)]
 
     def newest(ids: list[str]) -> str:
         """Return the id with the highest version, shortest name on a tie."""
@@ -236,6 +267,11 @@ def _read_models_cache(cache: pathlib.Path) -> list[str] | None:
             if isinstance(cached, list) and cached:
                 return [str(m) for m in cached]
     return None
+
+
+def _tools_cache(cache: pathlib.Path) -> pathlib.Path:
+    """Name the file, beside a model cache, listing models that cannot call tools."""
+    return cache.with_name(cache.stem + "-no-tools.json")
 
 
 def _write_models_cache(cache: pathlib.Path, ids: list[str]) -> None:
@@ -326,6 +362,11 @@ def _fetch_hosted_models(
     cached = _read_models_cache(cache)
     if cached is not None:
         _LIVE.add(backend)
+        # Kept beside the ids: what the same answer said about tool support.
+        with contextlib.suppress(OSError, ValueError):
+            _NO_TOOLS[backend] = {
+                str(m) for m in json.loads(_tools_cache(cache).read_text())
+            }
         return cached
 
     key = _api_key_for_backend(backend)
@@ -342,6 +383,9 @@ def _fetch_hosted_models(
             _LIVE.add(backend)
             _write_models_cache(cache, ids)
             _save_catalog_prices(backend, entries)
+            if (unfit := _without_tools(entries)) is not None:
+                _NO_TOOLS[backend] = set(unfit)
+                _write_models_cache(_tools_cache(cache), unfit)
         return ids or fallback
     except Exception as err:  # any failure falls back to the built-in list
         print(f"{YELLOW}Could not fetch {label} models: {err}{RESET}")

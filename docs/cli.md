@@ -71,7 +71,9 @@ whether to save the key unchecked. The same check applies to `/configure`.
 The model list comes from the provider. A long one, such as OpenRouter's,
 starts as a few suggestions, the newest plain model of each well-known family,
 with "Show all" one step further; there you can type part of a name to narrow
-it. Only models the provider lists are offered or preselected. If a built-in
+it. Safety classifiers such as guard and moderation models, and models the
+provider says cannot call tools, are not suggested; they are still in the full
+list. Only models the provider lists are offered or preselected. If a built-in
 default is no longer in the provider's list, wrencode leaves it out and says
 so, so that it can be reported.
 
