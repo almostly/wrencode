@@ -2686,6 +2686,7 @@ def run_headless(
         completion_gate = GateState(CompletionGate(required_tools=required_tools))
     context = RunContext(max_cost)
     old_run, old_usage = backends.RUN, backends.USAGE
+    old_prices = dict(backends.RUN_PRICES)
     old_retries = backends.HTTP_RETRIES
     backends.RUN, backends.USAGE = context, backends.Usage()
     old_headless, old_schema = ui.HEADLESS, _OUTPUT_SCHEMA
@@ -2745,17 +2746,12 @@ def run_headless(
                 backends.HTTP_RETRIES = 0
                 if not math.isfinite(max_cost) or max_cost <= 0:
                     raise ValueError("--max-cost requires a positive limit")
-                if problem := configure.price_problem():
+                price, problem = configure.capped_run_price()
+                if price is None:
                     # Never run without the limit that was asked for.
                     raise ValueError(f"--max-cost requires known pricing: {problem}")
-                if (
-                    backends.PROFILE.fallback_model
-                    or backends.BACKEND in backends.LOCAL_ML_BACKENDS
-                    or backends.BACKEND == backends.AGENT_SDK_BACKEND
-                ):
-                    raise ValueError(
-                        "--max-cost requires one metered model backend without fallback"
-                    )
+                # Fixed for the whole run, whatever the saved prices do meanwhile.
+                backends.RUN_PRICES[backends.BACKEND, backends.MODEL] = price
             _MLX_STATE = backends.load_model()
             system_prompt = build_system_prompt()
             if required_tools:
@@ -2847,6 +2843,8 @@ def run_headless(
             TIMELINE.publish = previous_publish
             usage = backends.USAGE
             backends.RUN, backends.USAGE = old_run, old_usage
+            backends.RUN_PRICES.clear()
+            backends.RUN_PRICES.update(old_prices)
             backends.HTTP_RETRIES = old_retries
             ui.HEADLESS, _OUTPUT_SCHEMA = old_headless, old_schema
             _SAMPLING, _ALLOWED_TOOLS, _TRACE, _INSTRUCTIONS, _COMPLETION_GATE = (

@@ -103,69 +103,250 @@ class TestCliRuntime(unittest.TestCase):
         self.assertEqual((code, self.calls, result["stop_reason"]), (1, 2, "max_turns"))
         self.assertEqual(result["summary"]["verification_attempts"], 1)
 
-    def catalog(self, answer):
+    MODEL = "acme/new-model"
+
+    def listed(self, model=MODEL, **pricing):
+        """Build a price list with one model, at $1 and $2 a million unless told."""
+        return {
+            "data": [
+                {
+                    "id": model,
+                    "pricing": {
+                        "prompt": "0.000001",
+                        "completion": "0.000002",
+                        **pricing,
+                    },
+                }
+            ]
+        }
+
+    def catalog(self, answer, replies=("done",), max_cost=1.0, **session):
         """Run with a spending limit on OpenRouter, set up from the environment alone."""
-        asked = []
+        self.asked = []
 
         def open_url(request, timeout=0):
-            """Stand in for the provider's model list; no network."""
-            asked.append((request.full_url, request.get_header("Authorization")))
+            """Stand in for the provider's public model list; no network."""
+            self.asked.append((request.full_url, dict(request.header_items())))
             if isinstance(answer, Exception):
                 raise answer
             return contextlib.nullcontext(io.BytesIO(json.dumps(answer).encode()))
 
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
-        with (
-            mock.patch.multiple(
-                backends,
-                BACKEND="openrouter",
-                MODEL="acme/new-model",
-                API_KEY="sk-fake",
-                PRICES_FILE=pathlib.Path(home.name) / "prices.json",
-                _PRICES_FILE_CACHE=(-1.0, {}),
-            ),
-            mock.patch.object(configure, "open_url", open_url),
-        ):
-            code, events = self.execute(["done"], max_cost=1)
-            price = backends.price_for()
-        return code, events[-1], asked, price
-
-    def test_a_capped_run_finds_its_price_without_the_setup_menu(self):
-        listed = {
-            "data": [
-                {
-                    "id": "acme/new-model",
-                    "pricing": {"prompt": "0.000001", "completion": "0.000002"},
-                }
-            ]
+        self.prices = pathlib.Path(home.name) / "prices.json"
+        self.prices.write_text(json.dumps(session.pop("saved", {})))
+        state = {
+            "BACKEND": "openrouter",
+            "MODEL": self.MODEL,
+            "API_KEY": "sk-fake",
+            "API_BASE": backends.BACKEND_SPECS["openrouter"]["api_base"],
+            "PRICES_FILE": self.prices,
+            "_PRICES_FILE_CACHE": (-1.0, {}),
+            "USAGE": backends.Usage(),
+            **session,
         }
-        _, result, asked, price = self.catalog(listed)
-        self.assertEqual(self.calls, 1)  # the model was asked, with the limit in force
-        self.assertNotIn("pricing", result.get("error") or "")
-        self.assertEqual(
-            asked, [("https://openrouter.ai/api/v1/models", "Bearer sk-fake")]
-        )
-        self.assertEqual((price.input, price.output), (1.0, 2.0))
+        real = state.pop("real_provider", False)
+        with (
+            mock.patch.multiple(backends, **state),
+            mock.patch.object(configure, "open_url", open_url),
+            mock.patch.object(app, "run_tool", return_value="contents"),
+        ):
+            if real:  # the real request path, down to the HTTP call
+                out = io.StringIO()
+                with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                    code = app.run_headless(
+                        "do it", "json", extensions=False, max_cost=max_cost
+                    )
+                events = [json.loads(line) for line in out.getvalue().splitlines()]
+            else:
+                code, events = self.execute(list(replies), max_cost=max_cost)
+        self.assertEqual(backends.RUN_PRICES, {})  # nothing outlives the run
+        return code, events[-1]
 
-    def test_a_capped_run_without_a_price_says_why_and_does_not_run(self):
-        for answer, why in (
-            (
-                {"data": [{"id": "other/model", "pricing": {"prompt": "1"}}]},
-                "has no price for",
+    def spending(self, answer, *turns, max_cost=1.0, **session):
+        """Run against the provider's wire format; return (code, result, requests sent).
+
+        Each turn is (prompt tokens, completion tokens, final text or None for
+        a tool call), or something to call that returns such a turn.
+        """
+        sent = []
+
+        def post(url, payload, headers):
+            """Answer one chat request as OpenRouter would, with its usage."""
+            turn = turns[len(sent)]
+            sent.append(url)
+            prompt, completion, text = turn() if callable(turn) else turn
+            call = {
+                "id": f"call-{len(sent)}",
+                "type": "function",
+                "function": {"name": "read", "arguments": '{"path": "file"}'},
+            }
+            message = {"role": "assistant", "content": text or ""}
+            if text is None:
+                message["tool_calls"] = [call]
+            return {
+                "choices": [{"message": message, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
+            }
+
+        with mock.patch.object(backends, "_http_post", post):
+            code, result = self.catalog(
+                answer, max_cost=max_cost, real_provider=True, **session
+            )
+        return code, result, len(sent)
+
+    def test_a_discovered_price_stops_the_second_request(self):
+        # $3 for the first call at $1 and $2 a thousand tokens; the limit is $1.
+        dear = self.listed(prompt="0.001", completion="0.002")
+        call, done = (1000, 1000, None), (1000, 1000, "done")
+        code, result, sent = self.spending(dear, call, done)
+        self.assertEqual((code, sent, result["stop_reason"]), (1, 1, "max_cost"))
+        self.assertAlmostEqual(result["cost_usd"], 3.0)
+        # The list is read without a key or any other credential.
+        ((url, headers),) = self.asked
+        self.assertEqual(url, "https://openrouter.ai/api/v1/models")
+        self.assertNotIn("sk-fake", repr(headers))
+        self.assertNotIn("Authorization", headers)
+        # Under the limit, the same run goes on to its second request.
+        code, result, sent = self.spending(self.listed(), call, done)
+        self.assertEqual((code, sent, result["stop_reason"]), (0, 2, "done"))
+
+    def test_the_price_is_looked_up_fresh_and_held_for_the_run(self):
+        stale = {f"openrouter/{self.MODEL}": [0, 0, 0, 0]}  # an old save: free
+
+        def first():
+            """Spend, while the saved prices change under the run."""
+            self.prices.write_text(json.dumps({**stale, "changed": [0, 0]}))
+            return (1000, 1000, None)
+
+        dear = self.listed(prompt="0.001", completion="0.002")
+        code, result, sent = self.spending(
+            dear, first, (1000, 1000, "done"), saved=stale
+        )
+        self.assertEqual(len(self.asked), 1)  # asked despite the saved price
+        self.assertEqual((sent, result["stop_reason"]), (1, "max_cost"))
+        self.assertAlmostEqual(result["cost_usd"], 3.0)
+        # A name that only resembles a built-in one gets no price from the table.
+        with mock.patch.object(self, "MODEL", "acme/gpt-4o-mini-lookalike"):
+            self.assertIsNotNone(backends.price_for(self.MODEL, "openrouter"))
+            code, result = self.catalog({"data": []})
+        self.assertEqual((code, self.calls), (1, 0))
+        self.assertIn("does not list it", result["error"])
+
+    def test_the_highest_listed_rate_is_the_one_used(self):
+        peak = [
+            {
+                "utc_days": ["monday"],
+                "utc_start": 100,
+                "utc_end": 400,
+                "prompt": "0.001",
+            },
+            {"min_prompt_tokens": 200000, "completion": "0.002", "input_cache_read": 0},
+        ]
+        with (
+            mock.patch.multiple(backends, BACKEND="openrouter", MODEL=self.MODEL),
+            mock.patch.object(
+                backends, "API_BASE", backends.BACKEND_SPECS["openrouter"]["api_base"]
             ),
-            ({"data": []}, "has no price for"),
-            (OSError("no route to host"), "could not be read (no route to host)"),
+            mock.patch.object(
+                configure,
+                "open_url",
+                lambda *a, **k: contextlib.nullcontext(
+                    io.BytesIO(
+                        json.dumps(
+                            self.listed(
+                                overrides=peak,
+                                web_search="0.01",
+                                image="0.001",
+                                input_cache_write_1h="0.000002",
+                                internal_reasoning="0.000002",
+                                request="0",
+                            )
+                        ).encode()
+                    )
+                ),
+            ),
+        ):
+            price, problem = configure.capped_run_price()
+        self.assertEqual(problem, "")
+        self.assertEqual(
+            (price.input, price.output, price.cache_read, price.cache_write),
+            (1000.0, 2000.0, 1000.0, 1000.0),
+        )
+        tiny = configure._trusted_rates({"prompt": "1e-13", "completion": "3e-13"})
+        self.assertGreater(min(tiny), 0)  # never rounded down to free
+
+    def test_a_capped_run_without_a_trusted_price_says_why_and_does_not_run(self):
+        one = self.listed()["data"][0]
+        for answer, why in (
+            (self.listed("other/model"), "does not list it"),
+            ({"data": []}, "does not list it"),
+            (
+                {"data": [one, {**one, "pricing": {"prompt": 0, "completion": 0}}]},
+                "lists it more than once",
+            ),
+            ({"data": [{"id": self.MODEL}]}, "no prices are listed"),
+            (
+                self.listed(prompt=False, completion=False),
+                "prompt price is not a plain number",
+            ),
+            (self.listed(completion=None), "completion price is not a plain number"),
+            (
+                self.listed(prompt="-1", completion="-1"),
+                "prompt price is not a plain number",
+            ),
+            (self.listed(prompt="NaN"), "prompt price is not a plain number"),
+            (
+                self.listed(prompt="0", completion="0", request="0.01"),
+                "also charges for request",
+            ),
+            (self.listed(discount="0.5"), "also charges for discount"),
+            (self.listed(internal_reasoning="0.00001"), "reasoning is charged above"),
+            (
+                self.listed(input_cache_read=[1]),
+                "input_cache_read price is not a plain number",
+            ),
+            (
+                self.listed(overrides=[{"region": "eu", "prompt": "0"}]),
+                "conditions that are not understood",
+            ),
+            (
+                self.listed(overrides=[{"utc_start": 1, "prompt": "cheap"}]),
+                "prompt price is not a plain number",
+            ),
+            (self.listed(overrides={"prompt": "0"}), "other rates are not in a form"),
+            (OSError("sk-fake no route"), "price list could not be read"),
+            ({"models": []}, "price list could not be read"),
         ):
             with self.subTest(why=why):
-                code, result, asked, price = self.catalog(answer)
-                self.assertEqual((code, self.calls, len(asked)), (1, 0, 1))
-                self.assertIsNone(price)
+                code, result = self.catalog(answer)
+                self.assertEqual((code, self.calls, len(self.asked)), (1, 0, 1))
                 self.assertIn("--max-cost requires known pricing", result["error"])
                 self.assertIn(why, result["error"])
-                self.assertIn("openrouter/acme/new-model", result["error"])
+                self.assertIn(f"openrouter/{self.MODEL}", result["error"])
                 self.assertIn('WRENCODE_PRICE="input,output"', result["error"])
                 self.assertNotIn("sk-fake", result["error"])
+
+    def test_no_lookup_with_another_address_or_an_override(self):
+        code, result = self.catalog(self.listed(), API_BASE="https://gateway.test/v1")
+        self.assertEqual((code, self.calls, self.asked), (1, 0, []))
+        self.assertIn("reached at another address", result["error"])
+        with mock.patch.dict(os.environ, {"WRENCODE_PRICE": "1,2"}):
+            code, result, sent = self.spending(OSError("never asked"), (1, 1, "done"))
+        self.assertEqual((code, sent, self.asked), (0, 1, []))
+        with mock.patch.dict(os.environ, {"WRENCODE_PRICE": "cheap"}):
+            code, result = self.catalog(self.listed())
+        self.assertEqual((code, self.calls, self.asked), (1, 0, []))
+        self.assertIn("WRENCODE_PRICE is not a valid price", result["error"])
+        # A provider whose list gives no prices: refused, not guessed.
+        nameless = {"data": [{"id": self.MODEL, "object": "model"}]}
+        code, result = self.catalog(
+            nameless,
+            BACKEND="nanogpt",
+            API_BASE=backends.BACKEND_SPECS["nanogpt"]["api_base"],
+        )
+        self.assertEqual((code, self.calls), (1, 0))
+        self.assertIn("no prices are listed", result["error"])
 
     def test_unpriced_run_fails_before_request(self):
         code, (result,) = self.execute([], max_cost=1)

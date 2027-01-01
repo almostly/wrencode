@@ -551,6 +551,9 @@ PRICE_TABLE: tuple[tuple[str, Price], ...] = (
 # Prices /configure saved from a provider catalog that lists them (OpenRouter,
 # NanoGPT): {"<backend>/<model id>": [input, output, cache_read, cache_write]}.
 PRICES_FILE = CONFIG_DIR / "prices.json"
+# Prices fixed for the length of a run with a spending limit, by (backend,
+# model): what was trusted when the run began is what every call is costed at.
+RUN_PRICES: dict[tuple[str, str], Price] = {}
 _PRICES_FILE_CACHE: tuple[float, dict[str, Any]] = (-1.0, {})
 
 
@@ -599,6 +602,8 @@ def price_for(model: str = "", backend: str = "") -> Price | None:
         return None
     if env := os.environ.get("WRENCODE_PRICE", "").strip():
         return _price_from_rates(env.split(","), "WRENCODE_PRICE")
+    if (backend, model) in RUN_PRICES:
+        return RUN_PRICES[backend, model]
     saved = _catalog_prices().get(f"{backend}/{model}")
     if saved and (price := _price_from_rates(saved, f"{backend} catalog")):
         return price
