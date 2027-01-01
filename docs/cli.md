@@ -70,6 +70,10 @@ reached or offers no check, is saved only if you answer yes; with no terminal
 to ask on, it is not saved. The same check applies to `/configure` and
 `/backend`.
 
+The key that is checked is the key that is used, now and at the next start.
+Choosing the key from the environment uses it from there: it is never written
+to the file, and a key saved earlier in its place is removed.
+
 Changing provider drops what was saved for the old one: its key, workspace,
 server address and model. One provider's key is never sent to another. A
 prompt given with `-p` never opens this menu; with nothing configured it

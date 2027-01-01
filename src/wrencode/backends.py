@@ -147,16 +147,18 @@ def _openai_compatible_base() -> str:
     return base.rstrip("/").removesuffix("/chat/completions")
 
 
-def _env_api_key(backend: str) -> str:
+def _env_api_key(backend: str, saved: dict[str, str] | None = None) -> str:
     """Resolve the backend key, honoring a saved override before environment keys.
 
     The backend's key from the environment (or .env), unless /configure saved a key that
-    should override it (config "api_key_overrides_env").
+    should override it (config "api_key_overrides_env"). `saved` is the config
+    to judge by: the file, or a choice about to be written to it, so that what
+    is checked now is what the file will give at the next start.
     """
     key_env = BACKEND_SPECS[backend].get("key_env", "")
     if not key_env:
         return ""
-    cfg = load_config()
+    cfg = load_config() if saved is None else saved
     if (
         cfg.get("backend") == backend
         and cfg.get("api_key_overrides_env")
@@ -174,6 +176,7 @@ def apply_backend(
     *,
     connection: dict[str, Any] | None = None,
     saved_host: str = "",
+    saved: dict[str, str] | None = None,
 ) -> None:
     """Set the module-level backend globals from a backend name plus overrides.
 
@@ -216,7 +219,7 @@ def apply_backend(
         else ""
     )
     if spec["kind"] in KEYED_KINDS:
-        API_KEY = _env_api_key(backend) or api_key or ""
+        API_KEY = _env_api_key(backend, saved) or api_key or ""
         API_BASE = spec["api_base"]
         if backend == "tinker" and os.environ.get("TINKER_BASE_URL"):
             base = (
@@ -238,7 +241,7 @@ def apply_backend(
         API_BASE = f"{base}/v1/chat/completions"
     elif backend == "openai-compatible":
         # vLLM and llama-server accept any key unless started with one.
-        API_KEY = _env_api_key(backend) or api_key or "EMPTY"
+        API_KEY = _env_api_key(backend, saved) or api_key or "EMPTY"
         API_BASE = f"{_openai_compatible_base()}/chat/completions"
     elif backend == "local":
         LOCAL_PORT = os.environ.get("LOCAL_PORT", "8082")

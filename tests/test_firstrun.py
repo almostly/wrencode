@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import tempfile
 import termios
 import tty
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from unittest import mock
 
@@ -23,6 +25,7 @@ ESC = None  # what the picker returns for Escape
 # The real functions, for the tests of them: setUp replaces both for the rest.
 MISSING_PACKAGES = configure.missing_packages
 DISCOVER_OLLAMA = configure.discover_ollama_models
+VERIFY_API_KEY = configure.verify_api_key
 MENU = ["ollama", "chatgpt", "claude", "key", "more"]
 
 
@@ -563,6 +566,93 @@ class FirstRun(unittest.TestCase):
         self.assertIn("openrouter.ai", url)
         self.assertNotIn("sk-openai", repr(headers))
         self.assertEqual(backends.API_KEY, "")
+
+    def rechoose_openai(self, typed, accepted, answer="n"):
+        """Choose OpenAI again in /backend; return the keys the check was sent with."""
+        probed = []
+
+        def probe(request, timeout=0):
+            key = request.get_header("Authorization").removeprefix("Bearer ")
+            probed.append(key)
+            if accepted is None:
+                raise TimeoutError("timed out")
+            if key not in accepted:
+                raise urllib.error.HTTPError(
+                    request.full_url, 401, "no", {}, io.BytesIO()
+                )
+            return contextlib.nullcontext(io.BytesIO(b"{}"))
+
+        names = configure.available_backends()
+        with (
+            mock.patch.object(ui, "pick_from_list", return_value=names.index("openai")),
+            mock.patch("getpass.getpass", side_effect=[*typed, ""]),
+            mock.patch.object(configure, "verify_api_key", VERIFY_API_KEY),
+            mock.patch.object(configure, "open_url", probe),
+            mock.patch.object(ui, "ask_line", return_value=answer),
+            mock.patch.object(
+                configure, "pick_model_interactive", return_value="gpt-y"
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            configure.switch_backend_runtime()
+        return probed
+
+    def test_the_key_checked_is_the_key_used_now_and_after_a_restart(self):
+        old = {
+            "backend": "openai",
+            "model": "gpt-x",
+            "api_key": "sk-saved-A",
+            "api_key_overrides_env": "1",
+        }
+
+        def start():
+            """Begin from a saved key A that stands in for the environment's key B."""
+            backends.save_config(old)
+            os.environ["OPENAI_API_KEY"] = "sk-env-B"
+            self.restart()
+            self.assertEqual(backends.API_KEY, "sk-saved-A")
+
+        def everywhere(key):
+            """Check the session, the file and a fresh start all use one key."""
+            self.assertEqual(self.sent()[1]["Authorization"], f"Bearer {key}")
+            self.restart()
+            self.assertEqual(self.sent()[1]["Authorization"], f"Bearer {key}")
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "sk-env-B")
+            self.assertNotIn("sk-env-B", backends.CONFIG_FILE.read_text())
+
+        start()  # Enter: use the environment key, which the provider accepts
+        self.assertEqual(self.rechoose_openai([""], {"sk-env-B"}), ["sk-env-B"])
+        self.assertEqual(self.saved(), {"backend": "openai", "model": "gpt-y"})
+        everywhere("sk-env-B")
+
+        start()  # the same, but the provider rejects it: the old key stays in force
+        self.assertEqual(self.rechoose_openai([""], {"sk-saved-A"}), ["sk-env-B"])
+        self.assertEqual(self.saved(), old)
+        everywhere("sk-saved-A")
+
+        start()  # the check cannot be made and is declined
+        self.assertEqual(self.rechoose_openai([""], None), ["sk-env-B"])
+        self.assertEqual(self.saved(), old)
+        everywhere("sk-saved-A")
+
+        start()  # the check cannot be made and a yes is given
+        self.assertEqual(self.rechoose_openai([""], None, "yes"), ["sk-env-B"])
+        everywhere("sk-env-B")
+
+        start()  # a new key is typed: it is checked, used and saved over both
+        self.assertEqual(self.rechoose_openai(["sk-new-C"], {"sk-new-C"}), ["sk-new-C"])
+        self.assertEqual(self.saved(), {**old, "model": "gpt-y", "api_key": "sk-new-C"})
+        everywhere("sk-new-C")
+
+        start()  # the environment's own key, pasted, is not written to the file
+        self.assertEqual(self.rechoose_openai(["sk-env-B"], {"sk-env-B"}), ["sk-env-B"])
+        self.assertEqual(self.saved(), {"backend": "openai", "model": "gpt-y"})
+        everywhere("sk-env-B")
+
+        start()  # a typed key is rejected, then Enter gives up: nothing changes
+        self.assertEqual(self.rechoose_openai(["sk-bad"], {"sk-saved-A"}), ["sk-bad"])
+        self.assertEqual(self.saved(), old)
+        everywhere("sk-saved-A")
 
     def test_the_same_provider_keeps_its_key_and_workspace(self):
         backends.save_config(

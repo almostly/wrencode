@@ -337,7 +337,8 @@ def _save_catalog_prices(backend: str, entries: list[Any]) -> int:
 
 def _api_key_for_backend(backend: str) -> str:
     """Resolve an API key for model fetches without requiring BACKEND == backend."""
-    if manager.ACTIVE and backend == backends.BACKEND and backends.API_KEY:
+    # The session's key first: it is the one that was chosen and checked.
+    if backend == backends.BACKEND and backends.API_KEY:
         return backends.API_KEY
     if env_key := backends._env_api_key(backend):
         return env_key
@@ -622,10 +623,13 @@ def _prompt_api_key_if_needed(
             f"{BLUE}❯{RESET} {key_env} found in environment (…{env_key[-4:]}). "
             "Enter to use it, or paste a new key (input hidden): "
         )
-        if key:
+        if key and key != env_key:
             _use_entered_key(key_env, key, cfg)
         else:
-            cfg["api_key_overrides_env"] = ""
+            # The environment's key is the choice: it is used from there and
+            # never written to the file, and a key saved earlier to stand in
+            # for it is dropped, so a later start cannot use another one.
+            cfg["api_key"] = cfg["api_key_overrides_env"] = ""
             ui.print_system(f"✓ Using {key_env} from environment")
         return
     saved_key = (
@@ -651,9 +655,9 @@ def _ask_key(prompt: str) -> str:
 def _use_entered_key(key_env: str, key: str, cfg: dict[str, str]) -> None:
     """Save a key typed in /configure so it beats a stale one in the env or .env."""
     cfg["api_key"] = key
+    cfg["api_key_overrides_env"] = ""
     if os.environ.get(key_env) and os.environ[key_env] != key:
         cfg["api_key_overrides_env"] = "1"
-        os.environ[key_env] = key  # this process, before the config is saved
         ui.print_system(
             f"✓ Saved key will be used instead of {key_env} from the environment"
         )
@@ -704,6 +708,24 @@ def _same_provider(one: str, other: str) -> bool:
     return one == other or (one in shared and other in shared)
 
 
+def _merged(cfg: dict[str, str], saved: dict[str, str]) -> dict[str, str]:
+    """Return the config file as it will be once `cfg` is saved over `saved`.
+
+    This is the one place a choice is resolved. The key check, the model list,
+    the running session and the file all come from its result, so the key that
+    was checked is the key a later start uses.
+    """
+    if not _same_provider(saved.get("backend", ""), cfg.get("backend", "")):
+        saved = {k: v for k, v in saved.items() if k not in _PROVIDER_SETTINGS}
+    merged = {**saved, **cfg}
+    # An empty answer clears what was saved: a blank workspace id, and a key or
+    # its override when the environment's key was chosen instead.
+    for name in ("anthropic_workspace_id", "api_key", "api_key_overrides_env"):
+        if name in cfg and not cfg[name]:
+            merged.pop(name, None)
+    return merged
+
+
 def persist_backend_choice(cfg: dict[str, str]) -> None:
     """Merge cfg into saved config and apply module-level backend globals.
 
@@ -711,13 +733,7 @@ def persist_backend_choice(cfg: dict[str, str]) -> None:
     key is never applied, sent or saved for another. What stays is what this
     choice brings, and anything not tied to a provider.
     """
-    saved = backends.load_config()
-    if not _same_provider(saved.get("backend", ""), cfg.get("backend", "")):
-        saved = {k: v for k, v in saved.items() if k not in _PROVIDER_SETTINGS}
-    merged = {**saved, **cfg}
-    # Drop empty workspace id so a blank configure answer clears a prior value.
-    if "anthropic_workspace_id" in cfg and not cfg["anthropic_workspace_id"]:
-        merged.pop("anthropic_workspace_id", None)
+    merged = _merged(cfg, backends.load_config())
     # Apply first: a choice the profile rejects is neither kept nor saved.
     before = {k: v for k, v in vars(backends).items() if k.isupper()}
 
@@ -729,6 +745,7 @@ def persist_backend_choice(cfg: dict[str, str]) -> None:
             merged.get("api_key", ""),
             anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
             saved_host=merged.get("ollama_host", ""),
+            saved=merged,  # judged by what is about to be saved, not the old file
         )
 
     try:
@@ -963,31 +980,19 @@ def switch_model_runtime(model_id: str = "") -> Any:
 def _apply_credentials_for_model_fetch(
     backend: str, cfg: dict[str, str], existing: dict[str, str]
 ) -> None:
-    """Apply key/workspace so live /models fetches can authenticate."""
-    # When the user kept the environment key, cfg["api_key"] is "" — fall back
-    # to the env key (not the stale saved key) so the fetch uses what they chose.
-    key_env = backends.BACKEND_SPECS[backend].get("key_env", "")
-    env_key = os.environ.get(key_env, "") if key_env else ""
-    saved_key = (
-        existing.get("api_key", "") if existing.get("backend") == backend else ""
-    )
-    key = (cfg["api_key"] or env_key) if "api_key" in cfg else (saved_key or env_key)
+    """Apply the choice so far, exactly as saving it and restarting would.
+
+    The key this leaves in the session is the one that is then checked and
+    used for the model list, and the one the saved file will give later.
+    """
+    merged = _merged({**cfg, "backend": backend}, existing)
     backends.apply_backend(
         backend,
-        existing.get("model", "") if existing.get("backend") == backend else "",
-        key,
-        anthropic_workspace_id=cfg.get(
-            "anthropic_workspace_id",
-            existing.get("anthropic_workspace_id", "")
-            if existing.get("backend") in backends.ANTHROPIC_KEY_BACKENDS
-            else "",
-        ),
-        saved_host=cfg.get(
-            "ollama_host",
-            existing.get("ollama_host", "")
-            if existing.get("backend") == backend
-            else "",
-        ),
+        merged.get("model", ""),
+        merged.get("api_key", ""),
+        anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
+        saved_host=merged.get("ollama_host", ""),
+        saved=merged,
     )
 
 
