@@ -1476,16 +1476,71 @@ def resolve_configuration(*, interactive: bool = True) -> None:
 # -----------------------------------------------------------------------------------------------
 # Uninstall
 # -----------------------------------------------------------------------------------------------
+# What the settings folder holds, in the user's words, by the names kept there.
+_SAVED_STATE = (
+    ("settings and any saved API key", ("config.json",)),
+    ("sign-ins and connections", ("auth", "connections", "keyrefs")),
+    ("conversations", ("sessions", "agent_sdk_sessions.json")),
+    ("file history", ("history", "history.json")),
+    ("permissions and MCP settings", ("permissions.json", "mcp.json")),
+)
+
+
+def _saved_state(folder: pathlib.Path) -> list[str]:
+    """Describe what is in the settings folder, one line for each kind of thing."""
+    present = {entry.name for entry in folder.iterdir()}
+    lines = []
+    for what, names in _SAVED_STATE:
+        found = [name for name in names if name in present]
+        if not found:
+            continue
+        line = what
+        if what == "conversations" and (folder / "sessions").is_dir():
+            count = sum(1 for f in (folder / "sessions").rglob("*") if f.is_file())
+            line = f"conversations ({count} file{'s' if count != 1 else ''})"
+        lines.append(line)
+    known = {name for _, names in _SAVED_STATE for name in names}
+    if others := sorted(present - known):
+        lines.append(f"everything else kept there ({len(others)} more)")
+    return lines
+
+
 def uninstall() -> None:
-    """Delete saved state and print how to remove the program for this install."""
-    if backends.CONFIG_DIR.exists():
-        try:
-            shutil.rmtree(backends.CONFIG_DIR)
-            ui.print_system(f"✓ Removed saved config {backends.CONFIG_DIR}")
-        except OSError as err:
-            print(f"{YELLOW}Could not remove {backends.CONFIG_DIR}: {err}{RESET}")
+    """Delete saved state, after asking, and print how to remove the program.
+
+    Nothing is deleted without a plain yes, and nothing at all when there is
+    no terminal to ask in.
+    """
+    folder = backends.CONFIG_DIR
+    if not folder.exists():
+        ui.print_system(f"No saved config at {folder}")
     else:
-        ui.print_system(f"No saved config at {backends.CONFIG_DIR}")
+        try:
+            kinds = _saved_state(folder)
+        except OSError as err:
+            print(f"{YELLOW}Could not read {folder}: {err}{RESET}")
+            raise SystemExit(1) from None
+        ui.print_system(f"This deletes {folder} and everything in it:")
+        for kind in kinds or ["(the folder is empty)"]:
+            print(f"  - {kind}")
+        if (folder / "keyrefs").exists():
+            print(f"{DIM}  Keys kept in the system keyring are not removed.{RESET}")
+        print(f"{DIM}  It cannot be undone.{RESET}")
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            ui.print_system(
+                "Nothing was deleted: there is no terminal to ask in. "
+                "Run it again in a terminal."
+            )
+            raise SystemExit(1)
+        answer = ui.ask_line("Delete all of this? y/n [n] ").strip().lower()
+        if answer not in ("y", "yes"):
+            ui.print_system("Nothing was deleted.")
+        else:
+            try:
+                shutil.rmtree(folder)
+                ui.print_system(f"✓ Removed saved config {folder}")
+            except OSError as err:
+                print(f"{YELLOW}Could not remove {folder}: {err}{RESET}")
 
     ui.print_system("To remove the program itself:")
     if is_frozen():

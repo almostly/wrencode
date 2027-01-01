@@ -77,7 +77,9 @@ example `--yes doctor`, `--profile x doctor` and `--configure tools`. Headless
 options cannot be mixed with inspection or synthesis commands, and repeated
 commands are errors.
 `uninstall` aliases `--uninstall`. Either must be used alone: both remove the
-entire saved configuration directory, including conversations, without asking.
+entire saved configuration directory, including conversations. They first say
+what is there and ask; only `y` or `yes` deletes, and Enter keeps everything.
+With no terminal to ask in, nothing is deleted and the exit status is 1.
 Adding `--help` or `-h` shows help instead; any other accompanying argument
 exits 2 before taking action.
 
