@@ -2752,6 +2752,14 @@ def run_headless(
                     raise ValueError(f"--max-cost requires known pricing: {problem}")
                 # Fixed for the whole run, whatever the saved prices do meanwhile.
                 backends.RUN_PRICES[backends.BACKEND, backends.MODEL] = price
+                if (
+                    backends.PROFILE.fallback_model
+                    or backends.BACKEND in backends.LOCAL_ML_BACKENDS
+                    or backends.BACKEND == backends.AGENT_SDK_BACKEND
+                ):
+                    raise ValueError(
+                        "--max-cost requires one metered model backend without fallback"
+                    )
             _MLX_STATE = backends.load_model()
             system_prompt = build_system_prompt()
             if required_tools:

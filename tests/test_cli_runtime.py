@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -104,6 +105,14 @@ class TestCliRuntime(unittest.TestCase):
         self.assertEqual(result["summary"]["verification_attempts"], 1)
 
     MODEL = "acme/new-model"
+    TWICE_IN_AN_ENTRY = (
+        b'{"data": [{"id": "acme/new-model", "pricing": {"prompt": "0.001",'
+        b' "completion": "0.002", "prompt": "0", "completion": "0"}}]}'
+    )
+    TWICE_AT_THE_TOP = (
+        b'{"data": [], "data": [{"id": "acme/new-model", "pricing":'
+        b' {"prompt": "0", "completion": "0"}}]}'
+    )
 
     def listed(self, model=MODEL, **pricing):
         """Build a price list with one model, at $1 and $2 a million unless told."""
@@ -129,7 +138,8 @@ class TestCliRuntime(unittest.TestCase):
             self.asked.append((request.full_url, dict(request.header_items())))
             if isinstance(answer, Exception):
                 raise answer
-            return contextlib.nullcontext(io.BytesIO(json.dumps(answer).encode()))
+            body = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+            return contextlib.nullcontext(io.BytesIO(body))
 
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
@@ -210,6 +220,56 @@ class TestCliRuntime(unittest.TestCase):
         # Under the limit, the same run goes on to its second request.
         code, result, sent = self.spending(self.listed(), call, done)
         self.assertEqual((code, sent, result["stop_reason"]), (0, 2, "done"))
+
+    def test_tokens_written_to_the_cache_are_charged(self):
+        # Input and output are nearly free; writing to the cache is not.
+        dear = self.listed(input_cache_write="0.2")
+
+        def writes(count):
+            """Answer with a tool call whose usage reports cache writes."""
+            sent = []
+
+            def post(url, payload, headers):
+                """Report ten prompt tokens, some of them written to the cache."""
+                sent.append(url)
+                call = {"id": "c", "type": "function"}
+                call["function"] = {"name": "read", "arguments": '{"path": "file"}'}
+                message = {"role": "assistant", "content": "", "tool_calls": [call]}
+                if len(sent) > 1:
+                    message = {"role": "assistant", "content": "done"}
+                usage = {"prompt_tokens": 10, "completion_tokens": 1}
+                usage["prompt_tokens_details"] = {"cache_write_tokens": count}
+                return {"choices": [{"message": message}], "usage": usage}
+
+            with mock.patch.object(backends, "_http_post", post):
+                code, result = self.catalog(dear, real_provider=True)
+            return code, result, len(sent)
+
+        code, result, sent = writes(10)  # ten tokens at $0.20 each: $2 against $1
+        self.assertEqual((code, sent, result["stop_reason"]), (1, 1, "max_cost"))
+        self.assertGreaterEqual(result["cost_usd"], 2.0)
+        self.assertEqual(result["usage"]["input_tokens"], 10)  # counted once
+        for none in (0, True, -5, "10", None):
+            with self.subTest(none=none):
+                code, result, sent = writes(none)
+                self.assertEqual((code, sent), (0, 2))
+
+    def test_a_cap_is_refused_where_it_cannot_be_kept(self):
+        refusal = "--max-cost requires one metered model backend without fallback"
+        profile = dataclasses.replace(backends.PROFILE, fallback_model="acme/other")
+        for state in (
+            {"PROFILE": profile},
+            {"BACKEND": backends.AGENT_SDK_BACKEND},
+            {"BACKEND": min(backends.LOCAL_ML_BACKENDS)},
+        ):
+            with (
+                self.subTest(state=state),
+                mock.patch.dict(os.environ, {"WRENCODE_PRICE": "1,2"}),
+                mock.patch.object(backends, "load_model") as load,
+            ):
+                code, result = self.catalog(self.listed(), **state)
+                self.assertEqual((code, self.calls, load.call_count), (1, 0, 0))
+                self.assertIn(refusal, result["error"])
 
     def test_the_price_is_looked_up_fresh_and_held_for_the_run(self):
         stale = {f"openrouter/{self.MODEL}": [0, 0, 0, 0]}  # an old save: free
@@ -315,6 +375,15 @@ class TestCliRuntime(unittest.TestCase):
                 "prompt price is not a plain number",
             ),
             (self.listed(overrides={"prompt": "0"}), "other rates are not in a form"),
+            (self.listed(prompt="1e-400"), "prompt price is not a plain number"),
+            (self.listed(completion="0.0000001e-330"), "completion price is not"),
+            (
+                self.listed(prompt="1e305", completion="1e305"),
+                "a price is too large to count",
+            ),
+            # The same field twice, paid then free: not read at all.
+            (self.TWICE_IN_AN_ENTRY, "price list could not be read"),
+            (self.TWICE_AT_THE_TOP, "price list could not be read"),
             (OSError("sk-fake no route"), "price list could not be read"),
             ({"models": []}, "price list could not be read"),
         ):

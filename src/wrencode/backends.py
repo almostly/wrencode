@@ -814,6 +814,7 @@ def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
     if not isinstance(u, dict) or not u:
         TIMELINE.model(started, **call)
         return
+    billed = None
     if BACKEND == "bedrock":
         counted = ("inputTokens", "outputTokens")
         uncached = int(u.get("inputTokens") or 0)
@@ -839,10 +840,21 @@ def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
             int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
         )
         uncached = max(int(u.get("prompt_tokens") or 0) - cache_read, 0)
-        cache_write = 0
+        # OpenRouter reports tokens written to the cache. Whether they are
+        # inside prompt_tokens is not certain, so they are charged at the write
+        # rate on top of the full input: a limit may stop early, never late.
+        written = details.get("cache_write_tokens") if isinstance(details, dict) else 0
+        cache_write = written if type(written) is int and written > 0 else 0
+        billed, uncached = uncached, max(uncached - cache_write, 0)
         out = int(u.get("completion_tokens") or 0)
     searches = locals().get("searches", 0)
-    cost = call_cost(price_for(request_model), uncached, cache_read, cache_write, out)
+    cost = call_cost(
+        price_for(request_model),
+        uncached if billed is None else billed,
+        cache_read,
+        cache_write,
+        out,
+    )
     if cost is not None and searches:
         cost += searches * WEB_SEARCH_USD
     if any(type(u.get(key)) is not int or u[key] < 0 for key in counted):

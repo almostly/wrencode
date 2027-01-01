@@ -371,7 +371,21 @@ def _rate(value: Any) -> float | None:
         number = float(value)
     except ValueError:
         return None
+    if (
+        number == 0
+        and isinstance(value, str)
+        and re.search(r"[1-9]", value.lower().split("e")[0])
+    ):
+        return None  # a positive price too small to hold must not become free
     return number if 0 <= number < float("inf") else None
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build a JSON object, refusing one that gives the same field twice."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("a field is given twice")
+    return fields
 
 
 def _trusted_rates(pricing: Any) -> list[float] | str:
@@ -423,7 +437,8 @@ def _trusted_rates(pricing: Any) -> list[float] | str:
         for name in ("input_cache_read", "input_cache_write")
     ]
     # Per token to per million, never rounded down to nothing.
-    return [rate * 1e6 for rate in (inp, highest["completion"], *cached)]
+    rates = [rate * 1e6 for rate in (inp, highest["completion"], *cached)]
+    return rates if max(rates) < float("inf") else "a price is too large to count"
 
 
 def capped_run_price() -> tuple[backends.Price | None, str]:
@@ -452,7 +467,7 @@ def capped_run_price() -> tuple[backends.Price | None, str]:
         )
     try:
         with open_url(urllib.request.Request(url), timeout=15) as resp:
-            entries = json.load(resp)["data"]
+            entries = json.load(resp, object_pairs_hook=_no_repeats)["data"]
         found = [e for e in entries if isinstance(e, dict) and e.get("id") == model]
     except Exception:  # whatever went wrong, there is no price to trust
         return None, f"the provider's price list could not be read for {name}. {fix}"
