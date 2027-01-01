@@ -85,7 +85,9 @@ class TestFirstRunCli(unittest.TestCase):
             mock.patch.object(
                 manager.getpass, "getpass", side_effect=AssertionError("API key")
             ),
-            mock.patch.object(app, "_setup_theme", side_effect=AssertionError("theme")),
+            mock.patch.object(
+                app, "_warn_dotenv_ignored", side_effect=AssertionError("setup")
+            ),
             mock.patch.object(
                 configure, "open_url", side_effect=AssertionError("network")
             ),
@@ -348,6 +350,30 @@ class TestFirstRunCli(unittest.TestCase):
             load_profile("sk-DEMOSECRET")
         self.assertIn("cannot load model profile", str(raised.exception))
         self.assertNotIn("sk-DEMOSECRET", str(raised.exception))
+
+    def test_synthesis_never_trades_a_named_input_for_history(self) -> None:
+        """A file named like a flag is read; a stray flag stops before discovery."""
+        flags = ("--yes", "--auto-approve", "--configure", "--profile", "-p")
+        self.addCleanup(os.chdir, pathlib.Path.cwd())
+        with tempfile.TemporaryDirectory() as directory:
+            os.chdir(directory)
+            for flag in flags:
+                with self.subTest(flag=flag):
+                    with (
+                        redirect_stderr(io.StringIO()) as err,
+                        self.assertRaises(SystemExit) as stopped,
+                    ):
+                        app._validate_cli_args(["synthesize", "--all", flag])
+                    self.assertEqual(stopped.exception.code, 2)
+                    self.assertTrue(err.getvalue())
+                    pathlib.Path(flag).write_text("{}", encoding="utf-8")
+                    parsed = app._validate_cli_args(["synthesize", "--all", flag])
+                    self.assertEqual(parsed.positionals, [flag])
+                    self.assertEqual(set(parsed.options), {"--all"})
+                    pathlib.Path(flag).unlink()
+            parsed = app._validate_cli_args(["synthesize", "a.jsonl", "--yes"])
+            self.assertEqual(parsed.positionals, ["a.jsonl"])
+            os.chdir(pathlib.Path(directory).parent)
 
     def test_forms_that_still_pass(self) -> None:
         """The equals form, a missing value and the older setup flag are accepted."""
@@ -742,7 +768,7 @@ class TestFirstRunCli(unittest.TestCase):
                     ) as account_parser,
                     mock.patch.object(app, "run_headless", return_value=0) as headless,
                     mock.patch.object(
-                        app, "_setup_theme", side_effect=SystemExit(73)
+                        app, "_warn_dotenv_ignored", side_effect=SystemExit(73)
                     ) as setup,
                     mock.patch.object(
                         app, "_validate_cli_args", wraps=app._validate_cli_args

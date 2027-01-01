@@ -2417,6 +2417,14 @@ def _validate_cli_args(args: list[str]) -> _CLIArgs:
         for names, _, mode in _CLI_OPTIONS
         for name in names
     }
+    # After synthesize, an existing file wins over these spellings.
+    run_only = {
+        name
+        for names, owners, _ in _CLI_OPTIONS
+        if owners == ("run",) and "--version" not in names
+        for name in names
+    }
+    misplaced = ""
     command = "run"
     synth_mode = "merge"
     options: dict[str, list[str | None]] = {}
@@ -2435,7 +2443,13 @@ def _validate_cli_args(args: list[str]) -> _CLIArgs:
             in {"login", "logout", "auth", "connect", "connections", "disconnect"}
         ):
             positional_only = True
+        elif (
+            command == "synthesize" and lookup in run_only and _cli_input_path(argument)
+        ):
+            positional.append((position, argument))
         elif not positional_only and lookup in spellings:
+            if command == "synthesize" and lookup in run_only:
+                misplaced = misplaced or lookup
             canonical, mode = spellings[lookup]
             if mode == "flag" and equals:
                 _argument_error(argument, tuple(spellings), position)
@@ -2500,6 +2514,9 @@ def _validate_cli_args(args: list[str]) -> _CLIArgs:
             positional.append((position, argument))
         i += 1
 
+    if command == "synthesize" and misplaced and not positional:
+        # Without a named input this would go on to read the project's history.
+        _cli_error(f"{misplaced} goes before synthesize, or name the input files")
     if command == "uninstall" or "--uninstall" in options:
         if not (
             (len(args) == 1 and args[0] in {"uninstall", "--uninstall"})
