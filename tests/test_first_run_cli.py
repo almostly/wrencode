@@ -371,6 +371,15 @@ class TestFirstRunCli(unittest.TestCase):
                     self.assertEqual(parsed.positionals, [flag])
                     self.assertEqual(set(parsed.options), {"--all"})
                     pathlib.Path(flag).unlink()
+            for inline in ("--out=public.jsonl", "--all=a.jsonl", "--print=b.jsonl"):
+                with self.subTest(inline=inline):
+                    pathlib.Path(inline).write_text("{}", encoding="utf-8")
+                    parsed = app._validate_cli_args(["synthesize", "--all", inline])
+                    self.assertEqual(parsed.positionals, [inline])
+                    self.assertEqual(set(parsed.options), {"--all"})
+                    pathlib.Path(inline).unlink()
+            parsed = app._validate_cli_args(["synthesize", "--all", "--out=new.md"])
+            self.assertEqual(parsed.options["--out"], ["new.md"])
             parsed = app._validate_cli_args(["synthesize", "a.jsonl", "--yes"])
             self.assertEqual(parsed.positionals, ["a.jsonl"])
             os.chdir(pathlib.Path(directory).parent)
