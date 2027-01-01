@@ -219,11 +219,14 @@ def _ollama() -> bool:
             if host:
                 cfg["ollama_host"] = host
             try:
-                configure.persist_backend_choice(cfg)
+                written = configure.persist_backend_choice(cfg)
             except ValueError as err:
                 print(f"{RED}{ui.visible(str(err))}{RESET}")
                 return False
-            ui.print_system(f"✓ Saved to {backends.CONFIG_FILE}: ollama:{cfg['model']}")
+            if written:
+                ui.print_system(
+                    f"✓ Saved to {backends.CONFIG_FILE}: ollama:{cfg['model']}"
+                )
             return True
         if found.reachable:
             ui.print_system(f"Ollama is running at {address} but has no models yet.")

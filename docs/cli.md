@@ -75,10 +75,15 @@ Choosing the key from the environment uses it from there: it is never written
 to the file, and a key saved earlier in its place is removed. The prompt says
 so first when that key is a different one.
 
-`/model` saves the new model as the default only when the saved file is about
-the provider and key this session uses. In a session started with `BACKEND`,
-or after another session has saved a different provider or key, it changes the
-model for this session only and says so.
+`/model` changes the model and nothing else: never the provider, key, server
+or workspace of the open session. It saves the new model as the default only
+when a start from the saved file would give exactly this session. With
+`BACKEND` set, or after another session has saved something else, it changes
+the model for this session only and says so.
+
+Settings are written one process at a time and replaced whole, so two open
+sessions cannot leave a damaged file. If the file cannot be written, wrencode
+says so and the old file stays as it was.
 
 Changing provider drops what was saved for the old one: its key, workspace,
 server address and model. One provider's key is never sent to another. A

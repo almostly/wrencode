@@ -2784,12 +2784,16 @@ def _theme_command(cmd: str) -> None:
         return
     if choice:
         ui.apply_theme("" if choice == "auto" else choice)
-        cfg = backends.load_config()
-        if choice == "auto":
-            cfg.pop("theme", None)
-        else:
-            cfg["theme"] = choice
-        backends.save_config(cfg)
+
+        def change(cfg: dict[str, str]) -> dict[str, str]:
+            """Set or clear the theme in the settings as they are right now."""
+            cfg = {k: v for k, v in cfg.items() if k != "theme"}
+            return cfg if choice == "auto" else {**cfg, "theme": choice}
+
+        try:
+            backends.update_config(change)
+        except OSError as err:
+            ui.print_system(f"Could not save the theme: {err}")
     how = {
         "env": "from WRENCODE_THEME",
         "saved": "saved by /theme",

@@ -8,9 +8,11 @@ import itertools
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import termios
+import textwrap
 import tty
 import unittest
 import urllib.error
@@ -27,6 +29,7 @@ ESC = None  # what the picker returns for Escape
 MISSING_PACKAGES = configure.missing_packages
 DISCOVER_OLLAMA = configure.discover_ollama_models
 VERIFY_API_KEY = configure.verify_api_key
+SRC = pathlib.Path(configure.__file__).resolve().parents[1]
 ROWS = 220  # rows in the table of key combinations
 MENU = ["ollama", "chatgpt", "claude", "key", "more"]
 
@@ -884,7 +887,7 @@ class FirstRun(unittest.TestCase):
             configure.switch_model_runtime(name)
         return strip_ansi(out.getvalue())
 
-    NOT_SAVED = "The saved default is for another provider or key, so it was left"
+    NOT_SAVED = "The saved default is not for this session's provider, key, server"
 
     def test_model_does_not_replace_a_default_this_session_did_not_start_from(self):
         openai = {"backend": "openai", "model": "gpt-x", "api_key": "sk-saved-A"}
@@ -897,7 +900,7 @@ class FirstRun(unittest.TestCase):
         self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
         self.assertEqual((backends.BACKEND, backends.MODEL), ("ollama", "phi"))
         self.assertIn("phi (this session)", out)
-        self.assertIn(self.NOT_SAVED, out)
+        self.assertIn("BACKEND is set, so the saved default was left as it is.", out)
         del os.environ["BACKEND"]  # the next ordinary start
         self.restart()
         self.assertEqual(
@@ -954,9 +957,10 @@ class FirstRun(unittest.TestCase):
         self.assertNotIn(self.NOT_SAVED, self.model("gpt-w"))
         self.assertEqual(self.saved()["model"], "gpt-w")
         self.assertEqual(self.saved()["api_key"], "sk-saved-A")
-        backends.CONFIG_FILE.unlink()  # nothing saved at all: nothing to protect
-        self.assertNotIn(self.NOT_SAVED, self.model("gpt-v"))
-        self.assertEqual(self.saved(), {"backend": "openai", "model": "gpt-v"})
+        backends.CONFIG_FILE.unlink()  # nothing saved: /model does not make a file
+        self.assertIn(self.NOT_SAVED, self.model("gpt-v"))
+        self.assertFalse(backends.CONFIG_FILE.exists())
+        self.assertEqual(backends.MODEL, "gpt-v")
 
     def test_a_choice_is_saved_with_the_key_that_was_checked_not_a_newer_one(self):
         backends.save_config(
@@ -1007,7 +1011,7 @@ class FirstRun(unittest.TestCase):
     # --- choosing the environment's key says what it removes -------------------------
 
     def test_the_prompt_says_a_saved_key_will_be_removed(self):
-        notice = "A different key (…ed-A) is saved in"
+        notice = "A different key is saved in"
         old = {"backend": "openai", "model": "gpt-x", "api_key": "sk-saved-A"}
 
         def run(saved, typed, env="sk-env-B"):
@@ -1056,6 +1060,239 @@ class FirstRun(unittest.TestCase):
         ):
             with self.subTest(saved=saved, env=env):
                 self.assertNotIn(notice, "".join(run(saved, ["sk-new-C"], env)))
+
+    # --- /model changes the model and nothing else ------------------------------------
+
+    def test_model_keeps_the_server_of_a_session_started_with_backend(self):
+        backends.save_config(
+            {
+                "backend": "ollama",
+                "model": "phi",
+                "ollama_host": "http://10.1.2.3:11434",
+            }
+        )
+        os.environ["BACKEND"] = "ollama"  # starts on this computer's Ollama
+        self.restart()
+        local = backends.API_BASE
+        self.assertIn("localhost", local)
+        before = backends.CONFIG_FILE.read_bytes()
+        out = self.model("qwen")
+        self.assertEqual((backends.API_BASE, backends.MODEL), (local, "qwen"))
+        self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+        self.assertIn("BACKEND is set, so the saved default was left as it is.", out)
+
+    def test_model_keeps_the_workspace_when_another_session_saves_one(self):
+        start = {
+            "backend": "anthropic",
+            "model": "claude-x",
+            "api_key": "sk-ant-A",
+            "anthropic_workspace_id": "wrk-A",
+        }
+        backends.save_config(start)
+        self.restart()
+        self.other_terminal({**start, "anthropic_workspace_id": "wrk-B"})
+        before = backends.CONFIG_FILE.read_bytes()
+        out = self.model("claude-z")
+        self.assertEqual(
+            (backends.ANTHROPIC_WORKSPACE_ID, backends.API_KEY, backends.MODEL),
+            ("wrk-A", "sk-ant-A", "claude-z"),
+        )
+        self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+        self.assertIn(self.NOT_SAVED, out)
+
+    def test_model_changes_only_the_model_field_of_the_file(self):
+        start = {
+            "backend": "anthropic",
+            "model": "claude-x",
+            "api_key": "sk-ant-A",
+            "anthropic_workspace_id": "wrk-A",
+            "theme": "light",
+        }
+        backends.save_config(start)
+        self.restart()
+        base = backends.API_BASE
+        self.assertNotIn(self.NOT_SAVED, self.model("claude-z"))
+        self.assertEqual(self.saved(), {**start, "model": "claude-z"})
+        self.assertEqual(
+            (backends.ANTHROPIC_WORKSPACE_ID, backends.API_KEY, backends.API_BASE),
+            ("wrk-A", "sk-ant-A", base),
+        )
+
+    # --- one way to write the settings, safe across processes -------------------------
+
+    def children(self, *scripts, wait=20):
+        """Run each script in a Python process of its own; return what each printed."""
+        head = (
+            "import sys, time, json, pathlib\n"
+            f"sys.path.insert(0, {str(SRC)!r})\n"
+            "from unittest import mock\n"
+            "from wrencode import backends, configure\n"
+            f"d = pathlib.Path({str(self.config)!r})\n"
+            "backends.CONFIG_DIR, backends.CONFIG_FILE = d, d / 'config.json'\n"
+            "def until(name, limit=10.0):\n"
+            "    end = time.time() + limit\n"
+            "    while time.time() < end and not (d / name).exists():\n"
+            "        time.sleep(0.01)\n"
+        )
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.endswith("_API_KEY") and k not in ("BACKEND", "MODEL")
+        }
+        running = [
+            subprocess.Popen(
+                [sys.executable, "-c", head + textwrap.dedent(script)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for script in scripts
+        ]
+        printed = []
+        for child in running:
+            out, err = child.communicate(timeout=wait)
+            self.assertEqual(child.returncode, 0, err)
+            printed.append(out)
+        return printed
+
+    def test_another_process_cannot_save_between_the_model_check_and_its_write(self):
+        backends.save_config(
+            {"backend": "openai", "model": "gpt-x", "api_key": "sk-saved-A"}
+        )
+        first, _ = self.children(
+            """
+            backends.apply_backend("openai", "gpt-x", "sk-saved-A")  # the open session
+            real = configure._file_describes_session
+            def slow(saved):
+                answer = real(saved)
+                (d / "checked").touch()  # the file has been judged...
+                until("other-done", 1.5)  # ...and the other process gets its chance
+                return answer
+            with (
+                mock.patch.object(configure, "_file_describes_session", slow),
+                mock.patch.object(configure, "try_reload_model"),
+            ):
+                configure.switch_model_runtime("gpt-z")
+            print(json.dumps([backends.API_KEY, backends.MODEL]))
+            """,
+            """
+            until("checked")
+            configure.persist_backend_choice(
+                {"backend": "openai", "model": "gpt-q", "api_key": "sk-B"}
+            )
+            (d / "other-done").touch()
+            """,
+        )
+        # The first session kept its own key, and the other's save, made while
+        # the first was between check and write, is whole: it came after.
+        self.assertEqual(json.loads(first.splitlines()[-1]), ["sk-saved-A", "gpt-z"])
+        self.assertEqual(
+            self.saved(), {"backend": "openai", "model": "gpt-q", "api_key": "sk-B"}
+        )
+
+    def test_two_overlapping_writers_leave_one_complete_file(self):
+        short = {"backend": "ollama", "model": "phi"}
+        long = {"backend": "openai", "model": "m" * 400, "api_key": "sk-long"}
+        self.children(
+            f"""
+            real = json.dump
+            def slow(value, handle, **how):
+                (d / "first-open").touch()  # the file to write is open...
+                until("second-done", 1.5)  # ...when the other writer comes
+                real(value, handle, **how)
+            with mock.patch("json.dump", slow):
+                backends.save_config({short!r})
+            """,
+            f"""
+            until("first-open")
+            backends.save_config({long!r})
+            (d / "second-done").touch()
+            """,
+        )
+        self.assertIn(json.loads(backends.CONFIG_FILE.read_text()), (short, long))
+        self.assertEqual(list(self.config.glob("*.tmp")), [])
+
+    def test_a_failed_write_is_reported_and_leaves_the_old_file_whole(self):
+        old = {"backend": "openai", "model": "gpt-x", "api_key": "sk-saved-A"}
+        backends.save_config(old)
+        self.restart()
+        before = backends.CONFIG_FILE.read_bytes()
+        with (
+            mock.patch("os.replace", side_effect=OSError("disk full")),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertFalse(backends.save_config({"backend": "ollama"}))
+            with mock.patch.object(configure, "try_reload_model"):
+                configure.switch_model_runtime("gpt-z")
+            self.assertFalse(
+                configure.persist_backend_choice({"backend": "ollama", "model": "phi"})
+            )
+        said = strip_ansi(out.getvalue())
+        self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+        self.assertEqual(list(self.config.glob("*.tmp")), [])
+        self.assertEqual(said.count("disk full"), 3)
+        self.assertIn("gpt-z (this session)", said)
+        self.assertIn("The choice is in use for this session only.", said)
+        self.assertEqual((backends.BACKEND, backends.MODEL), ("ollama", "phi"))
+
+    def test_the_settings_file_is_private_and_written_under_the_lock(self):
+        held = []
+        real = backends._config_lock
+
+        @contextlib.contextmanager
+        def lock():
+            """Note when the lock is held."""
+            with real():
+                held.append(True)
+                try:
+                    yield
+                finally:
+                    held.pop()
+
+        def change(saved):
+            """Decide inside the lock."""
+            self.assertEqual(held, [True])
+            return {**saved, "theme": "dark"}
+
+        with mock.patch.object(backends, "_config_lock", lock):
+            backends.update_config(change)
+            self.assertIsNone(backends.update_config(lambda saved: None))  # declined
+        self.assertEqual(self.saved(), {"theme": "dark"})
+        if os.name == "posix":
+            self.assertEqual(backends.CONFIG_FILE.stat().st_mode & 0o777, 0o600)
+
+    # --- no part of a key is ever shown ------------------------------------------------
+
+    def test_no_prompt_or_notice_shows_any_part_of_a_key(self):
+        backends.save_config({"backend": "openai", "model": "gpt-x", "api_key": "Zq1x"})
+        os.environ["OPENAI_API_KEY"] = "Wj7k"
+        self.restart()
+        prompts = []
+
+        def ask(prompt=""):
+            """Note each key prompt; reject one key, then paste the environment's."""
+            prompts.append(prompt)
+            return ["Xv3b", "Yp9d", "Wj7k"][len(prompts) - 1]
+
+        def check():
+            """Accept only the environment's key."""
+            good = backends.API_KEY == "Wj7k"
+            return ("ok", "") if good else ("invalid", "HTTP 401")
+
+        with (
+            mock.patch("getpass.getpass", ask),
+            mock.patch.object(configure, "verify_api_key", check),
+            mock.patch.object(configure, "pick_model_interactive", return_value="m"),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertTrue(configure.setup_backend("openai"))
+        shown = strip_ansi(out.getvalue() + "".join(prompts))
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("A different key is saved in", shown)
+        for key in ("Zq1x", "Wj7k", "Xv3b", "Yp9d"):
+            self.assertNotIn(key, shown)
+            self.assertNotIn(key[-3:], shown)
 
     def test_the_same_provider_keeps_its_key_and_workspace(self):
         backends.save_config(

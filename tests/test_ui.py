@@ -596,10 +596,16 @@ class TestIntuitiveUI(unittest.TestCase):
         tty_out = io.StringIO()
         tty_out.isatty = lambda: True  # type: ignore[method-assign]
         self.assertFalse(hasattr(app, "_setup_theme"))  # nothing asks at startup
+
+        def update(change):
+            """Stand in for the settings writer: note what would be written."""
+            saved.append(change(backends.load_config()))
+            return saved[-1]
+
         with (
             mock.patch.object(ui, "ask_line") as ask,
             mock.patch.object(backends, "load_config", return_value={"backend": "x"}),
-            mock.patch.object(backends, "save_config", saved.append),
+            mock.patch.object(backends, "update_config", update),
             mock.patch("sys.stdout", tty_out),
         ):
             app.handle_slash_command("/theme light", [], None)
@@ -611,7 +617,7 @@ class TestIntuitiveUI(unittest.TestCase):
         self.assertEqual(ui.AGENT_MARK, f"{ui.PALETTE.accent}●{ui.RESET}")
         with (
             mock.patch.object(backends, "load_config", return_value={"theme": "light"}),
-            mock.patch.object(backends, "save_config", saved.append),
+            mock.patch.object(backends, "update_config", update),
             mock.patch("sys.stdout", io.StringIO()),
         ):
             app.handle_slash_command("/theme dark", [], None)
@@ -622,7 +628,7 @@ class TestIntuitiveUI(unittest.TestCase):
         self.assertIn("Baseline dark (saved by /theme)", out)
         with (
             mock.patch.object(backends, "load_config", return_value={"theme": "dark"}),
-            mock.patch.object(backends, "save_config", saved.append),
+            mock.patch.object(backends, "update_config", update),
             mock.patch.object(ui, "detect_theme", return_value=("light", "terminal")),
             mock.patch("sys.stdout", io.StringIO()),
         ):

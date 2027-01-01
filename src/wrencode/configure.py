@@ -616,10 +616,10 @@ def _prompt_api_key_if_needed(
     if spec["kind"] not in backends.KEYED_KINDS:
         return
     key_env = spec["key_env"]
-    if env_key := os.environ.get(key_env):
+    if os.environ.get(key_env):
         _warn_saved_key_goes(backend, existing)
         key = _ask_key(
-            f"{BLUE}❯{RESET} {key_env} found in environment (…{env_key[-4:]}). "
+            f"{BLUE}❯{RESET} {key_env} found in environment. "
             "Enter to use it, or paste a new key (input hidden): "
         )
         _use_entered_key(key_env, key, cfg)
@@ -648,9 +648,8 @@ def _warn_saved_key_goes(backend: str, existing: dict[str, str]) -> None:
         and _same_provider(existing.get("backend", ""), backend)
     ):
         print(
-            f"{YELLOW}A different key (…{saved[-4:]}) is saved in "
-            f"{backends.CONFIG_FILE}. Using the one from {key_env} removes it "
-            f"from that file.{RESET}"
+            f"{YELLOW}A different key is saved in {backends.CONFIG_FILE}. "
+            f"Using the one from {key_env} removes it from that file.{RESET}"
         )
 
 
@@ -756,65 +755,86 @@ def _merged(cfg: dict[str, str], saved: dict[str, str]) -> dict[str, str]:
     return merged
 
 
-def _file_describes_session(saved: dict[str, str]) -> bool:
-    """Whether the saved file is about the provider and key this session uses.
+NOT_THIS_SESSIONS = (
+    "The saved default is not for this session's provider, key, server or "
+    "workspace, so it was left as it is."
+)
 
-    It is not when the session was started another way (BACKEND, a key that
-    is only in this shell) or when another session has saved something else
-    since. Then a change made here is not a change to that saved default.
+
+def _file_describes_session(saved: dict[str, str]) -> bool:
+    """Whether a start from the saved file would give exactly this session.
+
+    The same provider, key, server and workspace. It would not when the
+    session was started another way (BACKEND, a connection, something only in
+    this shell) or when another session has saved something else since. Then
+    a change made here is not a change to that saved default.
     """
-    backend = backends.BACKEND
-    if not saved.get("backend"):
-        return True  # nothing saved yet: there is no other default to protect
-    if saved.get("backend") != backend:
+    if saved.get("backend") != backends.BACKEND:
         return False
-    kind = backends.BACKEND_SPECS[backend]["kind"]
-    if kind not in backends.KEYED_KINDS and backend != "openai-compatible":
-        return True
-    fallback = "EMPTY" if backend == "openai-compatible" else ""
-    would_use = (
-        backends._env_api_key(backend, saved) or saved.get("api_key", "") or fallback
-    )
-    return would_use == backends.API_KEY
+    mine = {k: v for k, v in vars(backends).items() if k.isupper()}
+    try:
+        backends.apply_backend(
+            saved["backend"],
+            saved.get("model", ""),
+            saved.get("api_key", ""),
+            anthropic_workspace_id=saved.get("anthropic_workspace_id", ""),
+            saved_host=saved.get("ollama_host", ""),
+            saved=saved,
+        )
+        theirs = {k: v for k, v in vars(backends).items() if k.isupper()}
+    except ValueError:
+        return False
+    finally:
+        vars(backends).update(mine)
+    same = ("API_KEY", "API_BASE", "ANTHROPIC_WORKSPACE_ID", "AWS_REGION")
+    return all(theirs.get(k) == mine.get(k) for k in same)
 
 
 def persist_backend_choice(
     cfg: dict[str, str], existing: dict[str, str] | None = None
-) -> None:
+) -> bool:
     """Merge cfg into saved config and apply module-level backend globals.
+
+    Settings saved for another provider are dropped first, so one provider's
+    key is never applied, sent or saved for another. What stays is what this
+    choice brings, and anything not tied to a provider.
 
     `existing` is the saved config the choice was made and checked against.
     Its provider settings are the ones merged, so another session saving in
     the meantime cannot put a key here that was not the one checked; settings
     that are not about a provider are taken from the file as it is now.
 
-    Settings saved for another provider are dropped first, so one provider's
-    key is never applied, sent or saved for another. What stays is what this
-    choice brings, and anything not tied to a provider.
+    Returns whether the file was written. When it could not be, the choice is
+    in use for this session and the user is told it was not saved.
     """
-    saved = backends.load_config()
-    if existing is not None:
-        ours = ("backend", *_PROVIDER_SETTINGS)
-        saved = {
-            **{k: v for k, v in saved.items() if k not in ours},
-            **{k: v for k, v in existing.items() if k in ours},
-        }
-    merged = _merged(cfg, saved)
-    # Apply first: a choice the profile rejects is neither kept nor saved.
     before = {k: v for k, v in vars(backends).items() if k.isupper()}
+    applied = False
 
-    def apply() -> None:
-        """Set the backend globals from the merged choice, validating it."""
-        backends.apply_backend(
-            merged["backend"],
-            merged.get("model", ""),
-            merged.get("api_key", ""),
-            anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
-            saved_host=merged.get("ollama_host", ""),
-            saved=merged,  # judged by what is about to be saved, not the old file
-        )
+    def change(saved: dict[str, str]) -> dict[str, str]:
+        """Merge into the file as it is now, and apply.
 
-    try:
+        A choice the profile rejects is neither kept nor saved.
+        """
+        nonlocal applied
+        if existing is not None:
+            ours = ("backend", *_PROVIDER_SETTINGS)
+            saved = {
+                **{k: v for k, v in saved.items() if k not in ours},
+                **{k: v for k, v in existing.items() if k in ours},
+            }
+        merged = _merged(cfg, saved)
+
+        def apply() -> None:
+            """Set the backend globals from the merged choice, validating it."""
+            backends.apply_backend(
+                merged["backend"],
+                merged.get("model", ""),
+                merged.get("api_key", ""),
+                anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
+                saved_host=merged.get("ollama_host", ""),
+                saved=merged,  # judged by what is about to be saved
+            )
+
         if override := os.environ.pop("MODEL", ""):
             # MODEL would stand in for the choice and hide it from the profile
             # check, so what is about to be saved is checked on its own first.
@@ -823,10 +843,27 @@ def persist_backend_choice(
             finally:
                 os.environ["MODEL"] = override
         apply()
+        applied = True
+        return merged
+
+    try:
+        backends.update_config(change)
+    except OSError as err:
+        if not applied:  # the lock could not be had: still use the choice
+            try:
+                change(backends.load_config())
+            except BaseException:
+                vars(backends).update(before)
+                raise
+        print(
+            f"{YELLOW}Could not save to {backends.CONFIG_FILE}: {err}. "
+            f"The choice is in use for this session only.{RESET}"
+        )
+        return False
     except BaseException:
         vars(backends).update(before)
         raise
-    backends.save_config(merged)
+    return True
 
 
 def verify_api_key() -> tuple[str, str]:
@@ -1029,27 +1066,41 @@ def switch_model_runtime(model_id: str = "") -> Any:
             return _MLX_UNCHANGED
         model = picked
 
-    # The saved default is changed only when it is this session's own. Started
-    # another way, or with the file changed by another session since, the
-    # model changes here alone: saving would replace that other default, or
-    # take its key into this session.
-    elsewhere = not _file_describes_session(backends.load_config())
-    if manager.ACTIVE or backends.BACKEND == "chatgpt" or elsewhere:
-        if backends.PROFILE.name and model != backends.PROFILE.name:
-            raise ValueError("This profile is pinned to a different model")
-        backends.MODEL = model
-        ui.print_system(f"✓ Model → {model} (this session)")
-        if elsewhere and not (manager.ACTIVE or backends.BACKEND == "chatgpt"):
-            ui.print_system(
-                "The saved default is for another provider or key, so it was "
-                "left as it is."
-            )
-        return try_reload_model()
+    # /model changes the model and nothing else. In the session: never the
+    # provider, key, server or workspace. In the file: the "model" field, and
+    # only when a start from the file would give exactly this session.
+    if backends.PROFILE.name and model != backends.PROFILE.name:
+        raise ValueError("This profile is pinned to a different model")
+    if os.environ.get("WRENCODE_PROFILE"):
+        backends.PROFILE.validate(
+            backends.BACKEND, model, backends.BACKEND in backends.NATIVE_TOOL_BACKENDS
+        )
     if os.environ.get("MODEL"):
         print(f"{YELLOW}MODEL env var overrides saved choice.{RESET}")
+    else:
+        backends.MODEL = model
+    why = ""
+    if manager.ACTIVE or backends.BACKEND == "chatgpt":
+        why = " "  # a connection or a plan: nothing in the file is about it
+    elif os.environ.get("BACKEND"):
+        why = "BACKEND is set, so the saved default was left as it is."
 
-    persist_backend_choice({"backend": backends.BACKEND, "model": model})
-    ui.print_system(f"✓ Model → {backends.MODEL}")
+    def change(saved: dict[str, str]) -> dict[str, str] | None:
+        """Set the saved model, if the file is this session's own right now."""
+        if why or not _file_describes_session(saved):
+            return None
+        return {**saved, "model": model}
+
+    try:
+        written = backends.update_config(change)
+    except OSError as err:
+        written, why = None, f"Could not save to {backends.CONFIG_FILE}: {err}."
+    if written is not None:
+        ui.print_system(f"✓ Model → {backends.MODEL}")
+        return try_reload_model()
+    ui.print_system(f"✓ Model → {backends.MODEL} (this session)")
+    if why != " ":
+        ui.print_system(why or NOT_THIS_SESSIONS)
     return try_reload_model()
 
 
@@ -1201,7 +1252,7 @@ def switch_backend_runtime() -> Any:
     if cfg is None:
         ui.print_system("Cancelled.")
         return _MLX_UNCHANGED
-    persist_backend_choice(cfg, existing)
+    persist_backend_choice(cfg, existing)  # says so itself if it cannot save
     ui.print_system(f"✓ Backend → {backends.BACKEND}:{backends.MODEL}")
     return try_reload_model()
 
@@ -1225,11 +1276,14 @@ def setup_backend(backend: str) -> bool:
     if cfg is None:
         return False
     try:
-        persist_backend_choice(cfg, existing)
+        written = persist_backend_choice(cfg, existing)
     except ValueError as err:
         print(f"{RED}{ui.visible(str(err))}{RESET}")
         return False
-    ui.print_system(f"✓ Saved to {backends.CONFIG_FILE}: {backend}:{backends.MODEL}")
+    if written:
+        ui.print_system(
+            f"✓ Saved to {backends.CONFIG_FILE}: {backend}:{backends.MODEL}"
+        )
     return True
 
 
