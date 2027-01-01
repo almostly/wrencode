@@ -72,7 +72,13 @@ to ask on, it is not saved. The same check applies to `/configure` and
 
 The key that is checked is the key that is used, now and at the next start.
 Choosing the key from the environment uses it from there: it is never written
-to the file, and a key saved earlier in its place is removed.
+to the file, and a key saved earlier in its place is removed. The prompt says
+so first when that key is a different one.
+
+`/model` saves the new model as the default only when the saved file is about
+the provider and key this session uses. In a session started with `BACKEND`,
+or after another session has saved a different provider or key, it changes the
+model for this session only and says so.
 
 Changing provider drops what was saved for the old one: its key, workspace,
 server address and model. One provider's key is never sent to another. A

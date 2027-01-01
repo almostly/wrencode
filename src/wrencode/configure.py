@@ -617,6 +617,7 @@ def _prompt_api_key_if_needed(
         return
     key_env = spec["key_env"]
     if env_key := os.environ.get(key_env):
+        _warn_saved_key_goes(backend, existing)
         key = _ask_key(
             f"{BLUE}❯{RESET} {key_env} found in environment (…{env_key[-4:]}). "
             "Enter to use it, or paste a new key (input hidden): "
@@ -633,6 +634,24 @@ def _prompt_api_key_if_needed(
     elif saved_key:
         cfg["api_key"] = saved_key
         ui.print_system(f"✓ Keeping saved {key_env}")
+
+
+def _warn_saved_key_goes(backend: str, existing: dict[str, str]) -> None:
+    """Say, before a key is asked for, what choosing the environment's key removes."""
+    key_env = backends.BACKEND_SPECS[backend].get("key_env", "")
+    env_key = os.environ.get(key_env, "") if key_env else ""
+    saved = existing.get("api_key", "")
+    if (
+        env_key
+        and saved
+        and saved != env_key
+        and _same_provider(existing.get("backend", ""), backend)
+    ):
+        print(
+            f"{YELLOW}A different key (…{saved[-4:]}) is saved in "
+            f"{backends.CONFIG_FILE}. Using the one from {key_env} removes it "
+            f"from that file.{RESET}"
+        )
 
 
 def _ask_key(prompt: str) -> str:
@@ -737,14 +756,50 @@ def _merged(cfg: dict[str, str], saved: dict[str, str]) -> dict[str, str]:
     return merged
 
 
-def persist_backend_choice(cfg: dict[str, str]) -> None:
+def _file_describes_session(saved: dict[str, str]) -> bool:
+    """Whether the saved file is about the provider and key this session uses.
+
+    It is not when the session was started another way (BACKEND, a key that
+    is only in this shell) or when another session has saved something else
+    since. Then a change made here is not a change to that saved default.
+    """
+    backend = backends.BACKEND
+    if not saved.get("backend"):
+        return True  # nothing saved yet: there is no other default to protect
+    if saved.get("backend") != backend:
+        return False
+    kind = backends.BACKEND_SPECS[backend]["kind"]
+    if kind not in backends.KEYED_KINDS and backend != "openai-compatible":
+        return True
+    fallback = "EMPTY" if backend == "openai-compatible" else ""
+    would_use = (
+        backends._env_api_key(backend, saved) or saved.get("api_key", "") or fallback
+    )
+    return would_use == backends.API_KEY
+
+
+def persist_backend_choice(
+    cfg: dict[str, str], existing: dict[str, str] | None = None
+) -> None:
     """Merge cfg into saved config and apply module-level backend globals.
+
+    `existing` is the saved config the choice was made and checked against.
+    Its provider settings are the ones merged, so another session saving in
+    the meantime cannot put a key here that was not the one checked; settings
+    that are not about a provider are taken from the file as it is now.
 
     Settings saved for another provider are dropped first, so one provider's
     key is never applied, sent or saved for another. What stays is what this
     choice brings, and anything not tied to a provider.
     """
-    merged = _merged(cfg, backends.load_config())
+    saved = backends.load_config()
+    if existing is not None:
+        ours = ("backend", *_PROVIDER_SETTINGS)
+        saved = {
+            **{k: v for k, v in saved.items() if k not in ours},
+            **{k: v for k, v in existing.items() if k in ours},
+        }
+    merged = _merged(cfg, saved)
     # Apply first: a choice the profile rejects is neither kept nor saved.
     before = {k: v for k, v in vars(backends).items() if k.isupper()}
 
@@ -974,11 +1029,21 @@ def switch_model_runtime(model_id: str = "") -> Any:
             return _MLX_UNCHANGED
         model = picked
 
-    if manager.ACTIVE or backends.BACKEND == "chatgpt":
+    # The saved default is changed only when it is this session's own. Started
+    # another way, or with the file changed by another session since, the
+    # model changes here alone: saving would replace that other default, or
+    # take its key into this session.
+    elsewhere = not _file_describes_session(backends.load_config())
+    if manager.ACTIVE or backends.BACKEND == "chatgpt" or elsewhere:
         if backends.PROFILE.name and model != backends.PROFILE.name:
             raise ValueError("This profile is pinned to a different model")
         backends.MODEL = model
         ui.print_system(f"✓ Model → {model} (this session)")
+        if elsewhere and not (manager.ACTIVE or backends.BACKEND == "chatgpt"):
+            ui.print_system(
+                "The saved default is for another provider or key, so it was "
+                "left as it is."
+            )
         return try_reload_model()
     if os.environ.get("MODEL"):
         print(f"{YELLOW}MODEL env var overrides saved choice.{RESET}")
@@ -1061,6 +1126,7 @@ def _credential_accepted(
                 return False
             cfg["anthropic_workspace_id"] = ws
         else:
+            _warn_saved_key_goes(backend, existing)
             key = ui.ask_secret(
                 f"{BLUE}❯{RESET} {name} again, or Esc to go back (input hidden): "
             )
@@ -1135,7 +1201,7 @@ def switch_backend_runtime() -> Any:
     if cfg is None:
         ui.print_system("Cancelled.")
         return _MLX_UNCHANGED
-    persist_backend_choice(cfg)
+    persist_backend_choice(cfg, existing)
     ui.print_system(f"✓ Backend → {backends.BACKEND}:{backends.MODEL}")
     return try_reload_model()
 
@@ -1154,11 +1220,12 @@ def setup_backend(backend: str) -> bool:
     if need := missing_packages(backend):
         ui.print_system(need)
         return False
-    cfg = gather_backend_choice(backend, backends.load_config())
+    existing = backends.load_config()
+    cfg = gather_backend_choice(backend, existing)
     if cfg is None:
         return False
     try:
-        persist_backend_choice(cfg)
+        persist_backend_choice(cfg, existing)
     except ValueError as err:
         print(f"{RED}{ui.visible(str(err))}{RESET}")
         return False
@@ -1200,7 +1267,8 @@ def resolve_configuration(*, interactive: bool = True) -> None:
             valid = ", ".join(backends.BACKEND_SPECS)
             print(f"{RED}Unknown BACKEND '{env_backend}'.{RESET} Valid: {valid}")
             raise SystemExit(1)
-        backends.apply_backend(env_backend)
+        # BACKEND bypasses the saved file altogether, its key override included.
+        backends.apply_backend(env_backend, saved={})
         return
 
     # 2. A choice saved from a previous run.

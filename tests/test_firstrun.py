@@ -860,6 +860,203 @@ class FirstRun(unittest.TestCase):
                 )
         self.assertEqual(rows, ROWS)
 
+    # --- a session that the saved file does not describe ------------------------------
+
+    def other_terminal(self, cfg, env=()):
+        """Save a choice from a second session on the same file, then come back."""
+        mine = {k: v for k, v in vars(backends).items() if k.isupper()}
+        kept = dict(os.environ)
+        os.environ.update(dict(env))
+        try:
+            with redirect_stdout(io.StringIO()):
+                configure.persist_backend_choice(cfg)
+        finally:
+            os.environ.clear()
+            os.environ.update(kept)
+            vars(backends).update(mine)
+
+    def model(self, name) -> str:
+        """Run /model in the open session; return what it printed."""
+        with (
+            mock.patch.object(configure, "try_reload_model"),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            configure.switch_model_runtime(name)
+        return strip_ansi(out.getvalue())
+
+    NOT_SAVED = "The saved default is for another provider or key, so it was left"
+
+    def test_model_does_not_replace_a_default_this_session_did_not_start_from(self):
+        openai = {"backend": "openai", "model": "gpt-x", "api_key": "sk-saved-A"}
+        backends.save_config(openai)
+        os.environ["BACKEND"] = "ollama"  # this session only
+        self.restart()
+        self.assertEqual(backends.BACKEND, "ollama")
+        before = backends.CONFIG_FILE.read_bytes()
+        out = self.model("phi")
+        self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+        self.assertEqual((backends.BACKEND, backends.MODEL), ("ollama", "phi"))
+        self.assertIn("phi (this session)", out)
+        self.assertIn(self.NOT_SAVED, out)
+        del os.environ["BACKEND"]  # the next ordinary start
+        self.restart()
+        self.assertEqual(
+            (backends.BACKEND, backends.MODEL, backends.API_KEY),
+            ("openai", "gpt-x", "sk-saved-A"),
+        )
+
+    def test_model_does_not_overwrite_what_another_session_saved(self):
+        start = {"backend": "openai", "model": "gpt-x", "api_key": "sk-saved-A"}
+        others = {
+            "another provider": {
+                "backend": "anthropic",
+                "model": "claude-x",
+                "api_key": "sk-ant-B",
+            },
+            "another key": {"backend": "openai", "model": "gpt-q", "api_key": "sk-B"},
+        }
+        for what, other in others.items():
+            with self.subTest(what=what):
+                backends.save_config(start)
+                self.restart()  # the first terminal, left open
+                self.other_terminal(other)
+                self.assertEqual(self.saved(), other)
+                before = backends.CONFIG_FILE.read_bytes()
+                out = self.model("gpt-z")
+                self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+                self.assertEqual(
+                    (backends.BACKEND, backends.MODEL, backends.API_KEY),
+                    ("openai", "gpt-z", "sk-saved-A"),
+                )
+                self.assertEqual(self.sent()[1]["Authorization"], "Bearer sk-saved-A")
+                self.assertIn(self.NOT_SAVED, out)
+                self.restart()  # a new start gets what the other session saved
+                self.assertEqual(
+                    (backends.BACKEND, backends.MODEL, backends.API_KEY),
+                    (other["backend"], other["model"], other["api_key"]),
+                )
+
+    def test_model_saves_when_the_file_is_this_sessions_own(self):
+        backends.save_config(
+            {"backend": "openai", "model": "gpt-x", "api_key": "sk-saved-A"}
+        )
+        self.restart()
+        self.other_terminal({"backend": "openai", "model": "gpt-q"})  # model only
+        out = self.model("gpt-z")
+        self.assertNotIn(self.NOT_SAVED, out)
+        self.assertEqual(
+            self.saved(),
+            {"backend": "openai", "model": "gpt-z", "api_key": "sk-saved-A"},
+        )
+        os.environ["OPENAI_API_KEY"] = "sk-env-B"  # a session on a key in its shell
+        self.restart()
+        self.assertEqual(backends.API_KEY, "sk-env-B")
+        self.assertNotIn(self.NOT_SAVED, self.model("gpt-w"))
+        self.assertEqual(self.saved()["model"], "gpt-w")
+        self.assertEqual(self.saved()["api_key"], "sk-saved-A")
+        backends.CONFIG_FILE.unlink()  # nothing saved at all: nothing to protect
+        self.assertNotIn(self.NOT_SAVED, self.model("gpt-v"))
+        self.assertEqual(self.saved(), {"backend": "openai", "model": "gpt-v"})
+
+    def test_a_choice_is_saved_with_the_key_that_was_checked_not_a_newer_one(self):
+        backends.save_config(
+            {"backend": "openai", "model": "gpt-x", "api_key": "sk-saved-A"}
+        )
+        self.restart()
+
+        def meanwhile(backend):
+            """While the model is being picked, another session saves."""
+            self.other_terminal(
+                {"backend": "openai", "model": "gpt-q", "api_key": "sk-B"}
+            )
+            cfg = backends.load_config()
+            backends.save_config({**cfg, "theme": "light"})
+            return "gpt-y"
+
+        with (
+            mock.patch("getpass.getpass", return_value=""),  # keep the saved key
+            mock.patch.object(configure, "verify_api_key", return_value=("ok", "")),
+            mock.patch.object(configure, "pick_model_interactive", meanwhile),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(configure.setup_backend("openai"))
+        self.assertEqual(
+            self.saved(),
+            {
+                "backend": "openai",
+                "model": "gpt-y",
+                "api_key": "sk-saved-A",
+                "theme": "light",
+            },
+        )
+        self.assertEqual(backends.API_KEY, "sk-saved-A")
+
+    def test_backend_in_the_environment_ignores_a_saved_key_override(self):
+        backends.save_config(
+            {
+                "backend": "openai",
+                "model": "gpt-x",
+                "api_key": "sk-saved-A",
+                "api_key_overrides_env": "1",
+            }
+        )
+        os.environ.update(BACKEND="openai", OPENAI_API_KEY="sk-env-B")
+        self.restart()
+        self.assertEqual(backends.API_KEY, "sk-env-B")
+
+    # --- choosing the environment's key says what it removes -------------------------
+
+    def test_the_prompt_says_a_saved_key_will_be_removed(self):
+        notice = "A different key (…ed-A) is saved in"
+        old = {"backend": "openai", "model": "gpt-x", "api_key": "sk-saved-A"}
+
+        def run(saved, typed, env="sk-env-B"):
+            """Choose OpenAI again; return what was on screen at each key prompt."""
+            backends.save_config(saved)
+            os.environ.pop("OPENAI_API_KEY", None)
+            if env:
+                os.environ["OPENAI_API_KEY"] = env
+            self.restart()
+            seen, keys = [], iter([*typed, ""])
+            with redirect_stdout(io.StringIO()) as out:
+
+                def ask(prompt=""):
+                    """Note what had been printed when the key was asked for."""
+                    seen.append(strip_ansi(out.getvalue()))
+                    out.seek(0)
+                    out.truncate()
+                    return next(keys)
+
+                def check():
+                    """Reject the bad key and accept any other."""
+                    bad = backends.API_KEY == "sk-bad"
+                    return ("invalid", "HTTP 401") if bad else ("ok", "")
+
+                with (
+                    mock.patch("getpass.getpass", ask),
+                    mock.patch.object(configure, "verify_api_key", check),
+                    mock.patch.object(
+                        configure, "pick_model_interactive", return_value="gpt-y"
+                    ),
+                ):
+                    self.assertTrue(configure.setup_backend("openai"))
+            return seen
+
+        first, retry = run(old, ["sk-bad", "sk-env-B"])  # Enter later, paste at retry
+        self.assertIn(notice, first)  # before the first answer
+        self.assertIn("removes it from that file", first)
+        self.assertIn(notice, retry)  # and again before the retry
+        self.assertNotIn("api_key", self.saved())
+        # Nothing to say when nothing would be removed.
+        for saved, env in (
+            ({"backend": "openai", "model": "m"}, "sk-env-B"),  # no saved key
+            ({**old, "api_key": "sk-env-B"}, "sk-env-B"),  # the same key
+            (old, ""),  # no environment key
+            ({**old, "backend": "anthropic"}, "sk-env-B"),  # another provider's
+        ):
+            with self.subTest(saved=saved, env=env):
+                self.assertNotIn(notice, "".join(run(saved, ["sk-new-C"], env)))
+
     def test_the_same_provider_keeps_its_key_and_workspace(self):
         backends.save_config(
             {
