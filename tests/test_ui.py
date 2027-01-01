@@ -196,8 +196,9 @@ class TestMessageBlocks(unittest.TestCase):
     def test_slash_matches_prefix(self):
         self.assertEqual(ui.slash_matches("/mo"), ["/model"])
         self.assertEqual(
-            ui.slash_matches("/c"), ["/connection", "/configure", "/compact", "/clear"]
+            ui.slash_matches("/c"), ["/connection", "/configure", "/compact"]
         )
+        self.assertEqual(ui.slash_matches("/n"), ["/new"])
         self.assertEqual(ui.slash_matches("/model gpt"), [])
         self.assertEqual(ui.slash_matches("hello"), [])
         self.assertIn("/help", ui.slash_matches("/"))

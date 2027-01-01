@@ -41,12 +41,13 @@ import os
 import pathlib
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
 import time
 import traceback
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 # Separate native CLI launches from settings loaded by Wrencode.
 _SHELL_KEYS = frozenset(os.environ)
@@ -131,6 +132,7 @@ from . import (
     permissions,
     processes,
     sandbox,
+    sessions,
     synthesize,
     ui,
     web,
@@ -178,6 +180,10 @@ MAX_AGENTS_MD_CHARS = 32_000
 # subagents run in threads: depth, tag ("1", "2", "1.2"...), the batch's cancel
 # event, and last_action (the tool call shown, repeated when approval is needed).
 _MLX_STATE: tuple[Any, Any] | None = None
+# Set when a connection switch replaced the model state above. The loop then
+# takes it and rebuilds its prompt before the next input, however the command
+# that switched came back: an interrupt can cut its return short.
+_MODEL_SWITCHED = False
 # Set by run_headless(--json-schema): the final answer must come through the
 # `respond` tool and match this JSON Schema. _STRUCTURED_RESULT holds it once accepted.
 RESPOND_TOOL = "respond"
@@ -1257,20 +1263,237 @@ def _parse_response(
 # -----------------------------------------------------------------------------------------------
 # History management
 # -----------------------------------------------------------------------------------------------
-# The Postgres store and the session the interactive loop is in, when the
-# [history] extra is installed (see wrencode_history); otherwise history.json.
-_STORE: history.Store | None = None
+# The store and the session the interactive loop is in: Postgres with the
+# [history] extra (see wrencode_history), otherwise one file per conversation
+# under sessions/ (see wrencode.sessions). Without a store, a single file.
+_STORE: history.Store | sessions.FileStore | None = None
 _SESSION_ID: int | None = None
+# The workspace the open file session belongs to, fixed when it was opened.
+# Saves use it as it stands: the backend and connection it was derived from
+# may be part way through a switch when a save is asked for.
+_WORKSPACE: str | None = None
 
 
-def _history_workspace() -> str:
-    """Keep Postgres sessions partitioned by explicitly selected connection."""
+def _workspace_for(store: history.Store | sessions.FileStore | None) -> str:
+    """Partition sessions by project folder and by explicitly selected connection."""
     key = manager.history_key()
+    if isinstance(store, sessions.FileStore):
+        # Folder and connection as separate fields: joined into one string, a
+        # folder named like another folder's connection suffix would share it.
+        return json.dumps([str(workspace_root()), key])
     return str(workspace_root()) + ("#connection=" + key if key else "")
 
 
+def _history_workspace() -> str:
+    """Return the workspace of the open conversation."""
+    if _WORKSPACE is not None and isinstance(_STORE, sessions.FileStore):
+        return _WORKSPACE
+    return _workspace_for(_STORE)
+
+
+class _Transition:
+    """Keep Ctrl-C from splitting a change of the open conversation.
+
+    The open conversation is several things that must agree: the live
+    messages, the session and store they are saved to, the workspace, and what
+    the store last knew of that session. The loop answers Ctrl-C by saving the
+    live messages, so an interrupt that lands while only some of them have
+    changed saves one conversation over another.
+
+    This takes over SIGINT while such a change is made. It starts out holding
+    interrupts back. `release` lets one through, the first, while the target is
+    still being prepared on the side. After `hold`, for the commit or for a
+    rollback, one that arrives waits; it is delivered when the block ends if
+    the change was made, and dropped if the change failed for another reason.
+    Any after the first delivered are dropped. The handler found on entry is
+    put back on the way out.
+
+    Use it through `_switch`, which keeps the rule that makes the way out safe:
+    the block is never left while an interrupt could still be delivered. Off
+    the main thread nothing is installed, as Python delivers interrupts to the
+    main thread only; nor when SIGINT is ignored or not handled by Python.
+    """
+
+    def __enter__(self) -> None:
+        """Take over SIGINT for the length of the change, where that is possible."""
+        self.holding = True
+        self.fired = self.committed = self._installed = False
+        self._waiting: tuple[int, Any] | None = None
+        self._previous: Any = None
+        if threading.current_thread() is threading.main_thread():
+            try:
+                previous = signal.getsignal(signal.SIGINT)
+                if callable(previous):  # not ignored, and set from Python
+                    self._previous = previous
+                    signal.signal(signal.SIGINT, self._interrupt)
+                    self._installed = True
+            except (ValueError, OSError):  # no signals here: nothing to guard
+                pass
+
+    def _interrupt(self, signum: int, frame: Any) -> None:
+        """Deliver the first interrupt, unless it has to wait for the commit."""
+        if self.fired:
+            return
+        if self.holding:
+            self._waiting = (signum, frame)
+            return
+        self.fired = True
+        self._previous(signum, frame)
+
+    def release(self) -> None:
+        """Let an interrupt through from here on, starting with one that waited."""
+        self.holding = False
+        if self._waiting is not None and not self.fired:
+            self.fired = True
+            self._previous(*self._waiting)
+
+    def hold(self) -> None:
+        """Deliver nothing from here to the end of the block."""
+        self.holding = True
+
+    def __exit__(self, kind: object, *exc: object) -> None:
+        """Put the earlier handler back, then deliver an interrupt that waited."""
+        if not self._installed:
+            return
+        signal.signal(signal.SIGINT, self._previous)
+        if self._waiting is not None and kind is None and not self.fired:
+            self.fired = True
+            self._previous(*self._waiting)
+
+
+class _View(NamedTuple):
+    """A conversation read and ready to become the open one, with nothing changed yet."""
+
+    store: history.Store | sessions.FileStore | None
+    session_id: int | None
+    workspace: str | None
+    messages: list[dict[str, Any]]
+    baseline: tuple[str | None, str] | None
+
+
+def _read_view(
+    store: history.Store | sessions.FileStore | None,
+    workspace: str | None,
+    session_id: int | None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Read a conversation and its file revision without touching what is open."""
+    from . import storage
+
+    if store is None or session_id is None:
+        return storage.load_messages(history_file_path()), None
+    if isinstance(store, sessions.FileStore):
+        return store.read(session_id, workspace or "")
+    return store.load(session_id), None
+
+
+def _stage_view(
+    store: history.Store | sessions.FileStore | None,
+    workspace: str | None,
+    session_id: int | None = None,
+    *,
+    fresh: bool = False,
+    messages: list[dict[str, Any]] | None = None,
+) -> _View:
+    """Prepare the conversation to open next, entirely on the side.
+
+    Without `session_id` that is the workspace's latest session, or a new one
+    when it has none or `fresh` is set. `messages` fills a new session. For
+    session files nothing is written or recorded here; `_switch` does that.
+    """
+    if store is None:
+        staged, _ = _read_view(None, None, None)
+        backends.repair_history(staged)
+        return _View(None, None, None, staged, None)
+    workspace = workspace or ""
+    if isinstance(store, sessions.FileStore):
+        if fresh:
+            number = store.next_number(workspace)
+            staged = [] if messages is None else messages
+            # Nothing is on disk for it yet, so its first save writes it.
+            return _View(store, number, workspace, staged, store.baseline([], None))
+        number = (
+            session_id
+            or store.latest_session(workspace)
+            or store.next_number(workspace)
+        )
+        staged, revision = _read_view(store, workspace, number)
+        backends.repair_history(staged)
+        # The repair is part of what was read, not an edit to save back.
+        return _View(store, number, workspace, staged, store.baseline(staged, revision))
+    if fresh:
+        number = store.new_session(workspace, backends.BACKEND, backends.MODEL)
+        return _View(store, number, workspace, messages or [], None)
+    number = (
+        session_id
+        or store.latest_session(workspace)
+        or store.new_session(workspace, backends.BACKEND, backends.MODEL)
+    )
+    staged, _ = _read_view(store, workspace, number)
+    backends.repair_history(staged)
+    return _View(store, number, workspace, staged, None)
+
+
+def _switch(
+    messages: list[dict[str, Any]],
+    stage: Callable[[], _View],
+    undo: Callable[[], None] | None = None,
+    also: Callable[[], None] | None = None,
+) -> None:
+    """Change the open conversation to what `stage` prepares, or change nothing.
+
+    The one way the open conversation changes: at start, for /new and its
+    aliases, /resume and /connection. `stage` reads and prepares the target
+    without touching what is open, and may be interrupted or fail. The live
+    messages, the session, store and workspace they are saved under, and what
+    the store knows of that session then change together, with interrupts held
+    back. "Allow all" ends in that same step: an approval given in one
+    conversation never reaches another, and stays as it was if nothing changed.
+    `also` runs in that step too, for whatever else belongs to the target.
+    `undo` puts back anything `stage` had to change on its way, when the switch
+    does not complete; it must be safe to run twice.
+    """
+    global _STORE, _SESSION_ID, _WORKSPACE
+    transition = _Transition()
+    with transition:
+        try:
+            try:
+                transition.release()
+                view = stage()
+                transition.hold()
+                if isinstance(view.store, sessions.FileStore) and view.baseline:
+                    view.store.rebase(
+                        view.session_id or 0, view.workspace or "", view.baseline
+                    )
+                _STORE, _SESSION_ID, _WORKSPACE = (
+                    view.store,
+                    view.session_id,
+                    view.workspace,
+                )
+                messages[:] = view.messages
+                ui.SESSION_AUTO_APPROVE = False
+                if also is not None:
+                    also()
+                transition.committed = True
+            except BaseException:
+                transition.hold()
+                if undo is not None:
+                    undo()
+                raise
+        except KeyboardInterrupt:
+            # The interrupt may have landed in the handler above, before it
+            # could hold. It was the one let through, so this runs to its end.
+            if undo is not None and not transition.committed:
+                undo()
+            raise
+
+
 def history_file_path() -> pathlib.Path:
-    """Resolve WRENCODE_HISTORY_FILE or history.json under the configuration directory."""
+    """Resolve the single history file used when no session store is open.
+
+    That is WRENCODE_HISTORY_FILE for a run that sets it. The other two answers
+    are where earlier versions kept every project's conversation; they are
+    never loaded on their own any more, only through /resume legacy.
+    """
     if key := manager.history_key():
         return backends.CONFIG_DIR / "history" / (key + ".json")
     if p := os.environ.get("WRENCODE_HISTORY_FILE"):
@@ -1278,23 +1501,74 @@ def history_file_path() -> pathlib.Path:
     return backends.CONFIG_DIR / "history.json"
 
 
-def load_history() -> list[dict[str, Any]]:
-    """Load saved messages, propagating encryption failures before repairing tool calls."""
-    from . import storage
+def _open_history_store() -> history.Store | sessions.FileStore | None:
+    """Pick where conversations live: Postgres, per-project files, or one named file."""
+    return history.open_store() or _file_history_store()
 
-    if _STORE is not None and _SESSION_ID is not None:
-        messages = _STORE.load(_SESSION_ID)
-    else:
-        messages = storage.load_messages(history_file_path())
+
+def _file_history_store() -> sessions.FileStore | None:
+    """Choose between per-project session files and one explicitly named file."""
+    if os.environ.get("WRENCODE_HISTORY_FILE") and not manager.history_key():
+        return None  # an explicit single file, as before
+    return sessions.FileStore()
+
+
+def _start_history() -> list[dict[str, Any]]:
+    """Open the store and continue this workspace's latest conversation."""
+    messages: list[dict[str, Any]] = []
+
+    def stage() -> _View:
+        """Open the store and read this workspace's latest conversation."""
+        store = _open_history_store()
+        return _stage_view(store, _workspace_for(store) if store else None)
+
+    _switch(messages, stage)
+    return messages
+
+
+def _in_files() -> bool:
+    """Whether the open store keeps sessions as files, numbered per workspace."""
+    return isinstance(_STORE, sessions.FileStore)
+
+
+def _legacy_history() -> pathlib.Path | None:
+    """Return the earlier shared history file, when there is one worth offering."""
+    if not _in_files() or os.environ.get("WRENCODE_HISTORY_FILE"):
+        return None
+    path = history_file_path()
+    try:
+        return path if path.stat().st_size > 2 else None
+    except OSError:
+        return None
+
+
+def load_history() -> list[dict[str, Any]]:
+    """Read the open conversation as saved, repaired, changing nothing.
+
+    Not a way to open a conversation: that is `_switch`.
+    """
+    workspace = _history_workspace() if _STORE is not None else None
+    messages, _ = _read_view(_STORE, workspace, _SESSION_ID)
     backends.repair_history(messages)
     return messages
 
 
 def save_history(messages: list[dict[str, Any]]) -> None:
     """Persist a snapshot without hiding encryption errors or overwriting unreadable data."""
+    global _SESSION_ID
     from . import storage
 
-    if _STORE is not None and _SESSION_ID is not None:
+    if _STORE is None or _SESSION_ID is None:
+        storage.save_messages(history_file_path(), messages)
+    elif isinstance(_STORE, sessions.FileStore):
+        saved = _STORE.save(_SESSION_ID, messages, _history_workspace())
+        if saved != _SESSION_ID:
+            ui.print_system(
+                f"Another wrencode is using session #{_SESSION_ID} in this project. "
+                f"This conversation is saved as session #{saved}; both are kept."
+            )
+            _SESSION_ID = saved
+    else:
         try:
             _STORE.save(_SESSION_ID, messages)
         except storage.StorageError:
@@ -1303,8 +1577,6 @@ def save_history(messages: list[dict[str, Any]]) -> None:
             print(
                 f"{YELLOW}Could not save history to Postgres: {ui.visible(str(err))}{RESET}"
             )
-        return
-    storage.save_messages(history_file_path(), messages)
 
 
 def _transcript(messages: list[dict[str, Any]], budget_chars: int) -> str:
@@ -1815,8 +2087,9 @@ def close_agent_sdk_session() -> None:
     """Close and discard the active Claude Agent SDK session."""
     global _AGENT_SDK_SESSION
     if _AGENT_SDK_SESSION is not None:
-        _AGENT_SDK_SESSION.close()
-        _AGENT_SDK_SESSION = None
+        # Let go of it first: a close that fails must not leave it in use.
+        session, _AGENT_SDK_SESSION = _AGENT_SDK_SESSION, None
+        session.close()
 
 
 # -----------------------------------------------------------------------------------------------
@@ -1833,6 +2106,8 @@ def handle_slash_command(
     backend/model changed and the in-process model must be reloaded.
     """
     cmd = ui.SLASH_ALIASES.get(cmd, cmd)
+    if cmd == "/new":  # the name that says what it does; /clear is the older one
+        cmd = "/clear"
     if backends.BACKEND == backends.AGENT_SDK_BACKEND and cmd in {"/clear", "/compact"}:
         session = agent_sdk_session()
         if cmd == "/clear":
@@ -1846,15 +2121,20 @@ def handle_slash_command(
         save_history(messages)
         return "quit", configure._MLX_UNCHANGED
     if cmd == "/clear":
-        global _SESSION_ID
-        ui.SESSION_AUTO_APPROVE = False  # "allow all" ends with the conversation
-        messages.clear()
         if _STORE is not None:  # the old session stays in the store; start a new one
-            _SESSION_ID = _STORE.new_session(
-                _history_workspace(), backends.BACKEND, backends.MODEL
+            if _in_files():  # Postgres saved it turn by turn already
+                save_history(messages)
+            _switch(
+                messages,
+                lambda: _stage_view(_STORE, _history_workspace(), fresh=True),
             )
-            ui.print_system(f"Cleared (new session #{_SESSION_ID})")
+            ui.print_system(
+                f"Cleared (new session #{_SESSION_ID}). The previous one is kept: "
+                "/sessions lists them."
+            )
         else:
+            ui.SESSION_AUTO_APPROVE = False  # "allow all" ends with the conversation
+            messages.clear()
             save_history(messages)
             ui.print_system("Cleared")
         return "handled", configure._MLX_UNCHANGED
@@ -1904,36 +2184,51 @@ def handle_slash_command(
             ui.print_system(f"Back in Wrencode (Claude Code exited with status {code})")
             return "handled", configure._MLX_UNCHANGED
         save_history(messages)
-        # A switch either completes or leaves this connection as it was: the
-        # target's history is read before anything of the current one is dropped.
+        # A switch either completes or leaves this connection as it was. The
+        # backend, account and pins have to change before the target's history
+        # can be found, so they are put back if anything stops the switch; the
+        # open conversation itself changes only in the commit at the end.
         before = {k: v for k, v in vars(backends).items() if k.isupper()}
-        origin = (manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID)
+        origin = (manager.ACTIVE, chatgpt.ACCOUNT)
         pins = dict(chatgpt._PINNED)
-        try:
+        loaded: list[Any] = []
+
+        def undo() -> None:
+            """Put back the connection the switch started from."""
+            vars(backends).update(before)
+            manager.ACTIVE, chatgpt.ACCOUNT = origin
+            chatgpt._PINNED.clear()
+            chatgpt._PINNED.update(pins)
+
+        def stage() -> _View:
+            """Select the connection, then read what it last saved here."""
             try:
-                state = manager.select(alias, load=True)
+                loaded.append(manager.select(alias, load=True))
             except SystemExit:
                 # The loader has already said why; a failed switch must not quit.
                 raise ValueError(f"Could not load the model for {alias}") from None
             # Resume what this connection last saved, as launching with -c NAME
-            # does. Starting empty would overwrite a file history at the next save.
-            if _STORE is not None:
-                workspace = _history_workspace()
-                _SESSION_ID = _STORE.latest_session(workspace) or _STORE.new_session(
-                    workspace, backends.BACKEND, backends.MODEL
-                )
-            resumed = load_history()
-        except BaseException:
-            vars(backends).update(before)
-            manager.ACTIVE, chatgpt.ACCOUNT, _SESSION_ID = origin
-            chatgpt._PINNED.clear()
-            chatgpt._PINNED.update(pins)
-            raise
-        close_agent_sdk_session()
-        ui.SESSION_AUTO_APPROVE = False
-        # Never carry one connection's messages to another provider.
-        messages[:] = resumed
-        backends.USAGE = backends.Usage()
+            # does. A run that began on one named history file moves to session
+            # files here, as that launch would, so no earlier file is loaded.
+            store = _STORE if _STORE is not None else _file_history_store()
+            return _stage_view(store, _workspace_for(store) if store else None)
+
+        def arrive() -> None:
+            """Take up the target's model with its conversation."""
+            global _MLX_STATE, _MODEL_SWITCHED
+            _MLX_STATE, _MODEL_SWITCHED = loaded[-1], True
+            backends.USAGE = backends.Usage()
+
+        # Never carry one connection's messages, or approvals, to another provider.
+        _switch(messages, stage, undo, arrive)
+        state = loaded[-1]
+        try:
+            close_agent_sdk_session()
+        except Exception as err:  # the switch is done; cleanup is not part of it
+            ui.print_system(
+                f"The earlier Claude Agent SDK session did not close cleanly: "
+                f"{ui.visible(str(err))}"
+            )
         ui.print_system(
             f"Using {alias} ({backends.MODEL}), "
             + (
@@ -2574,7 +2869,9 @@ def _status_line(messages: list[dict[str, Any]]) -> str:
             parts.append("resuming the Claude Agent SDK session (/clear starts fresh)")
     else:
         chats = sum(1 for m in messages if m.get("role") == "user")
-        if _STORE is not None:
+        if _in_files():
+            parts.append(f"session #{_SESSION_ID}, {chats} chats")
+        elif _STORE is not None:
             parts.append(f"session #{_SESSION_ID}, {chats} chats")
             parts.append(
                 f"history in Postgres, mirrored to {_STORE.mirror.label}"
@@ -2582,7 +2879,7 @@ def _status_line(messages: list[dict[str, Any]]) -> str:
                 else "history in Postgres"
             )
         elif chats:
-            parts.append(f"{chats} chats restored from history.json")
+            parts.append(f"{chats} chats restored from {history_file_path().name}")
     if permissions.ACTIVE is not None and (n := len(permissions.ACTIVE.rules())):
         parts.append(f"{n} permission rule{'s' if n != 1 else ''}")
     if mcp.ACTIVE is not None and (m := len(mcp.ACTIVE.tools())):
@@ -2618,24 +2915,37 @@ def _session_line(r: dict[str, Any], mark: bool = True) -> str:
 
 
 def _history_command(cmd: str, messages: list[dict[str, Any]]) -> None:
-    """/sessions, /resume [id], /search <text> and /sync, over the Postgres history store."""
-    global _SESSION_ID
+    """/sessions, /resume [id], /search <text> and /sync, over the open session store."""
     if _STORE is None:
         ui.print_system(
-            "History is in history.json. For sessions and search, install the Postgres "
-            "store: pip install 'wrencode[history]' (see README, History)."
+            "WRENCODE_HISTORY_FILE keeps this run's conversation in one file. "
+            "Unset it for per-project sessions and search."
         )
         return
     ws = _history_workspace()
     word, _, arg = cmd.partition(" ")
     arg = arg.strip()
+    legacy = _legacy_history()
     if word == "/sessions":
-        for r in _STORE.sessions(ws):
+        rows = _STORE.sessions(ws)
+        for r in rows:
             ui.print_system(_session_line(r))
+        if not rows:
+            ui.print_system("No saved conversations for this project yet.")
         ui.print_system(
             "/resume <id> continues one; /search <text> finds one by its words."
         )
+        if legacy is not None:
+            ui.print_system(
+                f"An earlier conversation shared by every project is kept in {legacy}. "
+                "/resume legacy copies it into this project."
+            )
     elif word == "/sync":
+        if isinstance(_STORE, sessions.FileStore):
+            ui.print_system(
+                "Mirroring needs the Postgres store: pip install 'wrencode[history]'."
+            )
+            return
         if _STORE.mirror is None:
             ui.print_system(
                 "No mirror configured. Set WRENCODE_MIRROR_URL to a second Postgres to "
@@ -2651,6 +2961,23 @@ def _history_command(cmd: str, messages: list[dict[str, Any]]) -> None:
             )
         else:
             ui.print_system(f"Mirrored {queued} sessions to {_STORE.mirror.label}")
+    elif word == "/resume" and arg == "legacy":
+        from . import storage
+
+        if legacy is None:
+            ui.print_system("There is no earlier shared conversation to bring in.")
+            return
+        # A copy, as a session of its own: the file stays where it was, and
+        # nothing of it reaches a project that did not ask for it.
+        earlier = storage.load_messages(legacy)
+        backends.repair_history(earlier)
+        save_history(messages)
+        _switch(messages, lambda: _stage_view(_STORE, ws, fresh=True, messages=earlier))
+        save_history(messages)
+        chats = sum(1 for m in messages if m.get("role") == "user")
+        ui.print_system(
+            f"Copied the earlier conversation into session #{_SESSION_ID} ({chats} chats)"
+        )
     elif word == "/resume":
         rows = _STORE.sessions(ws, limit=1000)
         if not arg and sys.stdin.isatty():  # like Claude Code's /resume: pick one
@@ -2672,8 +2999,9 @@ def _history_command(cmd: str, messages: list[dict[str, Any]]) -> None:
             ui.print_system(f"No session #{arg} for this workspace.")
             return
         save_history(messages)
-        _SESSION_ID = int(arg)
-        messages[:] = load_history()
+        # Read on the side first: if this fails, the open conversation is
+        # still saved under its own number, never over the one it tried.
+        _switch(messages, lambda: _stage_view(_STORE, ws, int(arg)))
         chats = sum(1 for m in messages if m.get("role") == "user")
         ui.print_system(f"Resumed session #{_SESSION_ID} ({chats} chats)")
     else:
@@ -2756,7 +3084,7 @@ def print_help() -> None:
     print("synthesize diff|log ...  diff = divergences only; log = decision timeline")
     print("synthesize --out FILE    write the result to FILE; --all skips the picker\n")
     print(
-        "Slash commands: /backend /connection /model /c /compact /sessions /resume /search /sync /q"
+        "Slash commands: /backend /connection /model /new /c /compact /sessions /resume /search /sync /q"
     )
     print(
         "Environment overrides: BACKEND, MODEL, and the backend's API key "
@@ -2770,7 +3098,7 @@ def print_help() -> None:
 
 def main() -> None:
     """Entry point — initialize the agent and run the interactive loop."""
-    global _MLX_STATE
+    global _MLX_STATE, _MODEL_SWITCHED, _STORE, _SESSION_ID, _WORKSPACE
     args = sys.argv[1:]
     try:
         args = manager.process(args)
@@ -2914,23 +3242,21 @@ def main() -> None:
     _MLX_STATE = mlx_state  # expose to the task() subagent tool
     _setup_memory()
     system_prompt = build_system_prompt()
-    global _STORE, _SESSION_ID
-    _STORE = history.open_store()
-    if _STORE is not None:
-        ws = _history_workspace()
-        _SESSION_ID = _STORE.latest_session(ws) or _STORE.new_session(
-            ws, backends.BACKEND, backends.MODEL
-        )
-    messages = load_history()
+    messages = _start_history()
     _setup_permissions(interactive=sys.stdin.isatty())
     _setup_mcp(interactive=sys.stdin.isatty())
     print(_status_line(messages))
     for path in find_agents_files():
         print(f"{DIM}Loaded {_display_path(pathlib.Path(path))}{RESET}")
-    if _STORE is None and history.UNAVAILABLE_REASON:
+    if history.UNAVAILABLE_REASON and (_STORE is None or _in_files()):
         print(
             f"{YELLOW}Postgres history unavailable ({ui.visible(history.UNAVAILABLE_REASON)}); "
-            f"using history.json{RESET}"
+            f"using {'session files' if _in_files() else history_file_path().name}{RESET}"
+        )
+    if (legacy := _legacy_history()) is not None and not messages:
+        print(
+            f"{DIM}An earlier conversation shared by every project is kept in "
+            f"{_display_path(legacy)}. /resume legacy copies it into this project.{RESET}"
         )
     print(f"{DIM}type / for commands · esc cancels a turn · /q quits{RESET}")
 
@@ -2943,8 +3269,19 @@ def main() -> None:
         )
         return backends.send_estimate(len(text), context)
 
+    _MODEL_SWITCHED = False
     while True:
         try:
+            if _MODEL_SWITCHED:  # by /connection, even one interrupted at its end
+                mlx_state = _MLX_STATE
+                try:
+                    system_prompt = build_system_prompt()
+                except Exception:
+                    _MODEL_SWITCHED = False  # reported below; do not spin on it
+                    raise
+                # Only now: an interrupt before this point is tried again
+                # before any input is taken on the new connection.
+                _MODEL_SWITCHED = False
             user_input = ui.read_user_input(typing_hint)
             if not user_input:
                 continue
@@ -2992,6 +3329,7 @@ def main() -> None:
     close_agent_sdk_session()
     if _STORE is not None:
         _STORE.close()
+    _STORE = _SESSION_ID = _WORKSPACE = None
 
 
 if __name__ == "__main__":

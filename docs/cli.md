@@ -564,8 +564,8 @@ degrades to a structured summary.
 |`/help`       |Show available commands                       |
 |`/model`      |Switch model, or `/model <id>` to set it directly|
 |`/backend`, `/configure`|Switch backend, model and API key   |
-|`/clear` or `/c`|Clear the conversation (a new session with Postgres history)|
-|`/sessions`   |List this project's conversations (Postgres history)|
+|`/new`, `/clear` or `/c`|Start a new conversation; the current one is kept|
+|`/sessions`   |List this project's conversations|
 |`/resume [id]`|Continue an earlier session: a picker, or by id|
 |`/search <text>`|Find past sessions by their words, then `/resume` one|
 |`/sync`       |Copy this project's history to the mirror now (Postgres history)|
@@ -626,13 +626,48 @@ What a session looks like, and the keys that drive it.
   own colors instead, and a [Zed](https://zed.dev) theme file
   (`~/.config/zed/themes/mine.json#Mine Light`) replaces the palette with its
   own.
+## History
+
+Conversations are kept per project. Starting wrencode in a folder continues
+that folder's latest conversation and never another folder's. A named
+connection, and each ChatGPT registration, has its own conversations within
+the project as well.
+
+`/new` starts a conversation and keeps the previous one; a conversation is
+written with its first message, so starting wrencode and leaving saves nothing. `/sessions` lists
+this project's conversations, `/resume <id>` continues one, and
+`/search <text>` finds the ones that contain every word given. None of this
+needs an extra: each conversation is one file under
+`~/.wrencode/sessions/<project>/`, where `<project>` is a hash of the folder
+and connection and `workspace.json` beside the files names it. Session numbers
+count per project.
+
+Two wrencode sessions can be open in one project. If both would write the same
+conversation, the second to save says so and continues as a new session, so
+neither one's messages are replaced.
+
+Earlier versions kept one conversation for every project in
+`~/.wrencode/history.json` (and one per named connection under
+`~/.wrencode/history/`). Those files are left where they are and are no longer
+loaded on their own, because doing so would carry one project's conversation
+into another. When one exists, wrencode says so at startup and in `/sessions`,
+and `/resume legacy` copies it into a new session of the current project.
+
+`WRENCODE_HISTORY_FILE=path` keeps the earlier behaviour for a run: one
+conversation in that file, whatever the folder, with no sessions or search.
+
+### Postgres history
+
+With `pip install 'wrencode[history]'` conversations go to Postgres instead,
+which adds full-text search and mirroring. The commands are the same.
+
 - **Embedded PGlite** (the default): Postgres compiled to WebAssembly, run by Node.js
   with a persistent data directory under `~/.wrencode/pglite`. The first launch runs
   `npm install` there for the pinned `@electric-sql/pglite` packages; after that it
   starts in about a second, serves a Unix socket in an owner-only directory, and
   stops when wrencode exits. It is a single-user database: one wrencode at a time
-  holds it, and a second one started meanwhile says so and uses `history.json`
-  for that run.
+  holds it, and a second one started meanwhile says so and uses the session
+  files for that run.
 - **A Postgres server**: set `WRENCODE_DATABASE_URL=postgres://user:pass@host/db`
   and the same schema is created there.
 

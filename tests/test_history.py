@@ -388,7 +388,7 @@ class TestHistoryWiring(unittest.TestCase):
     def test_without_the_store_the_commands_explain(self):
         with mock.patch.object(app, "_STORE", None):
             app.handle_slash_command("/sessions", [], None)
-        self.assertIn("history.json", sys.stdout.getvalue())
+        self.assertIn("WRENCODE_HISTORY_FILE", sys.stdout.getvalue())
 
     def test_a_failed_save_is_reported_not_raised(self):
         self.store.save.side_effect = RuntimeError("db gone")

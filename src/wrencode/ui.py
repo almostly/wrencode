@@ -631,7 +631,7 @@ SLASH_COMMANDS: dict[str, str] = {
     "/connection": "list or switch named connections",
     "/configure": "same as /backend",
     "/compact": "summarize history to free context",
-    "/clear": "clear the conversation (starts a new session)",
+    "/new": "start a new conversation; the current one is kept",
     "/sessions": "list this project's conversations",
     "/resume": "continue an earlier session: pick one, or /resume <id>",
     "/search": "find a past session by its words: /search <text>",
@@ -644,7 +644,12 @@ SLASH_COMMANDS: dict[str, str] = {
     "/quit": "save history and exit",
 }
 # Short aliases: accepted and highlighted, but kept out of the menu.
-SLASH_ALIASES: dict[str, str] = {"/c": "/clear", "/q": "/quit", "/exit": "/quit"}
+SLASH_ALIASES: dict[str, str] = {
+    "/clear": "/new",
+    "/c": "/new",
+    "/q": "/quit",
+    "/exit": "/quit",
+}
 MAX_SLASH_MENU = 15
 
 
