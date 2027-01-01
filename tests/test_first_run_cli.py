@@ -239,6 +239,7 @@ class TestFirstRunCli(unittest.TestCase):
         def open_url(request, timeout=0):
             """Answer an account page; anything else would be a paid or real call."""
             asked.append((request.get_method(), request.full_url))
+            self.sent = dict(request.header_items())
             answer = pages[request.full_url]
             if isinstance(answer, Exception):
                 raise answer
@@ -259,62 +260,109 @@ class TestFirstRunCli(unittest.TestCase):
         backends.BACKEND = ""
         self.assertEqual(err, "")
         self.assertNotIn("sk-fake", out)
+        self.assertNotIn("Credit", out)  # it is a balance, not what can be spent
         self.assertIn("Credential probe  ok", out)
         return code, out, asked
 
-    def test_doctor_reports_credit_where_the_provider_tells_it_for_free(self) -> None:
-        """An accepted key on an account with nothing to spend is not called ok."""
-        key = "https://openrouter.ai/api/v1/key"
+    def test_doctor_reports_the_account_balance_as_information(self) -> None:
+        """What the provider's page says, in plain words, and never a verdict."""
         credits = "https://openrouter.ai/api/v1/credits"
         forbidden = urllib.error.HTTPError(credits, 403, "Forbidden", {}, None)
-
-        def account(bought, used, limit=None, **grants):
-            """Build OpenRouter's two account pages."""
-            return {
-                key: {"data": {"limit_remaining": limit, "is_free_tier": False}},
-                credits: {
-                    "data": {"total_credits": bought, "total_usage": used, **grants}
-                },
-            }
-
-        for pages, model, code, line in (
-            (account(10, 2.5), "a/b", 0, "Credit  $7.50 left"),
-            (account(10, 2.5, limit=1), "a/b", 0, "Credit  $1.00 left"),
-            (account(10, 10), "a/b", 1, "Credit  none left: only free models"),
-            (account(0, 0), "a/b:free", 0, "Credit  none left: only free models"),
-            (account(0, 0, grant_credits=5, grant_usage=1), "a/b", 0, "Credit  $4.00"),
-            (account(10, 2, limit=0), "a/b", 1, "Credit  none left: this key's own"),
+        unreadable = (
+            "Account balance  not checked (the provider's answer could not be read)"
+        )
+        for data, line in (
+            ({"total_credits": 10, "total_usage": 2.5}, "Account balance  $7.50\n"),
             (
-                {**account(1, 0), credits: forbidden},
-                "a/b",
-                0,
-                "Credit  not checked (this key may not",
+                {"total_credits": "10", "total_usage": "9.998"},
+                "Account balance  <$0.01\n",
             ),
-            ({key: OSError("timed out")}, "a/b", 0, "Credit  not checked (timed out)"),
+            (
+                {"total_credits": 10, "total_usage": 10},
+                "Account balance  none left, paid models will fail\n",
+            ),
+            (
+                {"total_credits": 1, "total_usage": 3},
+                "Account balance  in debt by $2.00; requests may fail\n",
+            ),
+            (
+                {
+                    "total_credits": 0,
+                    "total_usage": 0,
+                    "grant_credits": 5,
+                    "grant_usage": 1,
+                },
+                "none left, paid models will fail; grants $4.00 (may be limited to some models)",
+            ),
+            # A grant given without its usage is left out, not counted in full.
+            (
+                {"total_credits": 2, "total_usage": 1, "grant_credits": 5},
+                "Account balance  $1.00\n",
+            ),
+            ({}, unreadable),
+            ({"total_credits": 10}, unreadable),
+            ({"total_credits": 10, "total_usage": None}, unreadable),
+            ({"total_credits": True, "total_usage": 0}, unreadable),
+            ({"total_credits": "NaN", "total_usage": 0}, unreadable),
+            ({"total_credits": "infinity", "total_usage": 0}, unreadable),
+            ({"total_credits": "<b>9</b>", "total_usage": 0}, unreadable),
+            ({"total_credits": [10], "total_usage": 0}, unreadable),
         ):
-            with self.subTest(line=line, model=model):
-                got, out, asked = self.doctor_credit("openrouter", model, pages)
-                self.assertIn(line, out)
-                self.assertEqual(got, code)
-                self.assertTrue(all(method == "GET" for method, _ in asked))
-        balance = "https://nano-gpt.com/api/check-balance"
-        for answer, code, line in (
-            ({"usd_balance": "12.5", "nano_balance": "0"}, 0, "Credit  $12.50 left"),
-            ({"usd_balance": "0", "nano_balance": "0.00"}, 1, "Credit  none left"),
+            for model in ("a/b", "a/b:free", "openrouter/free"):
+                with self.subTest(data=data, model=model):
+                    code, out, asked = self.doctor_credit(
+                        "openrouter", model, {credits: {"data": data}}
+                    )
+                    self.assertIn(line, out)
+                    self.assertEqual(code, 0)  # never decided by the balance
+                    self.assertEqual(asked, [("GET", credits)])
+                    self.assertNotIn("<b>", out)  # nothing the provider sent is echoed
+                    self.assertNotIn("nan", out.lower())
+        for pages, line in (
+            (
+                {credits: forbidden},
+                "Account balance  not checked (this key may not read it)",
+            ),
+            (
+                {credits: OSError("secret detail")},
+                "not checked (the provider could not be asked)",
+            ),
+            (
+                {credits: ["not", "an", "object"]},
+                "not checked (the provider could not be asked)",
+            ),
         ):
             with self.subTest(line=line):
-                got, out, asked = self.doctor_credit("nanogpt", "m", {balance: answer})
+                code, out, _ = self.doctor_credit("openrouter", "a/b", pages)
                 self.assertIn(line, out)
-                self.assertEqual((got, asked), (code, [("POST", balance)]))
+                self.assertEqual(code, 0)
+                self.assertNotIn("secret detail", out)
+        balance = "https://api.nano-gpt.com/api/check-balance"  # the documented host
+        for answer, line in (
+            ({"usd_balance": "12.5", "nano_balance": "0"}, "Balance  $12.50\n"),
+            ({"usd_balance": "0"}, "Balance  none left, paid models will fail\n"),
+            ({}, unreadable),
+            ({"usd_balance": "infinity"}, unreadable),
+            ({"usd_balance": False}, unreadable),
+        ):
+            with self.subTest(answer=answer):
+                code, out, asked = self.doctor_credit(
+                    "nanogpt", "m:free", {balance: answer}
+                )
+                self.assertIn(line, out)
+                self.assertEqual((code, asked), (0, [("POST", balance)]))
+        self.assertEqual(self.sent["X-api-key"], "sk-fake")  # the documented header
+        self.assertNotIn("Authorization", self.sent)
 
-    def test_doctor_says_when_credit_was_not_checked(self) -> None:
+    def test_doctor_says_when_the_balance_was_not_checked(self) -> None:
         """Providers with no free balance page get a plain statement, and no request."""
         for backend in ("anthropic", "openai"):
             with self.subTest(backend=backend):
                 code, out, asked = self.doctor_credit(backend, "m", {})
                 self.assertEqual((code, asked), (0, []))
                 self.assertIn(
-                    "Credit  not checked (the provider offers no free way to check it)",
+                    "Account balance  not checked "
+                    "(the provider offers no free way to check it)",
                     out,
                 )
 

@@ -285,16 +285,11 @@ def inspect_command(args: list[str]) -> int:
     if backends.BACKEND_SPECS[backend]["kind"] in (*backends.KEYED_KINDS, "aws"):
         state, _ = configure.verify_api_key()
         print(f"Credential probe  {state}")
-        if state != "ok":
-            return 1
-        # An accepted key can still belong to an account with nothing to spend.
-        credit, detail = configure.check_credit()
-        if credit == "unchecked":
-            print(f"Credit  not checked ({detail})")
-        else:
-            print(f"Credit  {'none left: ' if credit == 'none' else ''}{detail}")
-        free = backends.MODEL.endswith(":free")  # OpenRouter's no-cost models
-        return int(not accessible or (credit == "none" and not free))
+        if state == "ok":
+            # An accepted key says nothing about money. This is information
+            # only: the exit status does not depend on it.
+            print(configure.account_balance())
+        return int(not accessible or state != "ok")
     print("Provider connectivity untested")
     return int(not accessible)
 
