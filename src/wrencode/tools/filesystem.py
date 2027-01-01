@@ -54,10 +54,11 @@ def read(args: dict[str, Any]) -> str:
     size = path.stat().st_size
     if size > app.MAX_READ_BYTES:
         return f"error: file too large ({size} bytes, max {app.MAX_READ_BYTES})"
-    # Lines end at a newline and nowhere else, as grep and the edit hints
-    # count them: a form feed or a lone carriage return does not start a line.
-    with open(path, encoding="utf-8", errors="replace", newline="") as f:
-        pieces = f.read().replace("\r\n", "\n").split("\n")
+    # The text is read as the edit tool reads it, so what is shown can be
+    # quoted back to it: CRLF and a lone carriage return become a newline.
+    # Lines then end at a newline and nowhere else: a form feed does not
+    # start one, which keeps the numbers the same as grep's and the edit hints'.
+    pieces = path.read_text(encoding="utf-8", errors="replace").split("\n")
     lines = [piece + "\n" for piece in pieces[:-1]] + (
         [pieces[-1]] if pieces[-1] else []
     )

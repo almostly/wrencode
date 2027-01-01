@@ -87,8 +87,8 @@ class TestReadLineNumbers(unittest.TestCase):
             self.assertIn("continue with offset=3,", self.read())
             self.assertIn("continue with offset=5,", self.read(offset=3, limit=50))
 
-    def test_lines_are_counted_as_grep_counts_them(self):
-        odd = "one\ftwo\nthree\x1cfour\u2028five\x85six\nseven\rstill seven\r\neight"
+    def test_lines_are_counted_as_grep_and_edit_count_them(self):
+        odd = "one\ftwo\nthree\x1cfour\u2028five\x85six\nseven\r\neight"
         self.file.write_bytes(odd.encode())
         shown = self.read()
         self.assertEqual(
@@ -96,11 +96,18 @@ class TestReadLineNumbers(unittest.TestCase):
             ["   1| ", "   2| ", "   3| ", "   4| "],
         )
         self.assertTrue(shown.endswith("   4| eight"))  # no final newline: still a line
-        self.assertIn("   3| seven\rstill seven\n", shown)  # CRLF ends a line, once
-        for word, number in (("two", 1), ("six", 2), ("still", 3), ("eight", 4)):
+        self.assertIn("   3| seven\n", shown)  # CRLF ends a line, once
+        for word, number in (("two", 1), ("six", 2), ("seven", 3), ("eight", 4)):
             found = app.TOOLS["grep"][2]({"pat": word, "path": str(self.file)})
-            self.assertTrue(found.startswith(f"f.txt:{number}:"), (word, found))
+            # With or without the file's name in front, by the tool that is installed.
+            self.assertRegex(found, rf"^(f\.txt:)?{number}:", word)
             self.assertIn(word, self.read(offset=number, limit=1))
+        # What read shows is what the edit tool reads, lone carriage returns too.
+        self.file.write_bytes(b"prefix\rsuffix\ntarget text")
+        self.assertEqual(self.read(), "   1| prefix\n   2| suffix\n   3| target text")
+        self.assertEqual(
+            self.read().count("\n") + 1, len(self.file.read_text().split("\n"))
+        )
         self.file.write_bytes(b"")
         self.assertEqual(self.read(), "")
         self.file.write_bytes(b"\n\n")
