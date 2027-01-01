@@ -5,17 +5,20 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import threading
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from .. import backends, configure, permissions
 from ..auth import chatgpt, manager
 from ..completion import CompletionGate
+from ..profiles import load_profile
 from ..runtime.events import RunEvent
 
 
@@ -113,6 +116,48 @@ def _catalog_next_steps(backend: str, discovery: configure.ModelDiscovery) -> li
     return lines
 
 
+def _backend_next_step() -> str:
+    """Give one setup instruction usable in a terminal or an automated run."""
+    return (
+        "Next step: run `wrencode` in a terminal to choose a backend, "
+        "or set BACKEND and its matching API key."
+    )
+
+
+def _local_doctor(workspace: Path, *, backend_missing: bool = False) -> bool:
+    """Report workspace, permission and Git checks without contacting a provider."""
+    accessible = workspace.is_dir() and os.access(workspace, os.R_OK | os.X_OK)
+    print(f"Workspace  {workspace}  {'accessible' if accessible else 'unavailable'}")
+    if not accessible and not backend_missing:
+        print("Next step: set WRENCODE_WORKSPACE to an accessible directory.")
+    rules = permissions.Permissions(backends.CONFIG_DIR / "permissions.json", workspace)
+    active = rules.rules()
+    if backend_missing and not rules.project_trusted():
+        active = [
+            rule
+            for rule in active
+            if rule.source != "project" or rule.effect != "allow"
+        ]
+    print(f"Active permission rules  {len(active)}")
+    if rules.project_allow_rules() and not rules.project_trusted():
+        print("Untrusted project allow rules are ignored")
+    try:
+        git = (
+            subprocess.run(
+                ["git", "rev-parse", "--is-inside-work-tree"],
+                check=False,
+                cwd=workspace,
+                capture_output=True,
+                timeout=3,
+            ).stdout.strip()
+            == b"true"
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        git = False
+    print(f"Git work tree  {git}")
+    return accessible
+
+
 def inspect_command(args: list[str]) -> int:
     """Inspect effective settings without launching model inference, MCP or a chooser."""
     from .. import app
@@ -121,18 +166,41 @@ def inspect_command(args: list[str]) -> int:
     if command == "config" and args[1:2] != ["show"]:
         print("Usage: wrencode config show", file=sys.stderr)
         return 2
-    configure.resolve_configuration(interactive=False)
+    configured = bool(
+        backends.BACKEND
+        or manager.PENDING
+        or os.environ.get("BACKEND")
+        or backends.load_config().get("backend") in backends.BACKEND_SPECS
+    )
+    if configured:
+        configure.resolve_configuration(interactive=False)
+    else:
+        backends.PROFILE = load_profile(os.environ.get("WRENCODE_PROFILE", ""))
     workspace = app.workspace_root()
-    backend = backends.BACKEND
+    backend = backends.BACKEND if configured else ""
+    if not configured and command in {"doctor", "models"}:
+        if command == "models":
+            print("No backend configured.", file=sys.stderr)
+            print(_backend_next_step(), file=sys.stderr)
+            return 1
+        print(f"Wrencode  {app.WRENCODE_VERSION}   Python  {sys.version.split()[0]}")
+        _local_doctor(workspace, backend_missing=True)
+        for executable in ("ollama", "claude"):
+            print(f"{executable} on PATH  {shutil.which(executable) or 'not found'}")
+        print("No backend configured.")
+        print(_backend_next_step())
+        return 1
     settings = {
-        "backend": backend,
-        "connection": manager.ACTIVE or None,
+        "backend": backend or None,
+        "connection": (manager.ACTIVE or None) if configured else None,
         "ollama_host": backends.ollama_host()
         if backend == "ollama" and backends.OLLAMA_OVERRIDE
         else None,
-        "model": backends.MODEL,
-        "context_tokens": backends.CONTEXT_TOKENS,
-        "native_tools": backend in backends.NATIVE_TOOL_BACKENDS,
+        "model": backends.MODEL if configured else None,
+        "context_tokens": backends.CONTEXT_TOKENS if configured else None,
+        "native_tools": backend in backends.NATIVE_TOOL_BACKENDS
+        if configured
+        else None,
         "workspace": str(workspace),
         "tools": [name for name, _, _ in app.tool_specs()],
         "profile": os.environ.get("WRENCODE_PROFILE"),
@@ -142,6 +210,8 @@ def inspect_command(args: list[str]) -> int:
         print(json.dumps(settings, indent=2))
         return 0
     if command == "tools":
+        if not configured:
+            print("Backend  not configured")
         for name, description, _ in app.tool_specs():
             print(f"{name:18} {description.splitlines()[0]}")
         return 0
@@ -167,28 +237,7 @@ def inspect_command(args: list[str]) -> int:
     print(
         f"Context  {backends.CONTEXT_TOKENS}   Native tool protocol  {settings['native_tools']}"
     )
-    accessible = workspace.is_dir() and os.access(workspace, os.R_OK | os.X_OK)
-    print(f"Workspace  {workspace}  {'accessible' if accessible else 'unavailable'}")
-    if not accessible:
-        print("Next step: set WRENCODE_WORKSPACE to an accessible directory.")
-    rules = permissions.Permissions(backends.CONFIG_DIR / "permissions.json", workspace)
-    print(f"Active permission rules  {len(rules.rules())}")
-    if rules.project_allow_rules() and not rules.project_trusted():
-        print("Untrusted project allow rules are ignored")
-    try:
-        git = (
-            subprocess.run(
-                ["git", "rev-parse", "--is-inside-work-tree"],
-                check=False,
-                cwd=workspace,
-                capture_output=True,
-                timeout=3,
-            ).stdout.strip()
-            == b"true"
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        git = False
-    print(f"Git work tree  {git}")
+    accessible = _local_doctor(workspace)
     if backend == "chatgpt":
         models = configure.list_models_for_backend(backend)
         print(

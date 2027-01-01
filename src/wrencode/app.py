@@ -2256,6 +2256,196 @@ def handle_slash_command(
     return None, configure._MLX_UNCHANGED
 
 
+# Names, owning commands, and value consumption. Uninstall historically ignores
+# its tail; native Claude accepts only doctor, help, version or no arguments.
+_CLI_OPTIONS = (
+    (("-c", "--connection"), ("run",), "connection"),
+    (("-p", "--print"), ("run",), "value"),
+    (("--output-format",), ("run",), "value"),
+    (("--max-turns",), ("run",), "value"),
+    (("--require-tool",), ("run",), "value"),
+    (("--max-cost",), ("run",), "value"),
+    (("--profile",), ("run",), "value"),
+    (("--temperature",), ("run",), "value"),
+    (("--max-output-tokens",), ("run",), "value"),
+    (("--trace",), ("run",), "value"),
+    (("--json-schema",), ("run",), "value"),
+    (("--verify",), ("run",), "value"),
+    (("--yes", "--auto-approve"), ("run",), "flag"),
+    (("--configure",), ("run",), "flag"),  # named in earlier docs; setup opens anyway
+    (("--uninstall",), ("run",), "flag"),
+    (("--version", "-V"), ("run",), "flag"),
+    (("--help", "-h"), ("*",), "flag"),
+    (("--account",), ("login", "logout", "auth", "connect"), "parsed"),
+    (("--file-store",), ("login",), "flag"),
+    (("--backend", "--host", "--model"), ("connect",), "parsed"),
+    (("--out", "-o"), ("synthesize",), "raw"),
+    (("--all",), ("synthesize",), "flag"),
+)
+_CLI_COMMANDS = (
+    "login",
+    "logout",
+    "auth",
+    "connect",
+    "connections",
+    "disconnect",
+    "doctor",
+    "config",
+    "models",
+    "tools",
+    "synthesize",
+    "uninstall",
+)
+
+
+def _argument_error(argument: str, choices: tuple[str, ...]) -> None:
+    """Reject one unknown argument with a close spelling and a help pointer."""
+    import difflib
+
+    matches = difflib.get_close_matches(
+        argument.partition("=")[0], choices, n=1, cutoff=0.75
+    )
+    suggestion = f" Did you mean {matches[0]}?" if matches else ""
+    if not matches and choices == _CLI_COMMANDS:
+        suggestion = ' To run a prompt: wrencode -p "...".'
+    print(
+        f"Unknown argument {ui.visible(argument)!r}.{suggestion} "
+        "See `wrencode --help`.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+
+def _dash_value_error(option: str, value: str) -> None:
+    """Explain how to pass a value that starts with a dash."""
+    long = next(names[-1] for names, _, _ in _CLI_OPTIONS if option in names)
+    print(
+        f"{option} needs a value, and {ui.visible(value)!r} starts with a dash. "
+        f"Write {long}=VALUE for a value like that. See `wrencode --help`.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+
+def _cli_option_modes(command: str) -> dict[str, str]:
+    """Derive a command's accepted spellings and value rules from one table."""
+    return {
+        name: mode
+        for names, owners, mode in _CLI_OPTIONS
+        if "*" in owners
+        or command in owners
+        or (
+            command in {"doctor", "config", "models", "tools", "synthesize"}
+            and "run" in owners
+        )
+        for name in names
+    }
+
+
+def _cli_input_path(argument: str) -> bool:
+    """Recognize existing synthesis paths even when their names start with a dash."""
+    try:
+        return pathlib.Path(argument).exists()
+    except (OSError, ValueError):
+        return False
+
+
+def _validate_cli_args(args: list[str]) -> None:
+    """Check Wrencode arguments without resolving backends or running commands."""
+    command = args[0] if args and args[0] in _CLI_COMMANDS else "run"
+    if command == "uninstall":
+        return  # Historically ignored; do not reinterpret an uninstall tail.
+    options = _cli_option_modes(command)
+    unknown: list[tuple[str, tuple[str, ...]]] = []
+    positional: list[str] = []
+    positional_only = False
+    i = int(command != "run")
+    while i < len(args):
+        argument = args[i]
+        if positional_only:
+            positional.append(argument)
+            i += 1
+            continue
+        if argument == "--" and command in {
+            "login",
+            "logout",
+            "auth",
+            "connect",
+            "connections",
+            "disconnect",
+        }:
+            positional_only = True
+            i += 1
+            continue
+        flag, equals, _ = argument.partition("=")
+        mode = options.get(flag if flag.startswith("--") else argument)
+        if mode is not None and (not equals or mode != "flag"):
+            if flag == "--uninstall":
+                if unknown:
+                    _argument_error(*unknown[0])
+                return
+            if mode != "flag" and not equals and i + 1 < len(args):
+                following = args[i + 1]
+                if (
+                    mode in {"raw", "connection"}
+                    or not following.startswith("-")
+                    or following == "-"
+                    or (
+                        mode == "parsed" and re.fullmatch(r"-\d+|-?\d*\.\d+", following)
+                    )
+                ):
+                    i += 1
+                elif mode == "value" and following not in options:
+                    name, _, value = following.partition("=")
+                    if not (value and name in options):
+                        _dash_value_error(argument, following)
+            i += 1
+            continue
+        if argument.startswith("-"):
+            if command == "synthesize" and _cli_input_path(argument):
+                positional.append(argument)
+            else:
+                unknown.append((argument, tuple(options)))
+        elif command == "run":
+            # A leading profile/connection is removed before inspection dispatch.
+            if not positional and argument in _CLI_COMMANDS:
+                command = argument
+                if command == "uninstall":
+                    if unknown:
+                        _argument_error(*unknown[0])
+                    return
+                options = _cli_option_modes(command)
+            else:
+                unknown.append((argument, _CLI_COMMANDS))
+            positional.append(argument)
+        else:
+            positional.append(argument)
+        i += 1
+
+    if command == "config":
+        words = positional[1:] if positional[:1] == ["config"] else positional
+        for index, word in enumerate(words):
+            if index or word != "show":
+                unknown.append((word, ("show",)))
+    elif command in {"doctor", "models", "tools", "connections"}:
+        for word in positional:
+            if word != command:
+                unknown.append((word, ()))
+    elif command in {"login", "logout", "auth"}:
+        choices = ("status", "reset") if command == "auth" else manager.SHORTCUTS
+        if positional and positional[0] not in choices:
+            unknown.append((positional[0], choices))
+        limit = 2 if command == "auth" else 1
+        if command == "auth" and len(positional) > 1 and positional[1] != "chatgpt":
+            unknown.append((positional[1], ("chatgpt",)))
+        unknown.extend((word, ()) for word in positional[limit:])
+    elif command in {"connect", "disconnect"}:
+        unknown.extend((word, ()) for word in positional[1:])
+
+    if unknown:
+        _argument_error(*unknown[0])
+
+
 def _arg_value(args: list[str], *names: str) -> str | None:
     """Return the value after the first of names in args (or --name=value), if any."""
     for i, a in enumerate(args):
@@ -3064,7 +3254,7 @@ def print_help() -> None:
     print(
         "--verify CMD         with -p: CMD must pass when the agent finishes, else it retries"
     )
-    print("--yes         auto-approve all writes/commands (WRENCODE_AUTO_APPROVE)")
+    print("--yes, --auto-approve  auto-approve writes/commands (WRENCODE_AUTO_APPROVE)")
     print("--uninstall   remove saved config and show how to delete wrencode")
     print("--version, -V print version and exit")
     print("--help, -h    show this help\n")
@@ -3081,8 +3271,12 @@ def print_help() -> None:
     print("doctor | config show | models | tools    inspect the current configuration")
     print("synthesize [files|dir]   fuse chat transcripts into one synthesis")
     print("synthesize               (no args) pick from this project's chat history")
-    print("synthesize diff|log ...  diff = divergences only; log = decision timeline")
-    print("synthesize --out FILE    write the result to FILE; --all skips the picker\n")
+    print(
+        "synthesize merge|diff|log ...  diff = divergences only; log = decision timeline"
+    )
+    print("synthesize --out FILE    write the result to FILE; --all skips the picker")
+    print("                     (-o FILE is an alias for --out FILE)")
+    print("uninstall               alias for --uninstall\n")
     print(
         "Slash commands: /backend /connection /model /new /c /compact /sessions /resume /search /sync /q"
     )
@@ -3100,6 +3294,7 @@ def main() -> None:
     """Entry point — initialize the agent and run the interactive loop."""
     global _MLX_STATE, _MODEL_SWITCHED, _STORE, _SESSION_ID, _WORKSPACE
     args = sys.argv[1:]
+    _validate_cli_args(args)
     try:
         args = manager.process(args)
     except (ValueError, OSError) as exc:
