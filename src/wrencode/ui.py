@@ -1753,7 +1753,9 @@ def _clip(text: str, width: int) -> str:
     return "".join(out)
 
 
-def _pick_with_arrows(title: str, labels: list[str], initial: int) -> int | None:
+def _pick_with_arrows(
+    title: str, labels: list[str], initial: int, escape: str = "cancels"
+) -> int | None:
     """Let the user choose with arrows, Enter or digits, or cancel with Escape or q.
 
     The arrow-key menu behind pick_from_list: ↑↓ move, Enter picks, Esc or q cancels, a
@@ -1772,7 +1774,7 @@ def _pick_with_arrows(title: str, labels: list[str], initial: int) -> int | None
     )  # a wrapped row would break the redraw
     rows = [_clip(label, width) for label in labels]
     if title:
-        print(f"{BOLD}{title}{RESET}  {DIM}↑↓ Enter · Esc cancels{RESET}")
+        print(f"{BOLD}{title}{RESET}  {DIM}↑↓ Enter · Esc {escape}{RESET}")
 
     def draw(first: bool) -> None:
         """Redraw the picker rows with the current selection highlighted."""
@@ -1817,6 +1819,7 @@ def pick_from_list(
     *,
     labels: list[str] | None = None,
     initial_index: int = 0,
+    escape: str = "cancels",
 ) -> int | None:
     """Pick an option with arrow keys on a terminal or a numbered prompt otherwise.
 
@@ -1829,7 +1832,7 @@ def pick_from_list(
     labels = labels if labels is not None else options
     initial_index = max(0, min(initial_index, len(options) - 1))
     if sys.stdin.isatty() and sys.stdout.isatty():
-        return _pick_with_arrows(title, labels, initial_index)
+        return _pick_with_arrows(title, labels, initial_index, escape)
     print()
     if title:
         print_system(title)

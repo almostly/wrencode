@@ -582,7 +582,7 @@ class TestIntuitiveUI(unittest.TestCase):
         with self.assertRaises(ValueError):
             ui.truecolor("#12345")
 
-    def test_first_run_asks_when_the_terminal_does_not_say_and_theme_switches(self):
+    def test_nothing_asks_about_colours_at_startup_and_theme_switches(self):
         import types
 
         fake = types.ModuleType("wrencode.fake_colors")
@@ -595,26 +595,20 @@ class TestIntuitiveUI(unittest.TestCase):
         saved: list[dict[str, str]] = []
         tty_out = io.StringIO()
         tty_out.isatty = lambda: True  # type: ignore[method-assign]
+        self.assertFalse(hasattr(app, "_setup_theme"))  # nothing asks at startup
         with (
-            mock.patch.object(ui, "THEME_SOURCE", ""),
-            mock.patch.object(sys.stdin, "isatty", return_value=True),
-            mock.patch.object(ui, "ask_line", return_value="l"),
+            mock.patch.object(ui, "ask_line") as ask,
             mock.patch.object(backends, "load_config", return_value={"backend": "x"}),
             mock.patch.object(backends, "save_config", saved.append),
             mock.patch("sys.stdout", tty_out),
         ):
-            app._setup_theme()
+            app.handle_slash_command("/theme light", [], None)
             self.assertEqual((ui.THEME, ui.THEME_SOURCE), ("light", "saved"))
+        ask.assert_not_called()
         self.assertEqual(saved, [{"backend": "x", "theme": "light"}])
         light_text = ui.baseline_palette("light").text
         self.assertEqual(fake.AGENT_TEXT, light_text)  # rebound where it was imported
         self.assertEqual(ui.AGENT_MARK, f"{ui.PALETTE.accent}●{ui.RESET}")
-        with (  # the terminal said: no question
-            mock.patch.object(ui, "THEME_SOURCE", "terminal"),
-            mock.patch.object(ui, "ask_line") as ask,
-        ):
-            app._setup_theme()
-        ask.assert_not_called()
         with (
             mock.patch.object(backends, "load_config", return_value={"theme": "light"}),
             mock.patch.object(backends, "save_config", saved.append),

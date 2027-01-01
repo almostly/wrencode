@@ -72,12 +72,18 @@ NATIVE_TOOL_BACKENDS: frozenset[str] = (
 _DEFAULT_OPENAI_FORMAT = OPENAI_FORMAT_BACKENDS
 PROFILE = ModelProfile()
 OLLAMA_OVERRIDE = ""
+# A host chosen in setup and kept in the config file. OLLAMA_HOST, when set,
+# comes before it, as every environment setting comes before a saved one.
+OLLAMA_SAVED = ""
 
 
 def ollama_host() -> str:
     """Resolve the selected connection before falling back to the environment."""
     return (
-        OLLAMA_OVERRIDE or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+        OLLAMA_OVERRIDE
+        or os.environ.get("OLLAMA_HOST")
+        or OLLAMA_SAVED
+        or "http://localhost:11434"
     ).rstrip("/")
 
 
@@ -167,6 +173,7 @@ def apply_backend(
     anthropic_workspace_id: str = "",
     *,
     connection: dict[str, Any] | None = None,
+    saved_host: str = "",
 ) -> None:
     """Set the module-level backend globals from a backend name plus overrides.
 
@@ -177,7 +184,7 @@ def apply_backend(
     """
     global BACKEND, MODEL, API_KEY, API_BASE, AWS_REGION, LOCAL_PORT
     global ANTHROPIC_WORKSPACE_ID, PROFILE, CONTEXT_TOKENS
-    global OPENAI_FORMAT_BACKENDS, NATIVE_TOOL_BACKENDS, OLLAMA_OVERRIDE
+    global OPENAI_FORMAT_BACKENDS, NATIVE_TOOL_BACKENDS, OLLAMA_OVERRIDE, OLLAMA_SAVED
     spec = BACKEND_SPECS[backend]
     path = os.environ.get("WRENCODE_PROFILE", "")
     profile = load_profile(path)
@@ -196,6 +203,7 @@ def apply_backend(
     if path:
         profile.validate(backend, selected, backend in native_tools)
     OLLAMA_OVERRIDE = (connection or {}).get("host", "")
+    OLLAMA_SAVED = saved_host if backend == "ollama" else ""
     PROFILE = profile
     OPENAI_FORMAT_BACKENDS = native
     NATIVE_TOOL_BACKENDS = native_tools

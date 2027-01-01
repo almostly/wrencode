@@ -2773,21 +2773,6 @@ def _mcp_command(cmd: str) -> None:
     )
 
 
-def _setup_theme() -> None:
-    """Ask once for a theme when detection fails and save the answer.
-
-    When nothing says whether the terminal is dark or light, ask once on the first run
-    and keep the answer in the config file (/theme changes it).
-    """
-    if ui.THEME_SOURCE or not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return
-    answer = ui.ask_line("Is this terminal dark or light? d/l [d] ").strip().lower()
-    theme = "light" if answer.startswith("l") else "dark"
-    ui.apply_theme(theme)
-    backends.save_config({**backends.load_config(), "theme": theme})
-    ui.print_system(f"Using the {theme} colors; /theme changes that.")
-
-
 def _theme_command(cmd: str) -> None:
     """/theme shows the colors in use; /theme light|dark|auto switches and saves."""
     words = cmd.split()
@@ -3223,7 +3208,6 @@ def main() -> None:
         )
 
     _warn_dotenv_ignored()
-    _setup_theme()
     try:
         configure.resolve_configuration()
     except ValueError as err:

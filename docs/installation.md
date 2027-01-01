@@ -116,13 +116,12 @@ pip install pydantic-monty
 ## Usage
 
 ```bash
-# Standalone binary — prompts for a backend on first run
+# Standalone binary — opens a short setup menu on first run
 wrencode
 
-# Re-pick the backend at any time
-wrencode --configure
+# Re-pick the backend at any time: type /configure at the wrencode prompt
 
-# Or from a source checkout (after pip install -e .) — also prompts on first run
+# Or from a source checkout (after pip install -e .) — the same menu on first run
 python3 -m wrencode
 
 # Anthropic Claude (model list is fetched live from the API during /configure)

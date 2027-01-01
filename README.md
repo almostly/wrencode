@@ -144,7 +144,9 @@ cd wrencode
 python3 -m pip install -e .
 ```
 
-Then run `wrencode --configure`, or set `BACKEND`, `MODEL`, and the matching
+Then run `wrencode` in a terminal: the first run opens a
+[short menu](docs/cli.md#first-run) that says what is ready on your computer,
+such as installed Ollama models. Or set `BACKEND`, `MODEL`, and the matching
 provider key through your environment. Keep keys out of prompts and source
 files. See [installation](docs/installation.md) and
 [provider configuration](docs/cli.md#backends).
