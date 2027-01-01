@@ -12,12 +12,14 @@ import json
 import os
 import pathlib
 import platform
+import re
 import shutil
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from typing import Any
 
 from . import backends, ui
@@ -28,6 +30,78 @@ from .ui import BLUE, DIM, RED, RESET, YELLOW
 
 CUSTOM_MODEL_OPTION = "— type a custom model id —"
 _MLX_UNCHANGED = object()
+
+
+@dataclass
+class ModelDiscovery:
+    """Models reported by a server, separate from suggested picker defaults."""
+
+    models: list[str]
+    reachable: bool
+    error: str = ""
+
+
+def catalog_endpoint(address: str) -> str:
+    """Display only a valid endpoint's scheme, hostname and validated port."""
+    try:
+        parsed = urllib.parse.urlsplit(address)
+        authority = parsed.netloc.rsplit("@", 1)[-1]
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or "%" in authority
+            or any(char.isspace() or not char.isprintable() for char in address)
+        ):
+            return "(invalid endpoint)"
+        # Accessing port validates it, including out-of-range values.
+        port = parsed.port
+        host = parsed.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        authority = f"{host}:{port}" if port is not None else host
+        return urllib.parse.urlunsplit((parsed.scheme, authority, "", "", ""))
+    except ValueError:
+        return "(invalid endpoint)"
+
+
+def catalog_error(error: str) -> str:
+    """Summarize known failures without echoing possibly credential-bearing text."""
+    if status := re.search(r"\bHTTP [1-5]\d{2}\b", error):
+        code = status.group()
+        if code in {"HTTP 401", "HTTP 403"}:
+            return f"server refused the request: rejected the key ({code})"
+        return f"server returned {code}"
+    if error == "malformed model catalog":
+        return error
+    lowered = error.lower()
+    for phrase, summary in (
+        ("connection refused", "connection refused"),
+        ("timed out", "connection timed out"),
+        ("timeout", "connection timed out"),
+        ("name or service not known", "hostname could not be resolved"),
+        ("nodename nor servname", "hostname could not be resolved"),
+        ("name resolution", "hostname could not be resolved"),
+        ("certificate verify failed", "TLS certificate verification failed"),
+        ("invalid ipv6", "invalid endpoint URL"),
+        ("invalid url", "invalid endpoint URL"),
+        ("port could not be cast", "invalid endpoint port"),
+        ("port out of range", "invalid endpoint port"),
+    ):
+        if phrase in lowered:
+            return summary
+    return "catalog request failed" if error else ""
+
+
+def catalog_response_next_step(error: str) -> str:
+    """Give recovery advice for a server response, or leave transport advice open."""
+    summary = catalog_error(error)
+    if summary.startswith("server refused"):
+        return "Next step: check the configured API key."
+    if summary.startswith("server returned"):
+        return "Next step: check the server configuration and HTTP status."
+    if summary == "malformed model catalog":
+        return "Next step: check the server's model catalog response format."
+    return ""
 
 
 # -----------------------------------------------------------------------------------------------
@@ -297,24 +371,49 @@ def fetch_nanogpt_models() -> list[str]:
     )
 
 
-def fetch_ollama_models() -> list[str]:
-    """List models reported by a local Ollama server."""
+def discover_ollama_models() -> ModelDiscovery:
+    """Probe Ollama's catalog without substituting defaults or printing warnings."""
     base = backends.ollama_host()
     try:
         with open_url(f"{base}/api/tags", timeout=5) as resp:
             data = json.load(resp)
-        names = sorted(
-            m.get("name", "") for m in data.get("models", []) if m.get("name")
+        names = backends._catalog_model_ids(data, "models", "name")
+        return ModelDiscovery(names, True)
+    except urllib.error.HTTPError as err:
+        err.close()
+        return ModelDiscovery([], False, f"HTTP {err.code}")
+    except (json.JSONDecodeError, UnicodeError):
+        return ModelDiscovery([], False, "malformed model catalog")
+    except Exception as err:  # discovery must not substitute suggested models
+        return ModelDiscovery([], False, str(err) or "catalog request failed")
+
+
+def fetch_ollama_models() -> list[str]:
+    """Return reported Ollama models or the suggested default for the picker."""
+    discovery = discover_ollama_models()
+    if not discovery.reachable:
+        address = catalog_endpoint(backends.ollama_host())
+        print(
+            f"{YELLOW}Could not fetch Ollama models at "
+            f"{address}: "
+            f"{catalog_error(discovery.error)}{RESET}"
         )
-        return names or [backends.BACKEND_SPECS["ollama"]["model"]]
-    except Exception as err:  # any failure falls back to the default model
-        print(f"{YELLOW}Could not reach Ollama at {base}: {err}{RESET}")
-        return [backends.BACKEND_SPECS["ollama"]["model"]]
+        step = catalog_response_next_step(discovery.error) or (
+            f"Next step: check the Ollama server at {address} and the connection."
+        )
+        print(f"{DIM}{step}{RESET}")
+    return discovery.models or [backends.BACKEND_SPECS["ollama"]["model"]]
+
+
+def discover_openai_compatible_models() -> ModelDiscovery:
+    """Adapt the server catalog probe without changing backend model loading."""
+    models, error = backends._list_openai_compatible_models()
+    return ModelDiscovery(models, not bool(error), error)
 
 
 def fetch_openai_compatible_models() -> list[str]:
     """Return the model ids an openai-compatible server serves, or [] if unavailable."""
-    return backends._list_openai_compatible_models()[0]
+    return discover_openai_compatible_models().models
 
 
 def list_models_for_backend(backend: str) -> list[str]:

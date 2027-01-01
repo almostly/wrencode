@@ -1971,6 +1971,20 @@ def save_config(cfg: dict[str, str]) -> None:
         print(f"{YELLOW}Could not save config to {CONFIG_FILE}: {err}{RESET}")
 
 
+def _catalog_model_ids(data: Any, collection: str, field: str) -> list[str]:
+    """Validate a whole server catalog before returning printable model IDs."""
+    valid = isinstance(data, dict) and isinstance(data.get(collection), list)
+    if not valid:
+        raise ValueError("malformed model catalog")
+    ids = []
+    for entry in data[collection]:
+        model = entry.get(field) if isinstance(entry, dict) else None
+        if not isinstance(model, str) or not model or not model.isprintable():
+            raise ValueError("malformed model catalog")
+        ids.append(model)
+    return sorted(ids)
+
+
 def _list_openai_compatible_models() -> tuple[list[str], str]:
     """Return (model ids, "") from the server's GET /models, or ([], why it failed)."""
     key = os.environ.get("OPENAI_COMPATIBLE_API_KEY", "")
@@ -1982,16 +1996,14 @@ def _list_openai_compatible_models() -> tuple[list[str], str]:
         # Generous timeout: serverless hosts (Modal, etc.) may cold-start here.
         with open_url(req, timeout=30) as resp:
             data = json.load(resp)
-        return sorted(m["id"] for m in data.get("data", []) if m.get("id")), ""
+        return _catalog_model_ids(data, "data", "id"), ""
     except urllib.error.HTTPError as err:
-        if err.code in {401, 403}:
-            return (
-                [],
-                f"the server rejected the key (HTTP {err.code}); check OPENAI_COMPATIBLE_API_KEY",
-            )
+        err.close()
         return [], f"HTTP {err.code}"
+    except (json.JSONDecodeError, UnicodeError):
+        return [], "malformed model catalog"
     except (OSError, ValueError) as err:  # connection, HTTP, or bad JSON
-        return [], f"{err} — is the server running?"
+        return [], str(err) or "catalog request failed"
 
 
 # -----------------------------------------------------------------------------------------------
@@ -2071,14 +2083,23 @@ def load_model() -> tuple[Any, Any] | None:
         ui.print_system(f"Local proxy at {API_BASE}")
         return None
     if BACKEND == "ollama":
+        # Deferred until startup: configure imports backends during initialization.
+        from .configure import (
+            catalog_endpoint,
+            catalog_error,
+            catalog_response_next_step,
+        )
+
         base = ollama_host()
+        address = catalog_endpoint(base)
         # Explicit worker endpoints may expose only the chat API. Never probe
         # an unrelated localhost server or send credentials to a second URL.
         if f"{base}/v1/chat/completions" != API_BASE:
             return None
+        why = ""
         try:
             with open_url(f"{base}/api/tags", timeout=3) as r:
-                installed = {m.get("name", "") for m in json.load(r).get("models", [])}
+                installed = _catalog_model_ids(json.load(r), "models", "name")
             want = MODEL if ":" in MODEL else f"{MODEL}:latest"
             if not (
                 MODEL in installed
@@ -2087,23 +2108,53 @@ def load_model() -> tuple[Any, Any] | None:
             ):
                 have = ", ".join(sorted(installed)) or "none"
                 print(f"{YELLOW}⚠ Model '{MODEL}' isn't pulled into Ollama.{RESET}")
-                print(f"{DIM}  Run: ollama pull {MODEL}   (installed: {have}){RESET}")
-        except (OSError, ValueError):  # connection, HTTP, or bad JSON
+                print(
+                    f"{DIM}Next step: run ollama pull {MODEL} "
+                    f"  (installed: {have}){RESET}"
+                )
+        except urllib.error.HTTPError as err:
+            err.close()
+            why = f"HTTP {err.code}"
+        except (json.JSONDecodeError, UnicodeError):
+            why = "malformed model catalog"
+        except (OSError, ValueError) as err:
+            why = str(err) or "catalog request failed"
+        if why:
             print(
-                f"{YELLOW}⚠ Couldn't reach Ollama at {base} — is `ollama serve` running?{RESET}"
+                f"{YELLOW}⚠ Couldn't list Ollama models at {address}: "
+                f"{catalog_error(why)}{RESET}"
             )
+            step = catalog_response_next_step(why) or (
+                f"Next step: check the Ollama server at {address}; "
+                "if local, check that ollama serve is running."
+            )
+            print(f"{DIM}{step}{RESET}")
         return None  # the status line under the banner names the model
     if BACKEND == "openai-compatible":
-        base = _openai_compatible_base()
+        from .configure import (
+            catalog_endpoint,
+            catalog_error,
+            catalog_response_next_step,
+        )
+
+        base = catalog_endpoint(_openai_compatible_base())
         served, why = _list_openai_compatible_models()
         if not served:
-            print(f"{YELLOW}⚠ Couldn't list models at {base}: {why}{RESET}")
+            detail = catalog_error(why) if why else "server reported no models"
+            print(f"{YELLOW}⚠ Couldn't list models at {base}: {detail}{RESET}")
+            step = catalog_response_next_step(why) or (
+                f"Next step: check the server at {base} and its model configuration."
+            )
+            print(f"{DIM}{step}{RESET}")
         elif not MODEL and len(served) == 1:
             MODEL = served[0]
         if not MODEL:
             print(f"{RED}No model set for {base}.{RESET}")
             if served:
-                print(f"{DIM}Set MODEL to one of: {', '.join(served[:10])}{RESET}")
+                print(
+                    f"{DIM}Next step: set MODEL to one of: "
+                    f"{', '.join(served[:10])}{RESET}"
+                )
             raise SystemExit(1)
         ui.print_system(f"{BACKEND} ({MODEL}) @ {base}")
         return None

@@ -20,12 +20,24 @@ chooser. Pass `--profile PATH` to inspect a [JSON or TOML profile](model-profile
 | --- | --- |
 | `wrencode config show` | Selected backend, model, workspace, profile, context size, protocol and built-in tools as JSON. Credentials are omitted. An explicit Ollama connection includes its server root. |
 | `wrencode tools` | Built-in tool descriptions after profile filtering. MCP servers and optional memory stores are left unloaded. Permissions still apply at execution time. |
-| `wrencode models` | Selectable model IDs including the configured choice. This can query a provider or use cached or built-in defaults. |
-| `wrencode doctor` | Workspace access, permission rules, Git status and provider diagnostics. Ollama and OpenAI-compatible servers are checked against their model catalog. Keyed providers use the configuration credential probe where available. |
+| `wrencode models` | For Ollama and OpenAI-compatible servers, only server-reported model IDs, one per line; an empty, malformed or unavailable catalog leaves stdout empty, explains the failure on stderr and exits 1. Other backends list selectable IDs including the configured choice, possibly from cached or built-in defaults. |
+| `wrencode doctor` | Workspace access, permission rules, Git status and provider diagnostics. Ollama and OpenAI-compatible checks distinguish unreachable, empty and missing-model catalogs and print next steps. Success requires an accessible workspace and a reported selected model (`name` also matches `name:latest`); OpenAI-compatible servers with no selected model pass only with exactly one reported model, matching startup. With several models, doctor exits 1, lists them and asks you to set `MODEL` to one of them. Keyed providers use the configuration credential probe where available. |
 
 Doctor reports the configured protocol and context window. It does not send
 a generation request. A successful credential check cannot establish access
 to a specific hosted model.
+
+Catalog diagnostics, picker warnings and startup messages display only the endpoint
+scheme, hostname and validated port, never userinfo, paths, query strings or fragments.
+Errors are summarized without echoing raw exception text or server response text.
+Catalogs must contain a list of objects with nonempty, printable, single-line string
+model IDs. Any malformed entry fails the whole catalog check: `models` exits 1
+with empty stdout and a safe explanation on stderr. An empty valid list is instead
+reported as "reported no models". HTTP 401/403 failures recommend checking the
+configured API key; other HTTP errors recommend checking the server configuration,
+not the network. Each catalog failure has one `Next step:` line.
+For loopback Ollama addresses on ports other than 11434, check the tunnel or port
+before starting a local server; port 11434 failures recommend `ollama serve`.
 
 ## Backends
 

@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import io
 import json
 import math
 import os
 import subprocess
 import sys
 import threading
+import urllib.parse
 from collections.abc import Callable
-from contextlib import redirect_stdout
 from dataclasses import asdict
 from typing import Any
 
@@ -49,6 +48,71 @@ def run_options(args: list[str]) -> dict[str, Any]:
     return result
 
 
+def _catalog_next_steps(backend: str, discovery: configure.ModelDiscovery) -> list[str]:
+    """Explain a failed catalog check and give one server-appropriate next step."""
+    address = configure.catalog_endpoint(
+        backends.ollama_host()
+        if backend == "ollama"
+        else backends._openai_compatible_base()
+    )
+    label = "Ollama" if backend == "ollama" else "OpenAI-compatible server"
+    if not discovery.reachable:
+        response_step = configure.catalog_response_next_step(discovery.error)
+        detail = (
+            f": {configure.catalog_error(discovery.error)}" if discovery.error else ""
+        )
+        if response_step:
+            return [
+                f"Could not list models from {label} at {address}{detail}",
+                response_step,
+            ]
+        lines = [f"Could not reach {label} at {address}{detail}"]
+        endpoint = urllib.parse.urlsplit(address)
+        if not endpoint.hostname:
+            setting = (
+                "OLLAMA_HOST" if backend == "ollama" else "OPENAI_COMPATIBLE_BASE_URL"
+            )
+            lines.append(
+                f"Next step: correct the server address in {setting} or the connection."
+            )
+        elif backend == "ollama" and endpoint.hostname in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }:
+            if endpoint.port == 11434:
+                lines.append("Next step: start Ollama with ollama serve.")
+            else:
+                lines.append(
+                    f"Next step: check the tunnel or port at {address}; "
+                    "if using a local server, start Ollama with ollama serve."
+                )
+        else:
+            lines.append(
+                f"Next step: check the server on {address} and the network connection."
+            )
+        return lines
+    lines = (
+        [f"{label} reported no models."]
+        if not discovery.models
+        else (
+            [f"No model selected for {label}."]
+            if not backends.MODEL
+            else [f"Selected model {backends.MODEL} was not reported by {label}."]
+        )
+    )
+    if discovery.models:
+        lines.append(f"Installed models: {', '.join(discovery.models)}")
+    if backend == "ollama":
+        model = backends.MODEL or backends.BACKEND_SPECS["ollama"]["model"]
+        lines.append(f"Next step: run ollama pull {model} on the server at {address}.")
+    elif not discovery.models:
+        lines.append(f"Next step: load a model on the server at {address}.")
+    else:
+        lines.append("Next step: set MODEL to one of the model IDs reported above.")
+    return lines
+
+
 def inspect_command(args: list[str]) -> int:
     """Inspect effective settings without launching model inference, MCP or a chooser."""
     from .. import app
@@ -82,6 +146,19 @@ def inspect_command(args: list[str]) -> int:
             print(f"{name:18} {description.splitlines()[0]}")
         return 0
     if command == "models":
+        if backend in {"ollama", "openai-compatible"}:
+            discovery = (
+                configure.discover_ollama_models()
+                if backend == "ollama"
+                else configure.discover_openai_compatible_models()
+            )
+            if not discovery.models:
+                for line in _catalog_next_steps(backend, discovery):
+                    print(line, file=sys.stderr)
+                return 1
+            for model in discovery.models:
+                print(model)
+            return 0
         for model in configure.list_models_for_backend(backend):
             if model != configure.CUSTOM_MODEL_OPTION:
                 print(model)
@@ -92,6 +169,8 @@ def inspect_command(args: list[str]) -> int:
     )
     accessible = workspace.is_dir() and os.access(workspace, os.R_OK | os.X_OK)
     print(f"Workspace  {workspace}  {'accessible' if accessible else 'unavailable'}")
+    if not accessible:
+        print("Next step: set WRENCODE_WORKSPACE to an accessible directory.")
     rules = permissions.Permissions(backends.CONFIG_DIR / "permissions.json", workspace)
     print(f"Active permission rules  {len(rules.rules())}")
     if rules.project_allow_rules() and not rules.project_trusted():
@@ -119,19 +198,25 @@ def inspect_command(args: list[str]) -> int:
             not accessible or bool(backends.MODEL and backends.MODEL not in models)
         )
     if backend in {"ollama", "openai-compatible"}:
-        with redirect_stdout(io.StringIO()) as warnings:
-            models = (
-                configure.fetch_ollama_models()
-                if backend == "ollama"
-                else configure.fetch_openai_compatible_models()
-            )
-        available = bool(models) and not warnings.getvalue()
-        found = available and (
-            not backends.MODEL
-            or backends.MODEL in models
-            or backends.MODEL + ":latest" in models
+        discovery = (
+            configure.discover_ollama_models()
+            if backend == "ollama"
+            else configure.discover_openai_compatible_models()
         )
-        print(f"Catalog reachable  {available}   Model listed  {found}")
+        models = discovery.models
+        found = (
+            discovery.reachable
+            and bool(models)
+            and (
+                (backend == "openai-compatible" and len(models) == 1)
+                if not backends.MODEL
+                else (backends.MODEL in models or backends.MODEL + ":latest" in models)
+            )
+        )
+        print(f"Catalog reachable  {discovery.reachable}   Model listed  {found}")
+        if not found:
+            for line in _catalog_next_steps(backend, discovery):
+                print(line)
         return int(not (accessible and found))
     if backends.BACKEND_SPECS[backend]["kind"] in (*backends.KEYED_KINDS, "aws"):
         state, _ = configure.verify_api_key()
