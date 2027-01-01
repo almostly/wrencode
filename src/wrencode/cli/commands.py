@@ -22,17 +22,24 @@ from ..profiles import load_profile
 from ..runtime.events import RunEvent
 
 
-def run_options(args: list[str]) -> dict[str, Any]:
+def run_options(args: list[str] | dict[str, list[str | None]]) -> dict[str, Any]:
     """Collect repeatable evidence requirements and the estimated cost threshold."""
     from ..app import _arg_value
 
     result: dict[str, Any] = {}
     required = []
-    for i, arg in enumerate(args):
-        flag = arg.partition("=")[0]
+    entries = (
+        [(flag, value) for flag, values in args.items() for value in values]
+        if isinstance(args, dict)
+        else [
+            (arg.partition("=")[0], _arg_value(args[i:], arg.partition("=")[0]))
+            for i, arg in enumerate(args)
+            if arg.startswith("-")
+        ]
+    )
+    for flag, value in entries:
         if flag not in {"--require-tool", "--max-cost", "--verify", "--profile"}:
             continue
-        value = _arg_value(args[i:], flag)
         if not value or not value.strip():
             raise ValueError(f"{flag} requires a value")
         if flag == "--require-tool":
@@ -40,14 +47,22 @@ def run_options(args: list[str]) -> dict[str, Any]:
         elif flag == "--max-cost":
             if "max_cost" in result:
                 raise ValueError("Specify --max-cost once")
-            amount = float(value)
+            try:
+                amount = float(value)
+            except ValueError:
+                raise ValueError(
+                    "--max-cost must be a positive finite USD amount"
+                ) from None
             if not math.isfinite(amount) or amount <= 0:
                 raise ValueError("--max-cost must be a positive finite USD amount")
             result["max_cost"] = amount
     if required:
-        result["required_tools"] = CompletionGate(
-            required_tools=tuple(required)
-        ).required_tools
+        try:
+            result["required_tools"] = CompletionGate(
+                required_tools=tuple(required)
+            ).required_tools
+        except ValueError:
+            raise ValueError("Invalid --require-tool value") from None
     return result
 
 

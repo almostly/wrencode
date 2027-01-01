@@ -34,6 +34,7 @@ THE SOFTWARE.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import math
@@ -47,7 +48,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, NoReturn
 
 # Separate native CLI launches from settings loaded by Wrencode.
 _SHELL_KEYS = frozenset(os.environ)
@@ -2256,8 +2257,7 @@ def handle_slash_command(
     return None, configure._MLX_UNCHANGED
 
 
-# Names, owning commands, and value consumption. Uninstall historically ignores
-# its tail; native Claude accepts only doctor, help, version or no arguments.
+# Names, owning commands, and value consumption.
 _CLI_OPTIONS = (
     (("-c", "--connection"), ("run",), "connection"),
     (("-p", "--print"), ("run",), "value"),
@@ -2273,12 +2273,14 @@ _CLI_OPTIONS = (
     (("--verify",), ("run",), "value"),
     (("--yes", "--auto-approve"), ("run",), "flag"),
     (("--configure",), ("run",), "flag"),  # named in earlier docs; setup opens anyway
-    (("--uninstall",), ("run",), "flag"),
+    (("--uninstall",), ("run", "uninstall"), "flag"),
     (("--version", "-V"), ("run",), "flag"),
     (("--help", "-h"), ("*",), "flag"),
     (("--account",), ("login", "logout", "auth", "connect"), "parsed"),
     (("--file-store",), ("login",), "flag"),
-    (("--backend", "--host", "--model"), ("connect",), "parsed"),
+    (("--backend",), ("connect",), "parsed"),
+    (("--host",), ("connect",), "parsed"),
+    (("--model",), ("connect",), "parsed"),
     (("--out", "-o"), ("synthesize",), "raw"),
     (("--all",), ("synthesize",), "flag"),
 )
@@ -2298,8 +2300,8 @@ _CLI_COMMANDS = (
 )
 
 
-def _argument_error(argument: str, choices: tuple[str, ...]) -> None:
-    """Reject one unknown argument with a close spelling and a help pointer."""
+def _argument_error(argument: str, choices: tuple[str, ...], position: int) -> NoReturn:
+    """Reject unknown input without disclosing its spelling or value."""
     import difflib
 
     matches = difflib.get_close_matches(
@@ -2309,18 +2311,19 @@ def _argument_error(argument: str, choices: tuple[str, ...]) -> None:
     if not matches and choices == _CLI_COMMANDS:
         suggestion = ' To run a prompt: wrencode -p "...".'
     print(
-        f"Unknown argument {ui.visible(argument)!r}.{suggestion} "
+        f"Unknown {'option' if argument.startswith('-') else 'word'} "
+        f"(argument {position}).{suggestion} "
         "See `wrencode --help`.",
         file=sys.stderr,
     )
     raise SystemExit(2)
 
 
-def _dash_value_error(option: str, value: str) -> None:
+def _dash_value_error(option: str) -> NoReturn:
     """Explain how to pass a value that starts with a dash."""
     long = next(names[-1] for names, _, _ in _CLI_OPTIONS if option in names)
     print(
-        f"{option} needs a value, and {ui.visible(value)!r} starts with a dash. "
+        f"{option} needs a value; the following argument starts with a dash. "
         f"Write {long}=VALUE for a value like that. See `wrencode --help`.",
         file=sys.stderr,
     )
@@ -2350,104 +2353,221 @@ def _cli_input_path(argument: str) -> bool:
         return False
 
 
-def _validate_cli_args(args: list[str]) -> None:
-    """Check Wrencode arguments without resolving backends or running commands."""
-    command = args[0] if args and args[0] in _CLI_COMMANDS else "run"
-    if command == "uninstall":
-        return  # Historically ignored; do not reinterpret an uninstall tail.
-    options = _cli_option_modes(command)
-    unknown: list[tuple[str, tuple[str, ...]]] = []
-    positional: list[str] = []
-    positional_only = False
-    i = int(command != "run")
+class _CLIArgs(NamedTuple):
+    """Bound arguments shared by validation and every dispatch branch."""
+
+    command: str
+    options: dict[str, list[str | None]]
+    positionals: list[str]
+    connection: str
+    remaining: list[str]
+    account: argparse.Namespace | None
+
+
+def _cli_error(message: str) -> NoReturn:
+    """Report a trusted argument diagnostic and stop before dispatch."""
+    print(f"{message}. See `wrencode --help`.", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def _error_text(error: Exception, parsed: _CLIArgs) -> str:
+    """Keep an error's advice but hide values typed on the command line."""
+    known = {
+        *_CLI_COMMANDS,
+        *manager.SHORTCUTS,
+        *backends.BACKEND_SPECS,
+        *synthesize.SYNTH_MODES,
+        "metadata",
+        "content",
+    }
+    typed = {parsed.connection, *parsed.positionals}
+    typed.update(v for values in parsed.options.values() for v in values if v)
+    text = str(error)
+    for value in sorted(typed - known, key=len, reverse=True):
+        if len(value) >= 6:  # shorter words are not keys and would garble the text
+            for form in (value, repr(value)[1:-1]):
+                text = text.replace(form, "(hidden)")
+    return ui.visible(text)
+
+
+def _validate_cli_args(args: list[str]) -> _CLIArgs:
+    """Bind arguments once, extracting connections before other option values."""
+    remaining: list[str] = []
+    indexed: list[tuple[int, str]] = []
+    connection = ""
+    i = 0
+    # Preserve the historical connection-first binding, even between an
+    # option and its value. Nothing below scans the original arguments again.
     while i < len(args):
         argument = args[i]
-        if positional_only:
-            positional.append(argument)
-            i += 1
-            continue
-        if argument == "--" and command in {
-            "login",
-            "logout",
-            "auth",
-            "connect",
-            "connections",
-            "disconnect",
-        }:
+        flag, equals, value = argument.partition("=")
+        if argument in {"-c", "--connection"} or (flag == "--connection" and equals):
+            if connection:
+                _cli_error("Select one connection")
+            if not equals:
+                i += 1
+                if i == len(args):
+                    _cli_error("--connection requires a value")
+                value = args[i]
+            if not value or value.startswith("-"):
+                _cli_error("--connection requires a name")
+            connection = value
+        else:
+            indexed.append((i + 1, argument))
+            remaining.append(argument)
+        i += 1
+
+    spellings = {
+        name: (next(n for n in names if n.startswith("--")), mode)
+        for names, _, mode in _CLI_OPTIONS
+        for name in names
+    }
+    command = "run"
+    options: dict[str, list[str | None]] = {}
+    positional: list[tuple[int, str]] = []
+    seen: list[tuple[int, str, str]] = []
+    positional_only = False
+    i = 0
+    while i < len(indexed):
+        position, argument = indexed[i]
+        flag, equals, value = argument.partition("=")
+        lookup = flag if flag.startswith("--") else argument
+        if (
+            not positional_only
+            and argument == "--"
+            and command
+            in {"login", "logout", "auth", "connect", "connections", "disconnect"}
+        ):
             positional_only = True
-            i += 1
-            continue
-        flag, equals, _ = argument.partition("=")
-        mode = options.get(flag if flag.startswith("--") else argument)
-        if mode is not None and (not equals or mode != "flag"):
-            if flag == "--uninstall":
-                if unknown:
-                    _argument_error(*unknown[0])
-                return
-            if mode != "flag" and not equals and i + 1 < len(args):
-                following = args[i + 1]
-                if (
-                    mode in {"raw", "connection"}
-                    or not following.startswith("-")
+        elif not positional_only and lookup in spellings:
+            canonical, mode = spellings[lookup]
+            if mode == "flag" and equals:
+                _argument_error(argument, tuple(spellings), position)
+            bound = value if equals else None
+            if mode != "flag" and not equals:
+                following = indexed[i + 1][1] if i + 1 < len(indexed) else None
+                if following is not None and (
+                    not following.startswith("-")
                     or following == "-"
+                    or (mode == "raw" and following.partition("=")[0] not in spellings)
                     or (
                         mode == "parsed" and re.fullmatch(r"-\d+|-?\d*\.\d+", following)
                     )
                 ):
+                    bound = following
                     i += 1
-                elif mode == "value" and following not in options:
-                    name, _, value = following.partition("=")
-                    if not (value and name in options):
-                        _dash_value_error(argument, following)
-            i += 1
-            continue
-        if argument.startswith("-"):
-            if command == "synthesize" and _cli_input_path(argument):
-                positional.append(argument)
-            else:
-                unknown.append((argument, tuple(options)))
+                elif following is not None and (
+                    following.partition("=")[0] not in spellings
+                ):
+                    _dash_value_error(lookup)
+                elif canonical != "--print":
+                    _cli_error(f"{lookup} requires a value")
+                if bound is None and canonical != "--print":
+                    _cli_error(f"{lookup} requires a value")
+            options.setdefault(canonical, []).append(bound)
+            seen.append((position, lookup, argument))
+        elif (
+            not positional_only
+            and argument.startswith("-")
+            and not (command == "synthesize" and _cli_input_path(argument))
+        ):
+            _argument_error(argument, tuple(spellings), position)
+        elif command == "run" and argument in _CLI_COMMANDS:
+            command = argument
         elif command == "run":
-            # A leading profile/connection is removed before inspection dispatch.
-            if not positional and argument in _CLI_COMMANDS:
-                command = argument
-                if command == "uninstall":
-                    if unknown:
-                        _argument_error(*unknown[0])
-                    return
-                options = _cli_option_modes(command)
-            else:
-                unknown.append((argument, _CLI_COMMANDS))
-            positional.append(argument)
+            _argument_error(argument, _CLI_COMMANDS, position)
         else:
-            positional.append(argument)
+            positional.append((position, argument))
         i += 1
 
-    if command == "config":
-        words = positional[1:] if positional[:1] == ["config"] else positional
-        for index, word in enumerate(words):
-            if index or word != "show":
-                unknown.append((word, ("show",)))
-    elif command in {"doctor", "models", "tools", "connections"}:
-        for word in positional:
-            if word != command:
-                unknown.append((word, ()))
-    elif command in {"login", "logout", "auth"}:
-        choices = ("status", "reset") if command == "auth" else manager.SHORTCUTS
-        if positional and positional[0] not in choices:
-            unknown.append((positional[0], choices))
-        limit = 2 if command == "auth" else 1
-        if command == "auth" and len(positional) > 1 and positional[1] != "chatgpt":
-            unknown.append((positional[1], ("chatgpt",)))
-        unknown.extend((word, ()) for word in positional[limit:])
-    elif command in {"connect", "disconnect"}:
-        unknown.extend((word, ()) for word in positional[1:])
+    if command == "uninstall" or "--uninstall" in options:
+        if not (
+            (len(args) == 1 and args[0] in {"uninstall", "--uninstall"})
+            or (
+                sum(a in {"uninstall", "--uninstall"} for a in args) == 1
+                and all(a in {"uninstall", "--uninstall", "--help", "-h"} for a in args)
+                and {"--help", "-h"} & set(args)
+            )
+        ):
+            _cli_error("uninstall must be used alone (or with --help)")
+        command = "uninstall"
 
-    if unknown:
-        _argument_error(*unknown[0])
+    if connection and command in {
+        "login",
+        "logout",
+        "auth",
+        "connect",
+        "connections",
+        "disconnect",
+    }:
+        _cli_error(f"{command} takes no connection")
+    accepted = _cli_option_modes(command)
+    for position, flag, argument in seen:
+        if flag not in accepted:
+            _argument_error(argument, tuple(accepted), position)
+    for index, (position, word) in enumerate(positional):
+        choices: tuple[str, ...] = ()
+        if command == "synthesize":
+            continue
+        if command == "config" and index == 0:
+            choices = ("show",)
+        elif command in {"connect", "disconnect"} and index == 0:
+            continue
+        elif command in {"login", "logout"} and index == 0:
+            choices = manager.SHORTCUTS
+        elif command == "auth" and index < 2:
+            choices = ("status", "reset") if index == 0 else ("chatgpt",)
+        elif command == "run":
+            choices = _CLI_COMMANDS
+        if not choices or word not in choices:
+            _argument_error(word, choices, position)
+
+    headless = {
+        "--print",
+        "--output-format",
+        "--max-turns",
+        "--require-tool",
+        "--max-cost",
+        "--temperature",
+        "--max-output-tokens",
+        "--trace",
+        "--json-schema",
+        "--verify",
+    }
+    if command != "run" and headless & options.keys():
+        _cli_error(f"{command} cannot be combined with headless options")
+    if {"--max-cost", "--require-tool", "--verify"} & options.keys() and (
+        "--print" not in options
+    ):
+        _cli_error("--max-cost, --require-tool and --verify require -p")
+    if (
+        headless & options.keys()
+        and "--print" not in options
+        and not ({"--help", "--version"} & options.keys())
+    ):
+        _cli_error("Headless options require -p")
+    positionals = [word for _, word in positional]
+    account = None
+    if (
+        command in {"login", "logout", "auth", "connect", "connections", "disconnect"}
+        and "--help" not in options
+    ):
+        bound = [command]
+        for flag, values in options.items():
+            for value in values:
+                bound.append(flag if value is None else f"{flag}={value}")
+        account = manager._parse_command(
+            [*bound, *(["--", *positionals] if positionals else [])]
+        )
+    return _CLIArgs(command, options, positionals, connection, remaining, account)
 
 
-def _arg_value(args: list[str], *names: str) -> str | None:
+def _arg_value(
+    args: list[str] | dict[str, list[str | None]], *names: str
+) -> str | None:
     """Return the value after the first of names in args (or --name=value), if any."""
+    if isinstance(args, dict):
+        return next((args[name][0] for name in names if name in args), None)
     for i, a in enumerate(args):
         if a in names:
             nxt = args[i + 1] if i + 1 < len(args) else None
@@ -3255,7 +3375,7 @@ def print_help() -> None:
         "--verify CMD         with -p: CMD must pass when the agent finishes, else it retries"
     )
     print("--yes, --auto-approve  auto-approve writes/commands (WRENCODE_AUTO_APPROVE)")
-    print("--uninstall   remove saved config and show how to delete wrencode")
+    print("--uninstall   use alone: remove saved config, including conversations")
     print("--version, -V print version and exit")
     print("--help, -h    show this help\n")
     print("Subcommands:")
@@ -3293,12 +3413,15 @@ def print_help() -> None:
 def main() -> None:
     """Entry point — initialize the agent and run the interactive loop."""
     global _MLX_STATE, _MODEL_SWITCHED, _STORE, _SESSION_ID, _WORKSPACE
-    args = sys.argv[1:]
-    _validate_cli_args(args)
+    parsed = _validate_cli_args(sys.argv[1:])
+    args = parsed.options
+    if "--help" in args and not parsed.connection:
+        print_help()
+        return
     try:
-        args = manager.process(args)
+        manager.process(parsed)
     except (ValueError, OSError) as exc:
-        print(ui.visible(str(exc)), file=sys.stderr)
+        print(_error_text(exc, parsed), file=sys.stderr)
         raise SystemExit(2) from exc
     if "--help" in args or "-h" in args:
         print_help()
@@ -3306,56 +3429,44 @@ def main() -> None:
     if "--version" in args or "-V" in args:
         print(f"wrencode {WRENCODE_VERSION}")
         return
-    if "--uninstall" in args or (bool(args) and args[0] == "uninstall"):
+    if parsed.command == "uninstall":
         configure.uninstall()
         return
-    if any(
-        a.partition("=")[0] in {"--max-cost", "--require-tool", "--verify"}
-        for a in args
-    ) and not any(a.partition("=")[0] in {"-p", "--print"} for a in args):
-        print("--max-cost, --require-tool and --verify require -p", file=sys.stderr)
-        raise SystemExit(2)
-    if "--profile" in args or any(a.startswith("--profile=") for a in args):
+    if "--profile" in args:
         profile_path = _arg_value(args, "--profile")
         if not profile_path:
             print("--profile requires a path", file=sys.stderr)
             raise SystemExit(2)
         os.environ["WRENCODE_PROFILE"] = profile_path
-        if args[0].partition("=")[0] == "--profile":
-            args = args[2:] if args[0] == "--profile" else args[1:]
-    if args and args[0] in {"doctor", "config", "models", "tools"}:
+    if parsed.command in {"doctor", "config", "models", "tools"}:
         try:
-            raise SystemExit(commands.inspect_command(args))
+            raise SystemExit(
+                commands.inspect_command([parsed.command, *parsed.positionals])
+            )
         except (OSError, ValueError) as err:
-            print(str(err), file=sys.stderr)
+            print(_error_text(err, parsed), file=sys.stderr)
             raise SystemExit(2) from err
     if "--yes" in args or "--auto-approve" in args:
         os.environ["WRENCODE_AUTO_APPROVE"] = "1"
-    if args and args[0] == "synthesize":
-        rest, out, paths, take_all = args[1:], None, [], False
+    if parsed.command == "synthesize":
+        paths = parsed.positionals
+        out = args["--out"][-1] if "--out" in args else None
         mode = "merge"
-        if (
-            rest and rest[0] in synthesize.SYNTH_MODES
-        ):  # optional git-like submode keyword
-            mode, rest = rest[0], rest[1:]
-        i = 0
-        while i < len(rest):
-            if rest[i] in {"--out", "-o"} and i + 1 < len(rest):
-                out = rest[i + 1]
-                i += 2
-            elif rest[i] == "--all":
-                take_all = True
-                i += 1
-            else:
-                paths.append(rest[i])
-                i += 1
-        configure.resolve_configuration()
-        synthesize.run_synthesize(paths, out, interactive=not take_all, mode=mode)
+        if paths and paths[0] in synthesize.SYNTH_MODES:
+            mode, paths = paths[0], paths[1:]
+        try:
+            configure.resolve_configuration()
+        except (OSError, ValueError) as err:
+            print(_error_text(err, parsed), file=sys.stderr)
+            raise SystemExit(2) from err
+        synthesize.run_synthesize(
+            paths, out, interactive="--all" not in args, mode=mode
+        )
         return
 
     os.environ.setdefault("WRENCODE_WORKSPACE", str(pathlib.Path.cwd().resolve()))
     piped = not sys.stdin.isatty()
-    if {"-p", "--print"} & set(args) or any(a.startswith("--print=") for a in args):
+    if "--print" in args:
         prompt = _arg_value(args, "-p", "--print")
         if prompt in {None, "-"}:
             prompt = sys.stdin.read() if piped else ""
@@ -3380,7 +3491,7 @@ def main() -> None:
                 )
                 schema = json.loads(text)
             except (OSError, ValueError) as err:
-                print(f"{RED}--json-schema: {err}{RESET}")
+                print(f"{RED}--json-schema: {_error_text(err, parsed)}{RESET}")
                 raise SystemExit(2) from err
             if not isinstance(schema, dict):
                 print(f"{RED}--json-schema must be a JSON object (a schema).{RESET}")
@@ -3399,6 +3510,14 @@ def main() -> None:
             ):
                 if flag in args and value is None:
                     raise ValueError(f"{flag} requires a value")
+            for flag, value, kind, expected in (
+                ("--temperature", temperature, float, "a number"),
+                ("--max-output-tokens", tokens, int, "a whole number"),
+            ):
+                try:
+                    kind(value or 0)
+                except ValueError:
+                    raise ValueError(f"{flag} must be {expected}") from None
             if temperature is not None or tokens is not None:
                 options["sampling"] = Sampling(
                     temperature=None if temperature is None else float(temperature),
@@ -3411,7 +3530,7 @@ def main() -> None:
                     raise ValueError("--trace requires --output-format json or jsonl")
                 options["trace"] = trace
         except ValueError as err:
-            print(f"{RED}{err}{RESET}", file=sys.stderr)
+            print(f"{RED}{_error_text(err, parsed)}{RESET}", file=sys.stderr)
             raise SystemExit(2) from err
         raise SystemExit(
             run_headless(prompt, fmt, int(turns), schema, verify, **options)
@@ -3422,7 +3541,7 @@ def main() -> None:
     try:
         configure.resolve_configuration()
     except ValueError as err:
-        print(str(err), file=sys.stderr)
+        print(_error_text(err, parsed), file=sys.stderr)
         raise SystemExit(2) from err
 
     sys.stdout.write("\033]0;wrencode\007")  # set terminal tab/window title

@@ -51,7 +51,8 @@ before starting a local server; port 11434 failures recommend `ollama serve`.
 ## Argument errors
 
 Unknown Wrencode options and subcommands are rejected before configuration,
-interactive setup or provider access. Errors name the argument on stderr, offer
+interactive setup or provider access. Errors identify the argument's position
+and kind on stderr without echoing unknown words or any values, offer
 a close spelling when available (for example, `Did you mean doctor?` for
 `wrencode docter`), point to `wrencode --help` and exit 2. Bare words are not
 top-level prompts; use `-p "prompt"` for headless mode. Subcommands still accept
@@ -61,10 +62,19 @@ Existing synthesis paths whose names start with a dash remain valid inputs.
 Top-level long value options accept `--flag=value`; this also preserves a leading
 dash in the value. `-p -` reads piped stdin, as does `-p` without a prompt. Named
 connections (`-c NAME` or `--connection=NAME`), provider login options and
-synthesis options keep their existing command-specific behavior. `-o FILE`
-aliases synthesis's `--out FILE`, and `--auto-approve` aliases `--yes`.
-`uninstall` aliases `--uninstall`; its historically ignored trailing arguments
-remain ignored.
+synthesis options keep their existing command-specific behavior. Connection
+selectors are removed before other values are bound, so `-p -c openai hi`
+means a prompt of `hi` on the `openai` connection. Account-management commands
+such as `login` do not accept a connection selector. `-o FILE` aliases
+synthesis's `--out FILE`, and `--auto-approve` aliases `--yes`.
+Synthesis also accepts `--out=FILE`; missing output values are errors.
+Recognised commands run regardless of where their valid options stand, for
+example `--yes doctor` and `--configure tools`. Headless options cannot be mixed
+with inspection or synthesis commands, and repeated commands are errors.
+`uninstall` aliases `--uninstall`. Either must be used alone: both remove the
+entire saved configuration directory, including conversations, without asking.
+Adding `--help` or `-h` shows help instead; any other accompanying argument
+exits 2 before taking action.
 
 ## Backends
 

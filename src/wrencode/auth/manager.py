@@ -8,11 +8,14 @@ import os
 import sys
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from .. import backends
 from ..transport import validate_endpoint
 from . import chatgpt, claude, storage
+
+if TYPE_CHECKING:
+    from ..app import _CLIArgs
 
 KEY_PROVIDERS = ("openai", "anthropic", "openrouter")
 SHORTCUTS = ("chatgpt", "claude", *KEY_PROVIDERS)
@@ -164,15 +167,50 @@ def status() -> None:
     print("claude ", claude.status()[1])
 
 
-def command(args: list[str]) -> None:
-    """Manage registrations and non-secret connection references."""
+class _ArgumentParser(argparse.ArgumentParser):
+    """Keep argparse from printing unknown words or option values."""
+
+    def error(self, message: str) -> NoReturn:
+        """Replace argparse's untrusted diagnostic with fixed usage guidance."""
+        self.exit(2, f"{self.prog}: invalid arguments. See `wrencode --help`.\n")
+
+
+def _parse_command(args: list[str]) -> argparse.Namespace:
+    """Bind account arguments without accessing configuration or providers."""
     action = args[0]
-    parser = argparse.ArgumentParser(prog=f"wrencode {action}", allow_abbrev=False)
+    parser = _ArgumentParser(prog=f"wrencode {action}", allow_abbrev=False)
     if action == "auth":
         parser.add_argument("action", choices=["status", "reset"])
         parser.add_argument("provider", nargs="?", choices=["chatgpt"])
         parser.add_argument("--account")
-        opts = parser.parse_args(args[1:])
+    elif action in {"login", "logout"}:
+        parser.add_argument("provider", choices=SHORTCUTS)
+        parser.add_argument("--account")
+        if action == "login":
+            parser.add_argument(
+                "--file-store",
+                action="store_true",
+                help="Unix only: explicitly store tokens in a private plaintext file",
+            )
+    elif action != "connections":
+        parser.add_argument("name")
+        if action == "connect":
+            parser.add_argument(
+                "--backend",
+                choices=sorted((*backends.BACKEND_SPECS, "claude")),
+                required=True,
+            )
+            parser.add_argument("--model")
+            parser.add_argument("--host")
+            parser.add_argument("--account")
+    return parser.parse_args(args[1:])
+
+
+def command(args: list[str], *, parsed: argparse.Namespace | None = None) -> None:
+    """Manage registrations and non-secret connection references."""
+    action = args[0]
+    opts = parsed if parsed is not None else _parse_command(args)
+    if action == "auth":
         if opts.action == "status":
             if opts.provider or opts.account:
                 raise ValueError("wrencode auth status takes no provider or account")
@@ -206,15 +244,6 @@ def command(args: list[str]) -> None:
         )
         print(f"Run wrencode login chatgpt --account {account} to register again.")
     elif action in {"login", "logout"}:
-        parser.add_argument("provider", choices=SHORTCUTS)
-        parser.add_argument("--account")
-        if action == "login":
-            parser.add_argument(
-                "--file-store",
-                action="store_true",
-                help="Unix only: explicitly store tokens in a private plaintext file",
-            )
-        opts = parser.parse_args(args[1:])
         if opts.provider == "claude":
             if opts.account is not None or getattr(opts, "file_store", False):
                 raise ValueError(
@@ -259,20 +288,8 @@ def command(args: list[str]) -> None:
         else:
             chatgpt.logout(opts.account)
     elif action == "connections":
-        parser.parse_args(args[1:])
         _list()
     else:
-        parser.add_argument("name")
-        if action == "connect":
-            parser.add_argument(
-                "--backend",
-                choices=sorted((*backends.BACKEND_SPECS, "claude")),
-                required=True,
-            )
-            parser.add_argument("--model")
-            parser.add_argument("--host")
-            parser.add_argument("--account")
-        opts = parser.parse_args(args[1:])
         if opts.name in SHORTCUTS:
             raise ValueError("This name is reserved for the default provider account")
         path = _path(opts.name)
@@ -294,10 +311,30 @@ def command(args: list[str]) -> None:
         print(f"Saved {opts.name}. Run wrencode -c {opts.name} to use it.")
 
 
-def process(args: list[str]) -> list[str]:
+def process(args: list[str] | _CLIArgs) -> list[str]:
     """Handle account management before loading any project extensions."""
     global PENDING
     PENDING = ""
+    if not isinstance(args, list):
+        # Main has already bound every token, including account arguments.
+        PENDING = storage.name(args.connection) if args.connection else ""
+        if args.command in {
+            "login",
+            "logout",
+            "auth",
+            "connect",
+            "connections",
+            "disconnect",
+        }:
+            command([args.command], parsed=args.account)
+            raise SystemExit(0)
+        remaining = args.remaining
+        if PENDING:
+            target = settings(PENDING)
+            if target["backend"] == "claude":
+                PENDING = ""
+                raise SystemExit(claude.launch(remaining, target.get("model", "")))
+        return remaining
     if args and args[0] in {
         "login",
         "logout",
