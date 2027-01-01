@@ -13,19 +13,28 @@ to switch during a session.
 
 ## Inspect a configuration
 
-Use these commands after selecting a backend. They never start the interactive
-chooser. Pass `--profile PATH` to inspect a [JSON or TOML profile](model-profiles.md).
+These commands never start the interactive chooser. Pass `--profile PATH` to
+inspect a [JSON or TOML profile](model-profiles.md).
 
 | Command | Output |
 | --- | --- |
-| `wrencode config show` | Selected backend, model, workspace, profile, context size, protocol and built-in tools as JSON. Credentials are omitted. An explicit Ollama connection includes its server root. |
-| `wrencode tools` | Built-in tool descriptions after profile filtering. MCP servers and optional memory stores are left unloaded. Permissions still apply at execution time. |
+| `wrencode config show` | Selected backend, model, workspace, profile, context size, protocol and built-in tools as JSON. Works before setup, with `null` for backend-dependent fields. Credentials are omitted. An explicit Ollama connection includes its server root. |
+| `wrencode tools` | Built-in tool descriptions after profile filtering. Works before setup and labels the backend as not configured. MCP servers and optional memory stores are left unloaded. Permissions still apply at execution time. |
 | `wrencode models` | For Ollama and OpenAI-compatible servers, only server-reported model IDs, one per line; an empty, malformed or unavailable catalog leaves stdout empty, explains the failure on stderr and exits 1. Other backends list selectable IDs including the configured choice, possibly from cached or built-in defaults. |
 | `wrencode doctor` | Workspace access, permission rules, Git status and provider diagnostics. Ollama and OpenAI-compatible checks distinguish unreachable, empty and missing-model catalogs and print next steps. Success requires an accessible workspace and a reported selected model (`name` also matches `name:latest`); OpenAI-compatible servers with no selected model pass only with exactly one reported model, matching startup. With several models, doctor exits 1, lists them and asks you to set `MODEL` to one of them. Keyed providers use the configuration credential probe where available. |
 
 Doctor reports the configured protocol and context window. It does not send
 a generation request. A successful credential check cannot establish access
 to a specific hosted model.
+
+Before a backend is configured, `wrencode doctor` reports Wrencode and Python
+versions, workspace access, active permission rules (ignoring untrusted project
+allow rules), whether the workspace is a Git work tree, and whether `ollama` and
+`claude` are on PATH. It makes no network calls, starts neither program and never
+prompts. It reports that no backend is configured, prints one `Next step:` line,
+and exits 1. `wrencode models` also exits 1 before setup, with the same next step
+on stderr: run `wrencode` in a terminal to choose a backend, or set `BACKEND` and
+its matching API key. `config show` and `tools` exit 0 without a backend.
 
 Catalog diagnostics, picker warnings and startup messages display only the endpoint
 scheme, hostname and validated port, never userinfo, paths, query strings or fragments.
@@ -38,6 +47,39 @@ configured API key; other HTTP errors recommend checking the server configuratio
 not the network. Each catalog failure has one `Next step:` line.
 For loopback Ollama addresses on ports other than 11434, check the tunnel or port
 before starting a local server; port 11434 failures recommend `ollama serve`.
+
+## Argument errors
+
+Unknown Wrencode options and subcommands are rejected before configuration,
+interactive setup or provider access. Errors identify the argument's position
+and kind on stderr without echoing unknown words or any values, offer
+a close spelling when available (for example, `Did you mean doctor?` for
+`wrencode docter`), point to `wrencode --help` and exit 2. Bare words are not
+top-level prompts; use `-p "prompt"` for headless mode. Subcommands still accept
+their own positional arguments, including synthesis file and directory paths.
+Existing synthesis paths whose names start with a dash remain valid inputs.
+
+Top-level long value options accept `--flag=value`; this also preserves a leading
+dash in the value. `-p -` reads piped stdin, as does `-p` without a prompt. Named
+connections (`-c NAME` or `--connection=NAME`), provider login options and
+synthesis options keep their existing command-specific behavior. Connection
+selectors are removed before other values are bound, so `-p -c openai hi`
+means a prompt of `hi` on the `openai` connection. Account-management commands
+such as `login` do not accept a connection selector. `-o FILE` aliases
+synthesis's `--out FILE`, and `--auto-approve` aliases `--yes`.
+Synthesis also accepts `--out=FILE`; missing or empty output values are errors.
+For output names starting with a dash, use `--out=-name` rather than a separate
+value. A lone `--out -` still writes to a file literally named `-`.
+Account commands (`login`, `logout`, `auth`, `connect`, `connections` and
+`disconnect`) must go first, before their options; each has its own `--help`.
+Inspection commands still accept valid options before the verb, for
+example `--yes doctor`, `--profile x doctor` and `--configure tools`. Headless
+options cannot be mixed with inspection or synthesis commands, and repeated
+commands are errors.
+`uninstall` aliases `--uninstall`. Either must be used alone: both remove the
+entire saved configuration directory, including conversations, without asking.
+Adding `--help` or `-h` shows help instead; any other accompanying argument
+exits 2 before taking action.
 
 ## Backends
 
@@ -530,7 +572,7 @@ wrencode synthesize diff a.jsonl b.jsonl     # only where the chats diverge
 wrencode synthesize log --out DECISIONS.md   # a decision timeline, written to a file
 ```
 
-Three modes, chosen by the first word after `synthesize`:
+Three modes, chosen only by a word directly after `synthesize` (before options):
 
 - **merge** (default) — `Reinforced decisions` that two or more chats agree on,
   `Unique contributions`, `⚠ Conflicts` where chats contradict each other (a
@@ -540,6 +582,11 @@ Three modes, chosen by the first word after `synthesize`:
   like `git diff`.
 - **log** — one chronological timeline of decisions, oldest first, noting where
   a later chat supersedes an earlier one, and ending with the net state.
+
+`wrencode synthesize --all log` treats `log` as an input path, not a mode.
+Missing inputs are reported by position (for example, `skip path 1: not found`)
+without repeating the supplied path. File errors report the operating-system
+reason without filenames.
 
 Inputs can be files, directories (every `*.jsonl` inside, newest first), or
 nothing, which lists this project's Claude Code transcripts from

@@ -89,7 +89,13 @@ def load_profile(path: str) -> ModelProfile:
         else:
             data = json.loads(text)
     except (OSError, ValueError) as err:
-        raise ValueError(f"cannot load model profile: {err}") from err
+        # An OSError's own text repeats the path, which may be a mistyped secret.
+        detail = (
+            (err.strerror or "Operating system error")
+            if isinstance(err, OSError)
+            else str(err)
+        )
+        raise ValueError(f"cannot load model profile: {detail}") from err
     root = _mapping(data, {"model", "recovery"})
     model = _mapping(
         root.get("model", {}),
