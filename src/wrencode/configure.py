@@ -1090,8 +1090,14 @@ def account_balance() -> str:
             )
             with open_url(req, timeout=10) as resp:
                 data = json.load(resp)
-            usd = _amount(data.get("usd_balance")) if isinstance(data, dict) else None
-            return unreadable if usd is None else _balance_line("Balance", usd)
+            data = data if isinstance(data, dict) else {}
+            usd = _amount(data.get("usd_balance"))
+            if usd is None:
+                return unreadable
+            line = _balance_line("USD balance", usd)
+            # The account's other currency, which can also pay for requests.
+            nano = _amount(data.get("nano_balance"))
+            return line if nano is None else f"{line}; Nano balance {nano:g}"
     except urllib.error.HTTPError as err:
         why = (
             "this key may not read it"
@@ -1109,7 +1115,7 @@ def _balance_line(label: str, balance: float) -> str:
     if balance > 0:
         return f"{label}  {_dollars(balance)}"
     if balance == 0:
-        return f"{label}  none left, paid models will fail"
+        return f"{label}  none left"
     return f"{label}  in debt by {_dollars(-balance)}; requests may fail"
 
 

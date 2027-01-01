@@ -279,7 +279,7 @@ class TestFirstRunCli(unittest.TestCase):
             ),
             (
                 {"total_credits": 10, "total_usage": 10},
-                "Account balance  none left, paid models will fail\n",
+                "Account balance  none left\n",
             ),
             (
                 {"total_credits": 1, "total_usage": 3},
@@ -292,7 +292,7 @@ class TestFirstRunCli(unittest.TestCase):
                     "grant_credits": 5,
                     "grant_usage": 1,
                 },
-                "none left, paid models will fail; grants $4.00 (may be limited to some models)",
+                "Account balance  none left; grants $4.00 (may be limited to some models)\n",
             ),
             # A grant given without its usage is left out, not counted in full.
             (
@@ -339,8 +339,16 @@ class TestFirstRunCli(unittest.TestCase):
                 self.assertNotIn("secret detail", out)
         balance = "https://api.nano-gpt.com/api/check-balance"  # the documented host
         for answer, line in (
-            ({"usd_balance": "12.5", "nano_balance": "0"}, "Balance  $12.50\n"),
-            ({"usd_balance": "0"}, "Balance  none left, paid models will fail\n"),
+            ({"usd_balance": "12.5"}, "USD balance  $12.50\n"),
+            ({"usd_balance": "12.5", "nano_balance": "oops"}, "USD balance  $12.50\n"),
+            (
+                {"usd_balance": "0", "nano_balance": "2.31"},
+                "USD balance  none left; Nano balance 2.31\n",
+            ),
+            (
+                {"usd_balance": "-1", "nano_balance": 0},
+                "in debt by $1.00; requests may fail; Nano balance 0\n",
+            ),
             ({}, unreadable),
             ({"usd_balance": "infinity"}, unreadable),
             ({"usd_balance": False}, unreadable),
@@ -351,6 +359,7 @@ class TestFirstRunCli(unittest.TestCase):
                 )
                 self.assertIn(line, out)
                 self.assertEqual((code, asked), (0, [("POST", balance)]))
+                self.assertNotIn("will fail", out)  # no prediction is made
         self.assertEqual(self.sent["X-api-key"], "sk-fake")  # the documented header
         self.assertNotIn("Authorization", self.sent)
 
