@@ -58,6 +58,54 @@ class TestReadLineNumbers(unittest.TestCase):
         self.assertIn("(3 more lines; continue with offset=5,", shown)
         self.assertTrue(self.read(offset=5).startswith("   5| line5"))
 
+    def test_an_invalid_limit_is_an_error_and_every_hint_moves_on(self):
+        for limit, said in (
+            (-1, "limit -1 must be 1 or more"),
+            ("-3", "limit -3 must be 1 or more"),
+            (0.5, "limit 0.5 is not a whole number"),
+        ):
+            with self.subTest(limit=limit):
+                shown = self.read(limit=limit)
+                self.assertTrue(shown.startswith("error: "), shown)
+                self.assertIn(said, shown)
+                self.assertNotIn("offset=", shown)
+        for limit in (0, "0", None, 2.0, "2", 7, 100):  # none and 0 read on
+            with self.subTest(limit=limit):
+                shown = self.read(offset=3, limit=limit)
+                self.assertTrue(shown.startswith("   3| line3"), shown)
+                if "continue with offset=" in shown:
+                    following = int(shown.split("offset=")[1].split(",")[0])
+                    self.assertGreater(following, 3)
+                    self.assertTrue(
+                        self.read(offset=following).startswith(f"{following:4}|")
+                    )
+        for cap in (0, -5):
+            with mock.patch.object(app, "MAX_READ_LINES", cap):
+                shown = self.read()
+            self.assertIn(f"MAX_READ_LINES is {cap}; it must be 1 or more", shown)
+        with mock.patch.object(app, "MAX_READ_LINES", 2):  # a cap still pages forward
+            self.assertIn("continue with offset=3,", self.read())
+            self.assertIn("continue with offset=5,", self.read(offset=3, limit=50))
+
+    def test_lines_are_counted_as_grep_counts_them(self):
+        odd = "one\ftwo\nthree\x1cfour\u2028five\x85six\nseven\rstill seven\r\neight"
+        self.file.write_bytes(odd.encode())
+        shown = self.read()
+        self.assertEqual(
+            [line[:6] for line in shown.split("\n")],
+            ["   1| ", "   2| ", "   3| ", "   4| "],
+        )
+        self.assertTrue(shown.endswith("   4| eight"))  # no final newline: still a line
+        self.assertIn("   3| seven\rstill seven\n", shown)  # CRLF ends a line, once
+        for word, number in (("two", 1), ("six", 2), ("still", 3), ("eight", 4)):
+            found = app.TOOLS["grep"][2]({"pat": word, "path": str(self.file)})
+            self.assertTrue(found.startswith(f"f.txt:{number}:"), (word, found))
+            self.assertIn(word, self.read(offset=number, limit=1))
+        self.file.write_bytes(b"")
+        self.assertEqual(self.read(), "")
+        self.file.write_bytes(b"\n\n")
+        self.assertEqual(self.read(), "   1| \n   2| \n")
+
     def test_search_results_edit_hints_and_prompts_count_the_same_way(self):
         found = app.TOOLS["grep"][2]({"pat": "line4", "path": str(self.file)})
         self.assertIn("4:line4", found)  # the number grep gives is the one read takes

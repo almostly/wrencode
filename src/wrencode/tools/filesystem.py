@@ -54,7 +54,13 @@ def read(args: dict[str, Any]) -> str:
     size = path.stat().st_size
     if size > app.MAX_READ_BYTES:
         return f"error: file too large ({size} bytes, max {app.MAX_READ_BYTES})"
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    # Lines end at a newline and nowhere else, as grep and the edit hints
+    # count them: a form feed or a lone carriage return does not start a line.
+    with open(path, encoding="utf-8", errors="replace", newline="") as f:
+        pieces = f.read().replace("\r\n", "\n").split("\n")
+    lines = [piece + "\n" for piece in pieces[:-1]] + (
+        [pieces[-1]] if pieces[-1] else []
+    )
     first = _optional_int(args, "offset", 0) or 1
     if not (1 <= first <= len(lines) + 1):
         return (
@@ -62,13 +68,15 @@ def read(args: dict[str, Any]) -> str:
             "offset is the first line to read, counted from 1)"
         )
     offset = first - 1  # lines before the first one asked for
-    limit_val = _optional_int(args, "limit")
-    cap = min(
-        limit_val
-        if (args.get("limit") and limit_val is not None)
-        else len(lines) - offset,
-        app.MAX_READ_LINES,
-    )
+    asked = args.get("limit")
+    if isinstance(asked, float) and not asked.is_integer():
+        return f"error: limit {asked} is not a whole number of lines"
+    limit = _optional_int(args, "limit", 0) or 0  # none, or 0, is no limit
+    if limit < 0:
+        return f"error: limit {limit} must be 1 or more (leave it out to read on)"
+    if app.MAX_READ_LINES < 1:
+        return f"error: MAX_READ_LINES is {app.MAX_READ_LINES}; it must be 1 or more"
+    cap = min(limit or len(lines) - offset, app.MAX_READ_LINES)
     out = "".join(
         f"{offset + i + 1:4}| {line}"
         for i, line in enumerate(lines[offset : offset + cap])
