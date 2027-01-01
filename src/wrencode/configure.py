@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -740,6 +741,32 @@ def _same_provider(one: str, other: str) -> bool:
     return one == other or (one in shared and other in shared)
 
 
+_KEY_SETTINGS = ("api_key", "api_key_for", "api_key_overrides_env")
+
+
+def _session_snapshot(backend: str) -> Callable[[], None]:
+    """Note the whole session state now; the result puts it back.
+
+    The one restore used around a provider switch: every backend setting of
+    the session, and the environment's key for the backend being tried, which
+    a key prompt may have been answered into.
+    """
+    state = {k: v for k, v in vars(backends).items() if k.isupper()}
+    key_env = backends.BACKEND_SPECS.get(backend, {}).get("key_env", "") or ""
+    env_key = os.environ.get(key_env) if key_env else None
+
+    def restore() -> None:
+        """Put the session back exactly as it was noted."""
+        if key_env:
+            if env_key is None:
+                os.environ.pop(key_env, None)
+            else:
+                os.environ[key_env] = env_key
+        vars(backends).update(state)
+
+    return restore
+
+
 def _merged(cfg: dict[str, str], saved: dict[str, str]) -> dict[str, str]:
     """Return the config file as it will be once `cfg` is saved over `saved`.
 
@@ -749,6 +776,10 @@ def _merged(cfg: dict[str, str], saved: dict[str, str]) -> dict[str, str]:
     """
     if not _same_provider(saved.get("backend", ""), cfg.get("backend", "")):
         saved = {k: v for k, v in saved.items() if k not in _PROVIDER_SETTINGS}
+    elif saved.get("api_key") and not backends.saved_key(saved, cfg.get("backend", "")):
+        # A key the file holds for another provider is not this choice's key:
+        # it is not carried along, so it cannot be checked, used or re-marked.
+        saved = {k: v for k, v in saved.items() if k not in _KEY_SETTINGS}
     merged = {**saved, **cfg}
     # An empty answer clears what was saved: a blank workspace id, and a key or
     # its override when the environment's key was chosen instead.
@@ -828,7 +859,7 @@ def persist_backend_choice(
     Returns whether the file was written. When it could not be, the choice is
     in use for this session and the user is told it was not saved.
     """
-    before = {k: v for k, v in vars(backends).items() if k.isupper()}
+    restore = _session_snapshot(cfg.get("backend", ""))
     applied = False
 
     def change(saved: dict[str, str]) -> dict[str, str]:
@@ -850,7 +881,7 @@ def persist_backend_choice(
             backends.apply_backend(
                 merged["backend"],
                 merged.get("model", ""),
-                merged.get("api_key", ""),
+                backends.saved_key(merged, merged["backend"]),
                 anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
                 saved_host=merged.get("ollama_host", ""),
                 saved=merged,  # judged by what is about to be saved
@@ -874,7 +905,7 @@ def persist_backend_choice(
             try:
                 change(backends.load_config())
             except BaseException:
-                vars(backends).update(before)
+                restore()
                 raise
         print(
             f"{YELLOW}Could not save to {backends.CONFIG_FILE}: {err}. "
@@ -882,7 +913,7 @@ def persist_backend_choice(
         )
         return False
     except BaseException:
-        vars(backends).update(before)
+        restore()  # an interrupt while waiting for the lock included
         raise
     return True
 
@@ -1147,7 +1178,7 @@ def _apply_credentials_for_model_fetch(
     backends.apply_backend(
         backend,
         merged.get("model", ""),
-        merged.get("api_key", ""),
+        backends.saved_key(merged, backend),
         anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
         saved_host=merged.get("ollama_host", ""),
         saved=merged,
@@ -1233,13 +1264,13 @@ def gather_backend_choice(
 ) -> dict[str, str] | None:
     """Ask for what a backend needs and return the choice to save, or None.
 
-    Key, then a check of the key, then the model. Nothing is written here, and
-    a choice that is cancelled or rejected leaves the session, environment key
-    included, as it was.
+    Key, then a check of the key, then the model. Nothing is written here,
+    and the session, environment key included, is left as it was whether a
+    choice comes back or not: the provider tried here is in use only while
+    its key is checked and its models are listed. persist_backend_choice()
+    is what switches the session, once the choice is saved.
     """
-    previous = {k: v for k, v in vars(backends).items() if k.isupper()}
-    key_env = backends.BACKEND_SPECS[backend].get("key_env", "")
-    prev_env = os.environ.get(key_env) if key_env else None
+    restore = _session_snapshot(backend)
     cfg: dict[str, str] = {"backend": backend}
     model = None
     try:
@@ -1252,13 +1283,9 @@ def gather_backend_choice(
             model = pick_model_interactive(backend)
     except (KeyboardInterrupt, EOFError):
         print()
+    finally:
+        restore()
     if model is None:
-        if key_env:
-            if prev_env is None:
-                os.environ.pop(key_env, None)
-            else:
-                os.environ[key_env] = prev_env
-        vars(backends).update(previous)
         return None
     cfg["model"] = model
     return cfg

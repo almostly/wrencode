@@ -1450,6 +1450,8 @@ class FirstRun(unittest.TestCase):
         configure.persist_backend_choice(
             {"backend": backends.AGENT_SDK_BACKEND, "model": "claude-x"}
         )
+        self.restart()  # from the file, where only the mark says whose key it is
+        self.assertEqual(backends.BACKEND, backends.AGENT_SDK_BACKEND)
         self.assertEqual(backends.API_KEY, "sk-ant")
         # Without a key there is no mark.
         configure.persist_backend_choice({"backend": "ollama", "model": "phi"})
@@ -1469,7 +1471,159 @@ class FirstRun(unittest.TestCase):
         self.restart()
         self.assertEqual(backends.API_KEY, "sk-or-env")
 
+    def test_setup_never_checks_or_keeps_a_key_marked_for_another_provider(self):
+        file = {
+            "backend": "openrouter",
+            "model": "a/b",
+            "api_key": "fake-openai",
+            "api_key_for": "openai",
+        }
+        for mark in ("openai", "", None, False, 7):  # a broken mark vouches for nothing
+            with self.subTest(mark=mark):
+                backends.save_config({**file, "api_key_for": mark})
+                before = backends.CONFIG_FILE.read_bytes()
+                self.assertEqual(backends.saved_key(self.raw(), "openrouter"), "")
+                checked = []
+
+                def check(seen=checked):
+                    """Note the key each check is made with; reject it."""
+                    seen.append(backends.API_KEY)
+                    return ("invalid", "no key")
+
+                with (  # Enter at every key prompt
+                    mock.patch("getpass.getpass", return_value=""),
+                    mock.patch.object(ui, "ask_secret", return_value=""),
+                    mock.patch.object(configure, "verify_api_key", check),
+                    mock.patch.object(
+                        configure, "pick_model_interactive", return_value="a/b"
+                    ),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    configure.setup_backend("openrouter")
+                self.assertNotIn("fake-openai", checked)
+                self.assertNotEqual(backends.API_KEY, "fake-openai")
+                self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+        # Entering a key for this provider replaces the other one, mark and all.
+        backends.save_config(file)
+        with (
+            mock.patch("getpass.getpass", return_value="sk-or-new"),
+            mock.patch.object(configure, "verify_api_key", return_value=("ok", "")),
+            mock.patch.object(configure, "pick_model_interactive", return_value="a/b"),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(configure.setup_backend("openrouter"))
+        self.assertEqual(
+            self.raw(), {**file, "api_key": "sk-or-new", "api_key_for": "openrouter"}
+        )
+        # And a merge never carries a foreign key along or marks it as its own.
+        merged = configure._merged({"backend": "openrouter", "model": "c/d"}, file)
+        self.assertEqual(merged, {"backend": "openrouter", "model": "c/d"})
+
+    # --- a provider switch leaves the session alone until it is saved ------------------
+
+    def test_an_interrupt_while_backend_waits_for_the_lock_keeps_the_old_provider(self):
+        backends.save_config(
+            {"backend": "openai", "model": "gpt-x", "api_key": "sk-openai"}
+        )
+        self.restart()
+        before = backends.CONFIG_FILE.read_bytes()
+        session = {k: v for k, v in vars(backends).items() if k.isupper()}
+        during = []
+
+        def pick(backend):
+            """Choose a model, noting which provider its list is asked of."""
+            during.append((backends.BACKEND, backends.API_KEY))
+            return "a/b"
+
+        names = configure.available_backends()
+        with (
+            mock.patch.object(sys, "stdin", mock.Mock(isatty=lambda: True)),
+            mock.patch.object(
+                ui, "pick_from_list", return_value=names.index("openrouter")
+            ),
+            mock.patch("getpass.getpass", return_value="sk-or"),
+            mock.patch.object(ui, "ask_secret", return_value="sk-or"),
+            mock.patch.object(configure, "verify_api_key", return_value=("ok", "")),
+            mock.patch.object(configure, "pick_model_interactive", pick),
+            mock.patch.object(backends, "_config_lock", side_effect=KeyboardInterrupt),
+            mock.patch.object(configure, "try_reload_model") as reload,
+            redirect_stdout(io.StringIO()) as out,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            configure.switch_backend_runtime()
+        self.assertEqual(during, [("openrouter", "sk-or")])  # tried, with its own key
+        reload.assert_not_called()
+        self.assertNotIn("Backend →", out.getvalue())
+        self.assertEqual(
+            {k: v for k, v in vars(backends).items() if k.isupper()}, session
+        )
+        self.assertNotIn("OPENROUTER_API_KEY", os.environ)
+        self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+        # Gathering a choice never switches the session by itself, even when it succeeds.
+        with (
+            mock.patch("getpass.getpass", return_value="sk-or"),
+            mock.patch.object(ui, "ask_secret", return_value="sk-or"),
+            mock.patch.object(configure, "verify_api_key", return_value=("ok", "")),
+            mock.patch.object(configure, "pick_model_interactive", pick),
+            redirect_stdout(io.StringIO()),
+        ):
+            cfg = configure.gather_backend_choice("openrouter", self.raw())
+        self.assertEqual(cfg["model"], "a/b")
+        self.assertEqual(
+            {k: v for k, v in vars(backends).items() if k.isupper()}, session
+        )
+        with redirect_stdout(io.StringIO()):  # saving it is what switches
+            self.assertTrue(configure.persist_backend_choice(cfg, self.raw()))
+        self.assertEqual((backends.BACKEND, backends.API_KEY), ("openrouter", "sk-or"))
+
     # --- a settings file that cannot be read is not written over ----------------------
+
+    def test_a_settings_link_to_a_missing_file_is_not_replaced(self):
+        from wrencode import app
+
+        backends.CONFIG_FILE.unlink(missing_ok=True)
+        backends.CONFIG_FILE.symlink_to(self.config / "elsewhere" / "config.json")
+        backends.apply_backend("ollama", "phi")
+        with redirect_stdout(io.StringIO()) as out:
+            app.handle_slash_command("/theme light", [], None)
+            self.assertFalse(
+                configure.persist_backend_choice({"backend": "ollama", "model": "q"})
+            )
+        self.addCleanup(ui.apply_theme, "")
+        said = strip_ansi(out.getvalue())
+        self.assertTrue(backends.CONFIG_FILE.is_symlink())
+        self.assertFalse(backends.CONFIG_FILE.exists())  # still pointing nowhere
+        self.assertEqual(said.count("link to a file that is not there"), 2)
+        self.assertNotIn("Saved", said)
+        # Once the target is there, the link is an ordinary settings file again.
+        (self.config / "elsewhere").mkdir()
+        (self.config / "elsewhere" / "config.json").write_text('{"theme": "dark"}')
+        self.assertEqual(
+            backends.update_config(lambda saved: {**saved, "a": "b"}),
+            {"theme": "dark", "a": "b"},
+        )
+
+    def test_an_empty_file_or_one_with_a_byte_order_mark_is_still_settings(self):
+        for nothing in ("", " \n\t"):
+            backends.CONFIG_FILE.write_text(nothing)
+            with redirect_stdout(io.StringIO()):
+                self.assertTrue(
+                    configure.persist_backend_choice(
+                        {"backend": "ollama", "model": "q"}
+                    )
+                )
+            self.assertEqual(self.raw(), {"backend": "ollama", "model": "q"})
+        backends.CONFIG_FILE.write_bytes(
+            b'\xef\xbb\xbf{"backend": "ollama", "model": "x"}'
+        )
+        self.assertEqual(backends.load_config(), {"backend": "ollama", "model": "x"})
+        backends.update_config(lambda saved: {**saved, "theme": "dark"})
+        self.assertEqual(self.raw()["model"], "x")
+        backends.CONFIG_FILE.write_bytes(b'{"backend": "\xff"}')  # not UTF-8
+        self.assertEqual(backends.load_config(), {})  # starts as if unset, no crash
+        with self.assertRaises(OSError):
+            backends.update_config(lambda saved: saved)
+        self.assertEqual(backends.CONFIG_FILE.read_bytes(), b'{"backend": "\xff"}')
 
     def test_an_unreadable_settings_file_is_left_as_it_is(self):
         from wrencode import app
@@ -1612,6 +1766,53 @@ class FirstRun(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.secret("ctrl_c", ask=lambda: ui.ask_text("id: "))
 
+    def test_other_keys_at_a_shown_prompt_edit_or_do_nothing(self):
+        def ask():
+            """Ask at a prompt that shows what is typed."""
+            return ui.ask_text("id: ")
+
+        # A key with no meaning here is ignored: it is not Escape.
+        answer, _ = self.secret("a", "other", "up", "b", "enter", ask=ask)
+        self.assertEqual(answer, "ab")
+        answer, screen = self.secret(*"ab cd", "ctrl_w", "e", "enter", ask=ask)
+        self.assertEqual(answer, "ab e")  # Ctrl+W takes the last word
+        self.assertIn("ab cd" + "\b \b" * 2 + "e", screen)
+        answer, screen = self.secret("日", "本", "backspace", "x", "enter", ask=ask)
+        self.assertEqual(answer, "日x")
+        self.assertIn("日本" + "\b \b" * 2 + "x", screen)  # two columns erased
+        answer, screen = self.secret("e", "\u0301", "backspace", "enter", ask=ask)
+        self.assertEqual(answer, "e")
+        self.assertNotIn("\b", screen)  # a mark takes no column of its own
+        # Ctrl+C at a question ends the line once and answers nothing.
+        answer, screen = self.secret(
+            "y", "ctrl_c", ask=lambda: ASK_LINE("q ", cancel=True)
+        )
+        self.assertEqual(answer, "")
+        # What a terminal really sends for Page Up, F5, Alt+b and a focus report.
+        for sent in (b"\x1b[5~", b"\x1b[15~", b"\x1bb", b"\x1b[I", b"\x1bOP"):
+            with self.subTest(sent=sent):
+                read, write = os.pipe()
+                self.addCleanup(os.close, read)
+                os.write(write, sent)
+                os.close(write)
+                self.assertEqual(ui._read_tty_key(read, unknown="other"), "other")
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        os.write(write, b"\x1b")
+        os.close(write)
+        self.assertEqual(
+            ui._read_tty_key(read, unknown="other"), "esc"
+        )  # Escape itself
+
+    def test_the_hidden_prompt_shows_nothing_of_what_is_typed(self):
+        answer, screen = self.secret(*"sk-Zq9", "backspace", "7", "paste:XyW", "enter")
+        self.assertEqual(answer, "sk-Zq7XyW")
+        self.assertEqual(screen, "key: \n")  # the prompt and the line end, nothing else
+
+    def test_what_was_typed_before_a_prompt_appears_is_kept(self):
+        self.secret("y", "enter", ask=lambda: ui.ask_text("id: "))
+        self.cbreak.assert_called_once_with(mock.ANY, termios.TCSADRAIN)
+
     def test_escape_at_the_custom_model_id_returns_to_the_list(self):
         backends.apply_backend("openai", "", "sk-x")
         live = ["gpt-5", "gpt-5-mini"]
@@ -1636,8 +1837,9 @@ class FirstRun(unittest.TestCase):
         model, _ = self.pick_model("openrouter", many, show_all, ESC, typed=[None])
         self.assertIsNone(model)  # Escape at "part of a name": the short list again
         self.assertEqual(len(self.shown), 2)
-        with mock.patch.object(ui, "ask_line", return_value=None):  # the Ollama address
-            self.assertEqual(firstrun._ask_host(), "")
+        with mock.patch.object(ui, "ask_line", return_value=None) as ask:
+            self.assertEqual(firstrun._ask_host(), "")  # the Ollama address
+        ask.assert_called_once_with(mock.ANY, cancel=True)  # Escape is offered
         old = {"backend": "ollama", "model": "phi"}
         backends.save_config(old)
         with (  # the workspace id: Escape leaves the step, and nothing is saved
@@ -2117,8 +2319,10 @@ class FirstRun(unittest.TestCase):
             mock.patch("sys.stdin", mock.Mock(isatty=lambda: True, fileno=lambda: 0)),
             mock.patch.object(termios, "tcgetattr", return_value=[]),
             mock.patch.object(termios, "tcsetattr") as restored,
-            mock.patch.object(tty, "setcbreak"),
-            mock.patch.object(ui, "_read_tty_key", side_effect=lambda fd: next(feed)),
+            mock.patch.object(tty, "setcbreak") as self.cbreak,
+            mock.patch.object(
+                ui, "_read_tty_key", side_effect=lambda fd, **how: next(feed)
+            ),
         ):
             try:
                 answer = (ask or (lambda: ui.ask_secret("key: ")))()

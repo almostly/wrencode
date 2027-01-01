@@ -1963,10 +1963,10 @@ def complete(
 def load_config() -> dict[str, str]:
     """Load saved backend config from CONFIG_FILE, or {} if absent/unreadable."""
     try:
-        with open(CONFIG_FILE) as f:
+        with open(CONFIG_FILE, encoding="utf-8-sig") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # ValueError: not JSON, or not UTF-8
         return {}
 
 
@@ -2001,9 +2001,11 @@ def saved_key(cfg: dict[str, str], backend: str) -> str:
     marked for another provider is never used here, whatever else the file
     says. A key with no mark, from an older version, is used as before.
     """
-    owner = cfg.get("api_key_for", "")
-    if owner and key_owner(owner) != key_owner(backend):
-        return ""
+    if "api_key_for" in cfg:
+        owner = cfg["api_key_for"]
+        # A mark that is there but is not a provider's name vouches for nothing.
+        if not isinstance(owner, str) or key_owner(owner) != key_owner(backend):
+            return ""
     return cfg.get("api_key", "")
 
 
@@ -2020,10 +2022,19 @@ def _read_config_strict() -> dict[str, str]:
     settings that are still there.
     """
     try:
-        with open(CONFIG_FILE) as f:
-            data = json.load(f)
+        with open(CONFIG_FILE, encoding="utf-8-sig") as f:
+            text = f.read()
+        # A file with nothing in it holds no settings to lose.
+        data = json.loads(text) if text.strip() else {}
     except FileNotFoundError:
-        return {}
+        if not CONFIG_FILE.is_symlink():
+            return {}
+        # A link whose target is missing (an unmounted volume, linked dotfiles
+        # not yet there) still stands for settings kept somewhere else.
+        raise OSError(
+            "the settings file is a link to a file that is not there; it was "
+            "left as it is. Fix or remove it to save settings again"
+        ) from None
     except (OSError, ValueError) as err:
         raise OSError(
             f"the settings file cannot be read ({err}); it was left as it is. "
