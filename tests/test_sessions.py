@@ -855,13 +855,30 @@ class TestProjectHistory(unittest.TestCase):
         )
 
     def test_approval_and_model_do_not_outlive_an_interrupted_connection_switch(self):
+        self.interrupted_switch_in_the_loop(again=False)
+
+    def test_prompt_refresh_interrupted_after_a_switch_is_tried_again(self):
+        self.interrupted_switch_in_the_loop(again=True)
+
+    def interrupted_switch_in_the_loop(self, again: bool) -> None:
+        """Run the real loop, with Ctrl-C as /connection commits its target.
+
+        With `again`, a second Ctrl-C lands while the loop rebuilds its prompt
+        for the new connection.
+        """
         with redirect_stdout(io.StringIO()):
             manager.command(["connect", "mini", "--backend", "ollama"])
             manager.command(["connect", "other", "--backend", "ollama"])
         os.environ["WRENCODE_WORKSPACE"] = str(self.root / "one")
         rebase = getattr(sessions.FileStore, "rebase", None)
         adopt = sessions.FileStore.adopt
-        armed, turns, loads = [], [], []
+        armed, turns, loads, second = [], [], [], []
+
+        def prompt():
+            if second:  # Ctrl-C while the loop catches up with the switch
+                second.clear()
+                signal.raise_signal(signal.SIGINT)
+            return f"for {manager.ACTIVE}"
 
         def load():
             loads.append(1)
@@ -872,6 +889,8 @@ class TestProjectHistory(unittest.TestCase):
                 result = real(self, *args, **kwargs)
                 if armed:  # Ctrl-C as the target's baseline is recorded
                     armed.clear()
+                    if again:
+                        second.append(True)
                     signal.raise_signal(signal.SIGINT)
                 return result
 
@@ -899,9 +918,7 @@ class TestProjectHistory(unittest.TestCase):
             mock.patch.object(app, "_setup_mcp"),
             mock.patch.object(app, "SHOW_USAGE", False),
             mock.patch.object(backends, "load_model", load),
-            mock.patch.object(
-                app, "build_system_prompt", side_effect=lambda: f"for {manager.ACTIVE}"
-            ),
+            mock.patch.object(app, "build_system_prompt", prompt),
             mock.patch.object(app, "run_agent_turn", turn),
             mock.patch.object(ui, "read_user_input", typed),
             mock.patch.object(sessions.FileStore, "adopt", interrupting(adopt)),
@@ -919,8 +936,9 @@ class TestProjectHistory(unittest.TestCase):
                 for patch in patches:
                     patch.stop()
         self.assertEqual(script, [], out.getvalue())
-        self.assertEqual(armed, [])  # the interrupt was raised
-        self.assertIn("(use /q to quit)", out.getvalue())  # and reached the loop
+        self.assertEqual(armed + second, [])  # the interrupts were raised
+        # and each reached the loop's own handler
+        self.assertEqual(out.getvalue().count("(use /q to quit)"), 2 if again else 1)
         self.assertEqual(
             turns,
             [

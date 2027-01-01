@@ -3273,9 +3273,15 @@ def main() -> None:
     while True:
         try:
             if _MODEL_SWITCHED:  # by /connection, even one interrupted at its end
-                _MODEL_SWITCHED = False
                 mlx_state = _MLX_STATE
-                system_prompt = build_system_prompt()
+                try:
+                    system_prompt = build_system_prompt()
+                except Exception:
+                    _MODEL_SWITCHED = False  # reported below; do not spin on it
+                    raise
+                # Only now: an interrupt before this point is tried again
+                # before any input is taken on the new connection.
+                _MODEL_SWITCHED = False
             user_input = ui.read_user_input(typing_hint)
             if not user_input:
                 continue
