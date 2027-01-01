@@ -15,8 +15,8 @@ import json
 import os
 import pathlib
 import re
-import secrets
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -2011,12 +2011,16 @@ def update_config(
         new = change(load_config())
         if new is None:
             return None
-        # Named before it exists, so that an interrupt at any point after this
-        # line, creation included, still finds and removes it.
-        name = CONFIG_DIR / f"config.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        # mkstemp makes a new private (0600) file under a name nothing else
+        # has, so what is removed on failure below is only ever this file.
+        handle, name = tempfile.mkstemp(dir=CONFIG_DIR, prefix="config.", suffix=".tmp")
         try:
-            handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(handle, "w") as f:  # private, only for this write
+            try:
+                f = os.fdopen(handle, "w")
+            except BaseException:
+                os.close(handle)
+                raise
+            with f:
                 json.dump(new, f, indent=2)
             os.replace(name, CONFIG_FILE)
         except BaseException:

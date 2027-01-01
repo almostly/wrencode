@@ -2794,13 +2794,12 @@ def _theme_command(cmd: str) -> None:
             backends.update_config(change)
         except OSError as err:
             ui.print_system(f"Could not save the theme: {err}")
-            ui.print_system(
-                f"Baseline {ui.THEME or 'dark'} (this session only; not saved)."
-            )
-            return
+            if ui.THEME_SOURCE == "saved":
+                ui.THEME_SOURCE = "session"  # and a later /theme says so too
     how = {
         "env": "from WRENCODE_THEME",
         "saved": "saved by /theme",
+        "session": "this session only; not saved",
         "terminal": "read from the terminal",
         "": "the default; the terminal did not say",
     }[ui.THEME_SOURCE]

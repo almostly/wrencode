@@ -1333,34 +1333,68 @@ class FirstRun(unittest.TestCase):
         self.assertEqual(backends.BACKEND, "chatgpt")  # in use all the same
         self.assertIn("The choice is in use for this session only.", out)
         self.assertNotIn("Saved to", out)
+        with redirect_stdout(theme):
+            app.handle_slash_command("/theme", [], None)  # asked again later
         said = strip_ansi(theme.getvalue())
+        self.assertEqual(said.count("this session only; not saved"), 2)
         self.assertIn("Could not save the theme: disk full", said)
         self.assertIn("this session only; not saved", said)
         self.assertNotIn("saved by /theme", said)
         self.assertEqual(self.saved(), {})
 
-    def test_an_interrupt_as_the_temp_file_is_created_leaves_none_behind(self):
-        real = os.open
-
-        def interrupted(path, *how, **more):
-            """Create the file, then be interrupted before the caller hears of it."""
-            handle = real(path, *how, **more)
-            if str(path).endswith(".tmp"):
-                os.close(handle)
-                raise KeyboardInterrupt
-            return handle
-
+    def test_a_file_or_link_already_at_a_temp_name_is_left_alone(self):
         backends.save_config({"backend": "ollama", "model": "phi"})
-        before = backends.CONFIG_FILE.read_bytes()
+        target = self.config / "elsewhere.txt"
+        target.write_text("not ours")
+        # Whatever way the temp name is made, the first two tries are taken.
+        taken = ["aaaa", "bbbb", f"{os.getpid()}.aaaa", f"{os.getpid()}.bbbb"]
+        for n, middle in enumerate(taken):
+            path = self.config / f"config.{middle}.tmp"
+            if n % 2:
+                path.symlink_to(target)
+            else:
+                path.write_text("someone else's")
+        before = sorted((p.name, p.is_symlink()) for p in self.config.glob("*.tmp"))
         with (
-            mock.patch("os.open", interrupted),
-            self.assertRaises(KeyboardInterrupt),
+            mock.patch.object(
+                tempfile, "_get_candidate_names", lambda: iter(["aaaa", "bbbb", "cccc"])
+            ),
+            mock.patch("secrets.token_hex", side_effect=["aaaa", "bbbb", "cccc"]),
+            contextlib.suppress(OSError),
         ):
             backends.update_config(lambda saved: {**saved, "theme": "dark"})
-        self.assertEqual(list(self.config.glob("*.tmp")), [])
-        self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
-        backends.update_config(lambda saved: {**saved, "theme": "dark"})  # lock is free
-        self.assertEqual(self.saved()["theme"], "dark")
+            backends.update_config(lambda saved: {**saved, "theme": "light"})
+        after = sorted((p.name, p.is_symlink()) for p in self.config.glob("*.tmp"))
+        self.assertEqual(after, before)  # every entry survives, and none is added
+        self.assertEqual(
+            (self.config / "config.aaaa.tmp").read_text(), "someone else's"
+        )
+        self.assertEqual(target.read_text(), "not ours")
+        self.assertEqual(self.saved()["theme"], "light")  # and the write went through
+
+    def test_the_temp_file_is_closed_and_removed_when_the_write_fails(self):
+        backends.save_config({"backend": "ollama", "model": "phi"})
+        before = backends.CONFIG_FILE.read_bytes()
+        opened = []
+        real = tempfile.mkstemp
+
+        def made(**how):
+            """Note the descriptor the temp file was opened on."""
+            opened.append(real(**how))
+            return opened[-1]
+
+        for failing in ("os.fdopen", "json.dump", "os.replace"):
+            with (
+                self.subTest(failing=failing),
+                mock.patch.object(tempfile, "mkstemp", made),
+                mock.patch(failing, side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                backends.update_config(lambda saved: {**saved, "theme": "dark"})
+            with self.assertRaises(OSError):
+                os.fstat(opened[-1][0])  # the descriptor was closed
+            self.assertEqual(list(self.config.glob("*.tmp")), [])
+            self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
 
     def test_the_same_provider_keeps_its_key_and_workspace(self):
         backends.save_config(
