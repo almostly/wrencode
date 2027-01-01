@@ -141,12 +141,17 @@ list. Only models the provider lists are offered or preselected. If a built-in
 default is no longer in the provider's list, wrencode leaves it out and says
 so, so that it can be reported.
 
-Escape goes back one step, at the hidden key prompt too. At the top it leaves
+Escape goes back one step, at the hidden key prompt and at the typed steps
+too (workspace ID, custom model ID, name filter, Ollama address). At the top it leaves
 without saving and prints how to start later. Colours follow the terminal, or dark when it does not say;
 `/theme light` changes that.
 
 The choice is saved to `~/.wrencode/config.json`. Use `/configure` inside
-wrencode to change it. The menu never appears when a configuration is saved,
+wrencode to change it. A saved key is stored with the provider it was entered
+for (`api_key_for`) and is never sent to another one; a key saved by an older
+version has no such mark and is used as before. If the file is there but
+cannot be read, wrencode does not write over it: it says so and keeps the
+change for the session only. The menu never appears when a configuration is saved,
 when `BACKEND` is set, with `-c NAME`, or without a terminal: a script with
 nothing configured gets an error that names `BACKEND`.
 Set `BACKEND` (and the matching API key) in the environment to override the
