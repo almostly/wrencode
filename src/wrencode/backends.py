@@ -163,7 +163,7 @@ def _env_api_key(backend: str, saved: dict[str, str] | None = None) -> str:
     if (
         cfg.get("backend") == backend
         and cfg.get("api_key_overrides_env")
-        and cfg.get("api_key")
+        and saved_key(cfg, backend)
     ):
         return ""
     return os.environ.get(key_env, "")
@@ -1994,8 +1994,53 @@ def _config_lock() -> Generator[None, None, None]:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def saved_key(cfg: dict[str, str], backend: str) -> str:
+    """Return the key saved in cfg, if it was saved for this backend's provider.
+
+    A key is saved with the provider it was entered for ("api_key_for"). One
+    marked for another provider is never used here, whatever else the file
+    says. A key with no mark, from an older version, is used as before.
+    """
+    owner = cfg.get("api_key_for", "")
+    if owner and key_owner(owner) != key_owner(backend):
+        return ""
+    return cfg.get("api_key", "")
+
+
+def key_owner(backend: str) -> str:
+    """Name the account a backend's key belongs to; backends sharing a key agree."""
+    return "anthropic" if backend in ANTHROPIC_KEY_BACKENDS else backend
+
+
+def _read_config_strict() -> dict[str, str]:
+    """Read the settings for an update: {} if there are none, OSError if unreadable.
+
+    load_config() treats a file it cannot read as empty, which is right for
+    starting up and wrong for an update: writing on top of it would replace
+    settings that are still there.
+    """
+    try:
+        with open(CONFIG_FILE) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as err:
+        raise OSError(
+            f"the settings file cannot be read ({err}); it was left as it is. "
+            "Fix or remove it to save settings again"
+        ) from None
+    if not isinstance(data, dict):
+        raise OSError(
+            "the settings file is not in the expected form; it was left as it "
+            "is. Fix or remove it to save settings again"
+        )
+    return data
+
+
 def update_config(
     change: Callable[[dict[str, str]], dict[str, str] | None],
+    *,
+    strict: bool = True,
 ) -> dict[str, str] | None:
     """Change the settings file in one step that other sessions cannot split.
 
@@ -2005,10 +2050,12 @@ def update_config(
     the user anything. The new content goes to a private file of its own and
     replaces the old one whole, so a reader or a failed write never sees half
     a file. Returns what was written, or None if nothing was. Raises OSError,
-    with the old file untouched, when the lock or the write fails.
+    with the old file untouched, when the lock or the write fails, or when
+    the file is there but cannot be read (unless `strict` is off, which is
+    for replacing the settings whole).
     """
     with _config_lock():
-        new = change(load_config())
+        new = change(_read_config_strict() if strict else load_config())
         if new is None:
             return None
         # mkstemp makes a new private (0600) file under a name nothing else
@@ -2033,7 +2080,7 @@ def update_config(
 def save_config(cfg: dict[str, str]) -> bool:
     """Replace the settings with cfg (owner-only file); False, with a note, if it fails."""
     try:
-        update_config(lambda _: cfg)
+        update_config(lambda _: cfg, strict=False)
     except OSError as err:
         print(f"{YELLOW}Could not save config to {CONFIG_FILE}: {err}{RESET}")
         return False

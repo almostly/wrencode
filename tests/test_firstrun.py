@@ -29,6 +29,7 @@ ESC = None  # what the picker returns for Escape
 MISSING_PACKAGES = configure.missing_packages
 DISCOVER_OLLAMA = configure.discover_ollama_models
 VERIFY_API_KEY = configure.verify_api_key
+ASK_LINE = ui.ask_line
 SRC = pathlib.Path(configure.__file__).resolve().parents[1]
 ROWS = 220  # rows in the table of key combinations
 MENU = ["ollama", "chatgpt", "claude", "key", "more"]
@@ -100,10 +101,20 @@ class FirstRun(unittest.TestCase):
         backends.BACKEND = ""
 
     def saved(self) -> dict:
-        """Return the saved config, or {} when nothing was written."""
+        """Return the saved config, or {} when nothing was written.
+
+        The mark saying which provider a key is for is checked here, once for
+        every test, and left out of what is returned.
+        """
         if not backends.CONFIG_FILE.exists():
             return {}
-        return json.loads(backends.CONFIG_FILE.read_text())
+        cfg = json.loads(backends.CONFIG_FILE.read_text())
+        owner = cfg.pop("api_key_for", None)
+        if "api_key" in cfg and cfg.get("backend") and owner is not None:
+            self.assertEqual(owner, backends.key_owner(cfg["backend"]))
+        if "api_key" not in cfg:
+            self.assertIsNone(owner)  # no key, no mark
+        return cfg
 
     def menu(self, *choices, run=firstrun.run) -> str:
         """Answer each picker in turn and return what was printed.
@@ -330,7 +341,9 @@ class FirstRun(unittest.TestCase):
             mock.patch.object(
                 configure, "verify_api_key", side_effect=lambda: next(checks)
             ),
-            mock.patch.object(ui, "ask_line", side_effect=lambda *a: next(answers)),
+            mock.patch.object(
+                ui, "ask_line", side_effect=lambda *a, **how: next(answers)
+            ),
             mock.patch.object(configure, "pick_model_interactive", return_value=model),
         ):
             run = self.leaves if leaves else self.menu
@@ -459,7 +472,7 @@ class FirstRun(unittest.TestCase):
                     mock.patch.object(
                         ui,
                         "ask_line",
-                        side_effect=lambda q, asked=asked, answer=answer: (
+                        side_effect=lambda q, asked=asked, answer=answer, **how: (
                             asked.append(q) or answer
                         ),
                     ),
@@ -1396,6 +1409,256 @@ class FirstRun(unittest.TestCase):
             self.assertEqual(list(self.config.glob("*.tmp")), [])
             self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
 
+    # --- a saved key says which provider it is for -------------------------------------
+
+    def raw(self) -> dict:
+        """Return the settings file exactly as saved, mark included."""
+        return json.loads(backends.CONFIG_FILE.read_text())
+
+    def test_a_key_is_saved_with_its_provider_and_never_read_as_anothers(self):
+        configure.persist_backend_choice(
+            {"backend": "openai", "model": "gpt-x", "api_key": "sk-openai"}
+        )
+        self.assertEqual(self.raw()["api_key_for"], "openai")
+        # The file is changed by hand, or by anything else, to another provider.
+        for backend in ("openrouter", "openai-compatible", "anthropic", "tinker"):
+            with self.subTest(backend=backend):
+                backends.save_config({**self.raw(), "backend": backend})
+                self.restart()
+                self.assertEqual(backends.BACKEND, backend)
+                self.assertNotEqual(backends.API_KEY, "sk-openai")
+                if backend != "anthropic":
+                    self.assertNotIn("sk-openai", repr(self.sent()[1]))
+                self.assertEqual(
+                    configure._api_key_for_backend(backend), backends.API_KEY
+                )
+        # A key from an older version has no mark and is used as before.
+        backends.save_config({"backend": "openai", "model": "m", "api_key": "sk-old"})
+        self.restart()
+        self.assertEqual(backends.API_KEY, "sk-old")
+        configure.persist_backend_choice({"backend": "openai", "model": "m2"})
+        self.assertNotIn("api_key_for", self.raw())  # not marked by a model change
+        configure.persist_backend_choice(
+            {"backend": "openai", "model": "m2", "api_key": "sk-old"}
+        )
+        self.assertEqual(self.raw()["api_key_for"], "openai")  # marked once chosen
+        # The two Anthropic backends share one key and one mark.
+        configure.persist_backend_choice(
+            {"backend": "anthropic", "model": "claude-x", "api_key": "sk-ant"}
+        )
+        self.assertEqual(self.raw()["api_key_for"], "anthropic")
+        configure.persist_backend_choice(
+            {"backend": backends.AGENT_SDK_BACKEND, "model": "claude-x"}
+        )
+        self.assertEqual(backends.API_KEY, "sk-ant")
+        # Without a key there is no mark.
+        configure.persist_backend_choice({"backend": "ollama", "model": "phi"})
+        self.assertEqual(self.raw(), {"backend": "ollama", "model": "phi"})
+
+    def test_a_marked_key_with_the_override_does_not_hide_the_environments_key(self):
+        backends.save_config(
+            {
+                "backend": "openrouter",
+                "model": "a/b",
+                "api_key": "sk-openai",
+                "api_key_for": "openai",
+                "api_key_overrides_env": "1",
+            }
+        )
+        os.environ["OPENROUTER_API_KEY"] = "sk-or-env"
+        self.restart()
+        self.assertEqual(backends.API_KEY, "sk-or-env")
+
+    # --- a settings file that cannot be read is not written over ----------------------
+
+    def test_an_unreadable_settings_file_is_left_as_it_is(self):
+        from wrencode import app
+
+        for damaged in ('{"backend": "openai", "api_key": "sk-kept"', "[1, 2]"):
+            with self.subTest(damaged=damaged):
+                backends.CONFIG_FILE.write_text(damaged)
+                before = backends.CONFIG_FILE.read_bytes()
+                backends.apply_backend("ollama", "phi")
+                with redirect_stdout(io.StringIO()) as out:
+                    app.handle_slash_command("/theme light", [], None)
+                    self.assertFalse(
+                        configure.persist_backend_choice(
+                            {"backend": "ollama", "model": "qwen"}
+                        )
+                    )
+                    with mock.patch.object(configure, "try_reload_model"):
+                        configure.switch_model_runtime("phi3")
+                self.addCleanup(ui.apply_theme, "")
+                said = strip_ansi(out.getvalue())
+                self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+                self.assertEqual(list(self.config.glob("*.tmp")), [])
+                self.assertGreaterEqual(said.count("it was left as it is"), 2)
+                self.assertIn("Fix or remove it", said)
+                self.assertIn("this session only", said)
+                self.assertEqual((backends.BACKEND, backends.MODEL), ("ollama", "phi3"))
+        with self.assertRaises(OSError):
+            backends.update_config(lambda saved: {**saved, "theme": "dark"})
+        self.assertTrue(backends.save_config({"backend": "ollama"}))  # a whole new file
+        self.assertEqual(self.saved(), {"backend": "ollama"})
+        backends.CONFIG_FILE.unlink()  # none at all is simply empty
+        self.assertEqual(
+            backends.update_config(lambda saved: {**saved, "a": "b"}), {"a": "b"}
+        )
+
+    # --- /model interrupted while it waits for the settings lock -----------------------
+
+    def test_an_interrupt_while_model_waits_for_the_lock_changes_nothing(self):
+        backends.save_config({"backend": "ollama", "model": "phi"})
+        self.restart()
+        before = backends.CONFIG_FILE.read_bytes()
+        with (
+            mock.patch.object(backends, "_config_lock", side_effect=KeyboardInterrupt),
+            mock.patch.object(configure, "try_reload_model") as reload,
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            configure.switch_model_runtime("qwen")
+        reload.assert_not_called()  # no new weights, so no new model name either
+        self.assertEqual(backends.MODEL, "phi")
+        self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+
+    # --- the Anthropic workspace --------------------------------------------------------
+
+    def test_the_model_list_asks_with_the_sessions_workspace(self):
+        backends.save_config(
+            {
+                "backend": "anthropic",
+                "model": "claude-x",
+                "api_key": "sk-default",
+                "anthropic_workspace_id": "wrk-default",
+            }
+        )
+        seen = []
+
+        def catalog(request, timeout=0):
+            """Answer the model list, noting the key and workspace it was asked with."""
+            sent = {k.lower(): v for k, v in request.header_items()}
+            seen.append((sent.get("x-api-key"), sent.get("anthropic-workspace-id")))
+            return contextlib.nullcontext(io.BytesIO(b'{"data": [{"id": "claude-x"}]}'))
+
+        self.addCleanup(configure._LIVE.clear)
+        # A named connection: its own key, and no workspace of the default account.
+        with (
+            mock.patch.object(manager, "ACTIVE", "work"),
+            mock.patch.object(backends, "BACKEND", "anthropic"),
+            mock.patch.object(backends, "API_KEY", "sk-connection"),
+            mock.patch.object(backends, "ANTHROPIC_WORKSPACE_ID", ""),
+            mock.patch.object(
+                backends, "ANTHROPIC_MODELS_CACHE", self.config / "none-1.json"
+            ),
+            mock.patch.object(configure, "open_url", catalog),
+        ):
+            configure.fetch_anthropic_models()
+        self.assertEqual(seen, [("sk-connection", None)])
+        self.restart()  # the default account itself still uses its saved workspace
+        with (
+            mock.patch.object(
+                backends, "ANTHROPIC_MODELS_CACHE", self.config / "none-2.json"
+            ),
+            mock.patch.object(configure, "open_url", catalog),
+        ):
+            configure.fetch_anthropic_models()
+        self.assertEqual(seen[-1], ("sk-default", "wrk-default"))
+
+    def test_a_workspace_from_the_environment_is_not_asked_for_again(self):
+        old = {"backend": "ollama", "model": "phi"}
+        backends.save_config(old)
+        os.environ["ANTHROPIC_WORKSPACE_ID"] = "wrk-stale"
+        checks = []
+
+        def check():
+            """Reject the workspace, noting what each check was sent with."""
+            checks.append(backends.ANTHROPIC_WORKSPACE_ID)
+            return ("invalid", "HTTP 400: workspace not found")
+
+        with (
+            mock.patch("getpass.getpass", return_value="sk-ant"),
+            mock.patch("builtins.input", side_effect=AssertionError("asked")),
+            mock.patch.object(ui, "ask_text", side_effect=AssertionError("asked")),
+            mock.patch.object(configure, "verify_api_key", check),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertFalse(configure.setup_backend("anthropic"))
+        self.assertEqual(checks, ["wrk-stale"])  # one check, not three with the same id
+        self.assertIn("comes from ANTHROPIC_WORKSPACE_ID", strip_ansi(out.getvalue()))
+        self.assertEqual(self.saved(), old)
+
+    # --- Escape at the plain text steps -------------------------------------------------
+
+    def test_escape_at_a_shown_prompt_goes_back_and_typing_is_echoed(self):
+        answer, screen = self.secret(
+            "a", "b", "backspace", "c", "enter", ask=lambda: ui.ask_text("id: ")
+        )
+        self.assertEqual(answer, "ac")
+        self.assertIn("id: ab\b \bc", screen)  # shown as typed, and erased
+        answer, screen = self.secret("x", "esc", ask=lambda: ui.ask_text("id: "))
+        self.assertIsNone(answer)
+        answer, _ = self.secret(
+            "x", "ctrl_u", "paste:y\x1bz", "enter", ask=lambda: ui.ask_text("")
+        )
+        self.assertEqual(answer, "yz")  # control characters in a paste are dropped
+        answer, _ = self.secret("esc", ask=lambda: ASK_LINE("q ", cancel=True))
+        self.assertIsNone(answer)
+        answer, _ = self.secret("n", "enter", ask=lambda: ASK_LINE("q ", cancel=True))
+        self.assertEqual(answer, "n")
+        with mock.patch("builtins.input", return_value=" typed "):  # no terminal
+            self.assertEqual(ui.ask_text("id: "), "typed")
+            self.assertEqual(ASK_LINE("q ", cancel=True), " typed ")
+        with self.assertRaises(KeyboardInterrupt):
+            self.secret("ctrl_c", ask=lambda: ui.ask_text("id: "))
+
+    def test_escape_at_the_custom_model_id_returns_to_the_list(self):
+        backends.apply_backend("openai", "", "sk-x")
+        live = ["gpt-5", "gpt-5-mini"]
+        custom = len(live)
+        with mock.patch.object(
+            ui, "ask_text", side_effect=[None, "my-model", ""]
+        ) as ask:
+            model, _ = self.pick_model("openai", live, custom, custom)
+            self.assertEqual(model, "my-model")  # Escape, the list again, then an id
+            self.assertEqual(len(self.shown), 2)
+            model, _ = self.pick_model("openai", live, custom)
+            self.assertEqual(model, "gpt-5")  # Enter on an empty line takes the default
+        self.assertEqual(ask.call_count, 3)
+
+    def test_escape_at_the_other_text_steps_goes_back(self):
+        backends.apply_backend("openrouter", "", "sk-x")
+        many = [*OPENROUTER, *(f"x/model-{n}" for n in range(12))]
+        self.pick_model("openrouter", many, ESC)
+        show_all = next(
+            n for n, o in enumerate(self.shown[0]) if o.startswith("Show all")
+        )
+        model, _ = self.pick_model("openrouter", many, show_all, ESC, typed=[None])
+        self.assertIsNone(model)  # Escape at "part of a name": the short list again
+        self.assertEqual(len(self.shown), 2)
+        with mock.patch.object(ui, "ask_line", return_value=None):  # the Ollama address
+            self.assertEqual(firstrun._ask_host(), "")
+        old = {"backend": "ollama", "model": "phi"}
+        backends.save_config(old)
+        with (  # the workspace id: Escape leaves the step, and nothing is saved
+            mock.patch("getpass.getpass", return_value="sk-ant"),
+            mock.patch.object(ui, "ask_text", return_value=None),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertFalse(configure.setup_backend("anthropic"))
+        self.assertEqual(self.saved(), old)
+        backends.save_config(old)
+        with (  # "Save it without checking?": Escape is a no
+            mock.patch("getpass.getpass", return_value="sk-x"),
+            mock.patch.object(ui, "ask_line", return_value=None),
+            mock.patch.object(
+                configure, "verify_api_key", return_value=("unknown", "timed out")
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertFalse(configure.setup_backend("openai"))
+        self.assertEqual(self.saved(), old)
+
     def test_the_same_provider_keeps_its_key_and_workspace(self):
         backends.save_config(
             {
@@ -1672,7 +1935,9 @@ class FirstRun(unittest.TestCase):
             mock.patch.object(configure, "_fetch_hosted_models", fetch),
             mock.patch.object(configure, "fetch_openai_models", fetch),
             mock.patch.object(ui, "pick_from_list", pick),
-            mock.patch.object(ui, "ask_line", side_effect=lambda *a: next(typed)),
+            mock.patch.object(
+                ui, "ask_line", side_effect=lambda *a, **how: next(typed)
+            ),
             redirect_stdout(io.StringIO()) as out,
         ):
             model = configure.pick_model_interactive(backend)
@@ -1839,8 +2104,11 @@ class FirstRun(unittest.TestCase):
 
     # --- the hidden key prompt --------------------------------------------------------
 
-    def secret(self, *keys):
-        """Type keys at the hidden prompt of a terminal; return (answer, screen)."""
+    def secret(self, *keys, ask=None):
+        """Type keys at a prompt of a terminal; return (answer, screen).
+
+        The hidden key prompt unless `ask` gives another one to call.
+        """
         feed = iter(keys)
         screen = io.StringIO()
         screen.isatty = lambda: True
@@ -1853,7 +2121,7 @@ class FirstRun(unittest.TestCase):
             mock.patch.object(ui, "_read_tty_key", side_effect=lambda fd: next(feed)),
         ):
             try:
-                answer = ui.ask_secret("key: ")
+                answer = (ask or (lambda: ui.ask_secret("key: ")))()
             finally:
                 restored.assert_called_once()  # the terminal is put back
         return answer, screen.getvalue()
@@ -1875,7 +2143,9 @@ class FirstRun(unittest.TestCase):
             self.leaves("key", 1)
         answers = iter(["sk-bad", None])  # Escape when asked again
         with (
-            mock.patch.object(ui, "ask_secret", side_effect=lambda *a: next(answers)),
+            mock.patch.object(
+                ui, "ask_secret", side_effect=lambda *a, **how: next(answers)
+            ),
             mock.patch.object(
                 configure,
                 "verify_api_key",

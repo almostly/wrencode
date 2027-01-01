@@ -344,12 +344,19 @@ def _api_key_for_backend(backend: str) -> str:
         return env_key
     cfg = backends.load_config()
     if cfg.get("backend") == backend:
-        return cfg.get("api_key", "")
+        return backends.saved_key(cfg, backend)
     return ""
 
 
 def _workspace_id_for_anthropic() -> str:
-    """Resolve Anthropic workspace id: env > active session > saved config."""
+    """Resolve Anthropic workspace id: the session's, else env > saved config.
+
+    A session on an Anthropic backend has already settled its workspace, for a
+    named connection included, and the model list must ask with that one: not
+    with the default account's saved workspace.
+    """
+    if backends.BACKEND in backends.ANTHROPIC_KEY_BACKENDS:
+        return backends.ANTHROPIC_WORKSPACE_ID
     if os.environ.get("ANTHROPIC_WORKSPACE_ID"):
         return os.environ["ANTHROPIC_WORKSPACE_ID"]
     if backends.ANTHROPIC_WORKSPACE_ID:
@@ -625,7 +632,9 @@ def _prompt_api_key_if_needed(
         _use_entered_key(key_env, key, cfg)
         return
     saved_key = (
-        existing.get("api_key", "") if existing.get("backend") == backend else ""
+        backends.saved_key(existing, backend)
+        if existing.get("backend") == backend
+        else ""
     )
     keep_hint = " (leave blank to keep saved key)" if saved_key else ""
     key = _ask_key(f"{BLUE}❯{RESET} {key_env}{keep_hint} (input hidden): ")
@@ -700,7 +709,9 @@ def _prompt_anthropic_workspace_if_needed(
         if saved
         else " (optional; required for multi-workspace keys)"
     )
-    raw = input(f"{BLUE}❯{RESET} Anthropic workspace id{keep_hint}: ").strip()
+    raw = ui.ask_text(f"{BLUE}❯{RESET} Anthropic workspace id{keep_hint}: ")
+    if raw is None:
+        raise EOFError  # Escape leaves the whole step, as at the key prompt
     if raw:
         cfg["anthropic_workspace_id"] = raw
     elif saved:
@@ -715,6 +726,7 @@ def _prompt_anthropic_workspace_if_needed(
 # before the environment's, its workspace, its server, its model.
 _PROVIDER_SETTINGS = (
     "api_key",
+    "api_key_for",
     "api_key_overrides_env",
     "anthropic_workspace_id",
     "ollama_host",
@@ -752,6 +764,15 @@ def _merged(cfg: dict[str, str], saved: dict[str, str]) -> dict[str, str]:
     if env_key and cfg.get("api_key") == env_key:
         del merged["api_key"]
         merged.pop("api_key_overrides_env", None)
+    # A key is saved with the provider it is for, so that it can never be read
+    # as another provider's, whatever happens to the rest of the file later.
+    # The mark is set when a key is part of the choice, which is when it has
+    # been entered or confirmed for this provider. A key from an older version
+    # that merely stays in the file stays unmarked: nothing here vouches for it.
+    if not merged.get("api_key"):
+        merged.pop("api_key_for", None)
+    elif cfg.get("api_key"):
+        merged["api_key_for"] = backends.key_owner(merged["backend"])
     return merged
 
 
@@ -776,7 +797,7 @@ def _file_describes_session(saved: dict[str, str]) -> bool:
         backends.apply_backend(
             saved["backend"],
             saved.get("model", ""),
-            saved.get("api_key", ""),
+            backends.saved_key(saved, saved["backend"]),
             anthropic_workspace_id=saved.get("anthropic_workspace_id", ""),
             saved_host=saved.get("ollama_host", ""),
             saved=saved,
@@ -995,20 +1016,25 @@ def pick_model_interactive(backend: str) -> str | None:
             if picked is None:
                 continue  # Escape there comes back to the short list
             return picked
-        break
-    if choice == CUSTOM_MODEL_OPTION:
-        default = spec["model"] if spec["model"] in real or not real else real[0]
-        custom = input(f"{BLUE}❯{RESET} model id [{default}]: ").strip()
-        return custom or default
-    return choice
+        if choice == CUSTOM_MODEL_OPTION:
+            default = spec["model"] if spec["model"] in real or not real else real[0]
+            custom = ui.ask_text(f"{BLUE}❯{RESET} model id [{default}]: ")
+            if custom is None:
+                continue  # Escape: back to the list
+            return custom or default
+        return choice
 
 
 def _pick_from_all(backend: str, models: list[str]) -> str | None:
     """Offer every model, narrowed first by part of a name when there are many."""
     while True:
         part = ui.ask_line(
-            f"Part of a name to narrow {len(models)} models, or Enter for all: "
-        ).strip()
+            f"Part of a name to narrow {len(models)} models, or Enter for all: ",
+            cancel=True,
+        )
+        if part is None:
+            return None  # Escape: back to the short list
+        part = part.strip()
         matches = [m for m in models if part.lower() in m.lower()]
         if matches:
             break
@@ -1083,8 +1109,6 @@ def switch_model_runtime(model_id: str = "") -> Any:
         return try_reload_model()
     if os.environ.get("MODEL"):
         print(f"{YELLOW}MODEL env var overrides saved choice.{RESET}")
-    else:
-        backends.MODEL = model
     why = ""
     if os.environ.get("BACKEND"):
         why = "BACKEND is set, so the saved default was left as it is."
@@ -1095,10 +1119,14 @@ def switch_model_runtime(model_id: str = "") -> Any:
             return None
         return {**saved, "model": model}
 
+    # The live model changes only after the wait for the lock: an interrupt
+    # during that wait leaves the session, loaded weights included, as it was.
     try:
         written = backends.update_config(change)
     except OSError as err:
         written, why = None, f"Could not save to {backends.CONFIG_FILE}: {err}."
+    if not os.environ.get("MODEL"):
+        backends.MODEL = model
     if written is not None:
         ui.print_system(f"✓ Model → {backends.MODEL}")
         return try_reload_model()
@@ -1152,7 +1180,8 @@ def _credential_accepted(
                 ui.print_system("Nothing was saved: there is no one to ask.")
                 return False
             # Only a plain yes saves a credential nobody has checked.
-            answer = ui.ask_line("Save it without checking? y/n [n] ").strip().lower()
+            answer = ui.ask_line("Save it without checking? y/n [n] ", cancel=True)
+            answer = (answer or "").strip().lower()  # Escape is a no
             if answer not in ("y", "yes"):
                 ui.print_system("Nothing was saved.")
                 return False
@@ -1173,9 +1202,17 @@ def _credential_accepted(
         if not sys.stdin.isatty() or attempt == 2:
             return False
         if backend in backends.ANTHROPIC_KEY_BACKENDS and "workspace" in detail.lower():
-            ws = input(
+            if os.environ.get("ANTHROPIC_WORKSPACE_ID"):
+                # The environment's value is the one sent, so one typed here
+                # would change nothing: say so instead of asking.
+                print(
+                    f"{YELLOW}The workspace comes from ANTHROPIC_WORKSPACE_ID in "
+                    f"the environment. Change or unset it, then try again.{RESET}"
+                )
+                return False
+            ws = ui.ask_text(
                 f"{BLUE}❯{RESET} Anthropic workspace id (from Settings → Workspaces): "
-            ).strip()
+            )
             if not ws:
                 return False
             cfg["anthropic_workspace_id"] = ws
@@ -1341,7 +1378,7 @@ def resolve_configuration(*, interactive: bool = True) -> None:
         key_missing = (
             spec["kind"] in backends.KEYED_KINDS
             and not backends._env_api_key(backend)
-            and not cfg.get("api_key")
+            and not backends.saved_key(cfg, backend)
         )
         if key_missing and interactive and sys.stdin.isatty():
             print(
@@ -1353,7 +1390,7 @@ def resolve_configuration(*, interactive: bool = True) -> None:
         backends.apply_backend(
             backend,
             cfg.get("model", ""),
-            cfg.get("api_key", ""),
+            backends.saved_key(cfg, backend),
             anthropic_workspace_id=cfg.get("anthropic_workspace_id", ""),
             saved_host=cfg.get("ollama_host", ""),
         )

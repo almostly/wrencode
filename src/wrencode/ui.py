@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, overload
 
 from . import permissions
 
@@ -1124,27 +1124,51 @@ def loader_paused() -> Generator[None]:
             handle.resume()
 
 
+@overload
 def ask_line(prompt: str) -> str:
-    """Read one short answer at a plain prompt (y/n questions at startup)."""
+    """Without `cancel` the answer is always text."""
+
+
+@overload
+def ask_line(prompt: str, *, cancel: Literal[False]) -> str:
+    """Without `cancel` the answer is always text."""
+
+
+@overload
+def ask_line(prompt: str, *, cancel: Literal[True]) -> str | None:
+    """With `cancel`, None means Escape."""
+
+
+def ask_line(prompt: str, *, cancel: bool = False) -> str | None:
+    """Read one short answer at a plain prompt (y/n questions at startup).
+
+    With `cancel`, Escape returns None where the terminal can be read key by
+    key; without it there is no Escape and the answer is always text.
+    """
+    shown = f"{BRIGHT_CYAN}❯{RESET} {prompt}" if colors_enabled() else f"❯ {prompt}"
     with loader_paused():
         try:
-            return input(
-                f"{BRIGHT_CYAN}❯{RESET} {prompt}" if colors_enabled() else f"❯ {prompt}"
-            )
+            if cancel:
+                try:
+                    return _read_keys(shown, echo=True)
+                except _NoTerminal:
+                    pass
+            return input(shown)
         except (EOFError, KeyboardInterrupt):
             print()
             return ""
 
 
-def ask_secret(prompt: str) -> str | None:
-    """Read a key without showing it. None means Escape: go back.
+class _NoTerminal(Exception):
+    """The terminal cannot be read key by key here."""
+
+
+def _read_keys(prompt: str, echo: bool) -> str | None:
+    """Read one line key by key; None means Escape. Raises _NoTerminal.
 
     Enter ends it, Backspace and Ctrl+U edit, Ctrl+C interrupts as anywhere
-    else. Where the terminal cannot be read key by key (no terminal, Windows),
-    this is getpass, and only Enter on an empty line goes back.
+    else. With `echo` the text is shown as it is typed.
     """
-    import getpass
-
     try:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise OSError
@@ -1154,7 +1178,14 @@ def ask_secret(prompt: str) -> str | None:
         fd = sys.stdin.fileno()
         old = termios.tcgetattr(fd)
     except (ImportError, OSError, ValueError):
-        return getpass.getpass(prompt).strip()
+        raise _NoTerminal from None
+
+    def show(text: str) -> None:
+        """Write to the screen at once, when the line is being echoed."""
+        if echo:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+
     sys.stdout.write(prompt)
     sys.stdout.flush()
     typed = ""
@@ -1169,16 +1200,48 @@ def ask_secret(prompt: str) -> str | None:
             if key == "ctrl_c":
                 raise KeyboardInterrupt
             if key == "backspace":
+                if typed:
+                    show("\b \b")
                 typed = typed[:-1]
             elif key == "ctrl_u":
+                show("\b \b" * len(typed))
                 typed = ""
             elif key.startswith("paste:"):
-                typed += key[6:]
+                added = "".join(c for c in key[6:] if c.isprintable())
+                show(added)
+                typed += added
             elif len(key) == 1 and key.isprintable():
+                show(key)
                 typed += key
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         print()
+
+
+def ask_secret(prompt: str) -> str | None:
+    """Read a key without showing it. None means Escape: go back.
+
+    Where the terminal cannot be read key by key (no terminal, Windows), this
+    is getpass, and only Enter on an empty line goes back.
+    """
+    import getpass
+
+    try:
+        return _read_keys(prompt, echo=False)
+    except _NoTerminal:
+        return getpass.getpass(prompt).strip()
+
+
+def ask_text(prompt: str) -> str | None:
+    """Read a short answer that is shown as typed. None means Escape: go back.
+
+    Where the terminal cannot be read key by key this is input(), and there
+    is no Escape: what Enter on an empty line means is up to the caller.
+    """
+    try:
+        return _read_keys(prompt, echo=True)
+    except _NoTerminal:
+        return input(prompt).strip()
 
 
 def read_feedback_line() -> str:

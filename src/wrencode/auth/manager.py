@@ -95,7 +95,7 @@ def select(alias: str, *, load: bool = False) -> Any:
         backends.apply_backend(
             backend,
             data.get("model", ""),
-            saved.get("api_key", ""),
+            backends.saved_key(saved, backend),
             saved.get("anthropic_workspace_id", ""),
             connection=data,
         )
@@ -138,7 +138,7 @@ def status() -> None:
         key = spec.get("key_env")
         if key and (
             os.environ.get(key)
-            or (saved.get("backend") == backend and saved.get("api_key"))
+            or (saved.get("backend") == backend and backends.saved_key(saved, backend))
         ):
             print(f"{backend}  API key configured")
     if os.getenv("AWS_PROFILE") or os.getenv("AWS_ACCESS_KEY_ID"):
