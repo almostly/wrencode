@@ -1196,8 +1196,11 @@ def _read_keys(prompt: str, echo: bool) -> str | None:
         import tty
 
         fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
     except (ImportError, OSError, ValueError):
+        raise _NoTerminal from None
+    try:
+        old = termios.tcgetattr(fd)
+    except termios.error:  # it says it is a terminal, and cannot be set as one
         raise _NoTerminal from None
 
     def show(text: str) -> None:
