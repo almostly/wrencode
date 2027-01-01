@@ -13,6 +13,7 @@ import pathlib
 import platform
 import re
 import shutil
+import stat
 import sys
 import time
 import urllib.error
@@ -1476,16 +1477,137 @@ def resolve_configuration(*, interactive: bool = True) -> None:
 # -----------------------------------------------------------------------------------------------
 # Uninstall
 # -----------------------------------------------------------------------------------------------
+# What the settings folder holds, in the user's words, by the names kept there.
+_SAVED_STATE = (
+    ("settings and any saved API key", ("config.json",)),
+    ("sign-ins and connections", ("auth", "connections", "keyrefs")),
+    ("conversations", ("sessions", "history", "history.json")),
+    ("references to Agent SDK sessions", ("agent_sdk_sessions.json",)),
+    ("permissions and MCP settings", ("permissions.json", "mcp.json")),
+)
+
+
+def _saved_state(folder: pathlib.Path) -> list[str]:
+    """Describe what is in the settings folder, one line for each kind of thing."""
+    entries = list(folder.iterdir())
+    links = sorted(entry.name for entry in entries if entry.is_symlink())
+    present = {entry.name for entry in entries} - set(links)
+    lines = [what for what, names in _SAVED_STATE if present.intersection(names)]
+    known = {name for _, names in _SAVED_STATE for name in names}
+    if others := len(present - known):
+        lines.append(f"everything else kept there ({others} more)")
+    if links:
+        lines.append(f"links: {ui.visible(', '.join(links))}")
+    return lines
+
+
+def _same_folder(folder: pathlib.Path, seen: tuple[int, int]) -> bool:
+    """Say whether the settings path still leads to the folder that was listed."""
+    try:
+        now = os.stat(folder)
+        return (
+            os.path.realpath(backends.CONFIG_DIR) == str(folder)
+            and (now.st_dev, now.st_ino) == seen
+        )
+    except OSError:
+        return False
+
+
+def _is_link(path: pathlib.Path) -> bool:
+    """Say whether a path is a link to somewhere else, not a folder of its own.
+
+    A symlink, or on Windows a directory junction or any other reparse point,
+    which is_symlink() does not report.
+    """
+    try:
+        attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+    except OSError:
+        return False
+    return path.is_symlink() or bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _typed_delete() -> bool:
+    """Ask for the word delete on a line of its own; anything else is a no.
+
+    One ordinary line, so that nothing is interpreted on the way: a line with
+    any other character in it, Escape included, keeps everything. What was
+    typed before the question is dropped first where the terminal allows it.
+    """
+    try:
+        import termios
+
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (ImportError, OSError, ValueError):
+        pass
+    sys.stdout.write("Type delete to delete all of this, or press Enter to keep it: ")
+    sys.stdout.flush()
+    try:
+        line = sys.stdin.readline()
+    except KeyboardInterrupt:
+        line = ""
+    if not line.endswith("\n"):
+        print()
+    return line.strip().lower() == "delete"
+
+
 def uninstall() -> None:
-    """Delete saved state and print how to remove the program for this install."""
-    if backends.CONFIG_DIR.exists():
-        try:
-            shutil.rmtree(backends.CONFIG_DIR)
-            ui.print_system(f"✓ Removed saved config {backends.CONFIG_DIR}")
-        except OSError as err:
-            print(f"{YELLOW}Could not remove {backends.CONFIG_DIR}: {err}{RESET}")
+    """Delete saved state, after asking, and print how to remove the program.
+
+    Nothing is deleted unless the word delete is typed at the question,
+    nothing when there is no terminal to ask in, nothing when the settings
+    folder is a link, and nothing if it is no longer the folder that was listed.
+    """
+    link = backends.CONFIG_DIR
+    if _is_link(link):
+        print(
+            f"{YELLOW}Nothing was deleted: {link} is a link to "
+            f"{ui.visible(os.path.realpath(link))}. Remove the link or what "
+            f"it points to yourself.{RESET}"
+        )
+        raise SystemExit(1)
+    if not link.exists():
+        ui.print_system(f"No saved config at {link}")
     else:
-        ui.print_system(f"No saved config at {backends.CONFIG_DIR}")
+        # The folder is resolved once; that one is listed, checked and deleted.
+        folder = pathlib.Path(os.path.realpath(link))
+        try:
+            found = os.stat(folder)
+            kinds = _saved_state(folder)
+        except OSError as err:
+            print(f"{YELLOW}Could not read {folder}: {err.strerror or err}{RESET}")
+            raise SystemExit(1) from None
+        ui.print_system(f"This deletes {folder} and everything in it:")
+        for kind in kinds or ["(the folder is empty)"]:
+            print(f"  - {kind}")
+        if (folder / "keyrefs").exists():
+            print(f"{DIM}  Keys kept in the system keyring are not removed.{RESET}")
+        print(f"{DIM}  It cannot be undone.{RESET}")
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            ui.print_system(
+                "Nothing was deleted: there is no terminal to ask in. "
+                "Run it again in a terminal."
+            )
+            raise SystemExit(1)
+        if not _typed_delete():
+            ui.print_system("Nothing was deleted.")
+        elif not _same_folder(folder, (found.st_dev, found.st_ino)):
+            print(
+                f"{YELLOW}Nothing was deleted: {link} no longer leads to the "
+                f"folder that was listed.{RESET}"
+            )
+            raise SystemExit(1)
+        else:
+            try:
+                # By the path as given: rmtree refuses a link there itself.
+                shutil.rmtree(link)
+            except OSError as err:
+                print(
+                    f"{YELLOW}The deletion did not finish: "
+                    f"{err.strerror or err}. Some files may already be gone; "
+                    f"look in {folder}.{RESET}"
+                )
+                raise SystemExit(1) from None
+            ui.print_system(f"✓ Removed saved config {folder}")
 
     ui.print_system("To remove the program itself:")
     if is_frozen():

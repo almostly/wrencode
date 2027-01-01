@@ -3408,7 +3408,9 @@ def print_help() -> None:
         "--verify CMD         with -p: CMD must pass when the agent finishes, else it retries"
     )
     print("--yes, --auto-approve  auto-approve writes/commands (WRENCODE_AUTO_APPROVE)")
-    print("--uninstall   use alone: remove saved config, including conversations")
+    print(
+        "--uninstall   use alone: remove saved config and conversations, after asking"
+    )
     print("--version, -V print version and exit")
     print("--help, -h    show this help\n")
     print("Subcommands:")
