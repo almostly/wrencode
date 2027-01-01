@@ -251,9 +251,10 @@ class TestModelPicker(unittest.TestCase):
                 self.assertEqual(backends.MODEL, "pinned")
 
     def test_switch_model_direct_id(self):
-        backends.apply_backend("anthropic", model="claude-haiku-4-5-20251001")
         self._orig = os.environ.pop("ANTHROPIC_API_KEY", None)
-        os.environ["ANTHROPIC_API_KEY"] = "sk-test"
+        os.environ["ANTHROPIC_API_KEY"] = "sk-test"  # before the session starts:
+        # /model changes the model only, and does not look for a key again
+        backends.apply_backend("anthropic", model="claude-haiku-4-5-20251001")
         self._orig_config = backends.CONFIG_FILE
         self._tmp = tempfile.mkdtemp()
         backends.CONFIG_FILE = pathlib.Path(self._tmp) / "config.json"

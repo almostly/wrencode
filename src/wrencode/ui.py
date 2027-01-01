@@ -1136,6 +1136,51 @@ def ask_line(prompt: str) -> str:
             return ""
 
 
+def ask_secret(prompt: str) -> str | None:
+    """Read a key without showing it. None means Escape: go back.
+
+    Enter ends it, Backspace and Ctrl+U edit, Ctrl+C interrupts as anywhere
+    else. Where the terminal cannot be read key by key (no terminal, Windows),
+    this is getpass, and only Enter on an empty line goes back.
+    """
+    import getpass
+
+    try:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise OSError
+        import termios
+        import tty
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+    except (ImportError, OSError, ValueError):
+        return getpass.getpass(prompt).strip()
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    typed = ""
+    try:
+        tty.setcbreak(fd)
+        while True:
+            key = _read_tty_key(fd)
+            if key == "enter":
+                return typed.strip()
+            if key in ("esc", "ctrl_d", ""):
+                return None
+            if key == "ctrl_c":
+                raise KeyboardInterrupt
+            if key == "backspace":
+                typed = typed[:-1]
+            elif key == "ctrl_u":
+                typed = ""
+            elif key.startswith("paste:"):
+                typed += key[6:]
+            elif len(key) == 1 and key.isprintable():
+                typed += key
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        print()
+
+
 def read_feedback_line() -> str:
     """Read decline feedback after choosing n in the approval picker."""
     with loader_paused():
@@ -1753,7 +1798,9 @@ def _clip(text: str, width: int) -> str:
     return "".join(out)
 
 
-def _pick_with_arrows(title: str, labels: list[str], initial: int) -> int | None:
+def _pick_with_arrows(
+    title: str, labels: list[str], initial: int, escape: str = "cancels"
+) -> int | None:
     """Let the user choose with arrows, Enter or digits, or cancel with Escape or q.
 
     The arrow-key menu behind pick_from_list: ↑↓ move, Enter picks, Esc or q cancels, a
@@ -1772,7 +1819,7 @@ def _pick_with_arrows(title: str, labels: list[str], initial: int) -> int | None
     )  # a wrapped row would break the redraw
     rows = [_clip(label, width) for label in labels]
     if title:
-        print(f"{BOLD}{title}{RESET}  {DIM}↑↓ Enter · Esc cancels{RESET}")
+        print(f"{BOLD}{title}{RESET}  {DIM}↑↓ Enter · Esc {escape}{RESET}")
 
     def draw(first: bool) -> None:
         """Redraw the picker rows with the current selection highlighted."""
@@ -1817,6 +1864,7 @@ def pick_from_list(
     *,
     labels: list[str] | None = None,
     initial_index: int = 0,
+    escape: str = "cancels",
 ) -> int | None:
     """Pick an option with arrow keys on a terminal or a numbered prompt otherwise.
 
@@ -1829,7 +1877,7 @@ def pick_from_list(
     labels = labels if labels is not None else options
     initial_index = max(0, min(initial_index, len(options) - 1))
     if sys.stdin.isatty() and sys.stdout.isatty():
-        return _pick_with_arrows(title, labels, initial_index)
+        return _pick_with_arrows(title, labels, initial_index, escape)
     print()
     if title:
         print_system(title)

@@ -16,12 +16,13 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -72,12 +73,18 @@ NATIVE_TOOL_BACKENDS: frozenset[str] = (
 _DEFAULT_OPENAI_FORMAT = OPENAI_FORMAT_BACKENDS
 PROFILE = ModelProfile()
 OLLAMA_OVERRIDE = ""
+# A host chosen in setup and kept in the config file. OLLAMA_HOST, when set,
+# comes before it, as every environment setting comes before a saved one.
+OLLAMA_SAVED = ""
 
 
 def ollama_host() -> str:
     """Resolve the selected connection before falling back to the environment."""
     return (
-        OLLAMA_OVERRIDE or os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+        OLLAMA_OVERRIDE
+        or os.environ.get("OLLAMA_HOST")
+        or OLLAMA_SAVED
+        or "http://localhost:11434"
     ).rstrip("/")
 
 
@@ -141,16 +148,18 @@ def _openai_compatible_base() -> str:
     return base.rstrip("/").removesuffix("/chat/completions")
 
 
-def _env_api_key(backend: str) -> str:
+def _env_api_key(backend: str, saved: dict[str, str] | None = None) -> str:
     """Resolve the backend key, honoring a saved override before environment keys.
 
     The backend's key from the environment (or .env), unless /configure saved a key that
-    should override it (config "api_key_overrides_env").
+    should override it (config "api_key_overrides_env"). `saved` is the config
+    to judge by: the file, or a choice about to be written to it, so that what
+    is checked now is what the file will give at the next start.
     """
     key_env = BACKEND_SPECS[backend].get("key_env", "")
     if not key_env:
         return ""
-    cfg = load_config()
+    cfg = load_config() if saved is None else saved
     if (
         cfg.get("backend") == backend
         and cfg.get("api_key_overrides_env")
@@ -167,6 +176,8 @@ def apply_backend(
     anthropic_workspace_id: str = "",
     *,
     connection: dict[str, Any] | None = None,
+    saved_host: str = "",
+    saved: dict[str, str] | None = None,
 ) -> None:
     """Set the module-level backend globals from a backend name plus overrides.
 
@@ -177,7 +188,7 @@ def apply_backend(
     """
     global BACKEND, MODEL, API_KEY, API_BASE, AWS_REGION, LOCAL_PORT
     global ANTHROPIC_WORKSPACE_ID, PROFILE, CONTEXT_TOKENS
-    global OPENAI_FORMAT_BACKENDS, NATIVE_TOOL_BACKENDS, OLLAMA_OVERRIDE
+    global OPENAI_FORMAT_BACKENDS, NATIVE_TOOL_BACKENDS, OLLAMA_OVERRIDE, OLLAMA_SAVED
     spec = BACKEND_SPECS[backend]
     path = os.environ.get("WRENCODE_PROFILE", "")
     profile = load_profile(path)
@@ -196,6 +207,7 @@ def apply_backend(
     if path:
         profile.validate(backend, selected, backend in native_tools)
     OLLAMA_OVERRIDE = (connection or {}).get("host", "")
+    OLLAMA_SAVED = saved_host if backend == "ollama" else ""
     PROFILE = profile
     OPENAI_FORMAT_BACKENDS = native
     NATIVE_TOOL_BACKENDS = native_tools
@@ -208,7 +220,7 @@ def apply_backend(
         else ""
     )
     if spec["kind"] in KEYED_KINDS:
-        API_KEY = _env_api_key(backend) or api_key or ""
+        API_KEY = _env_api_key(backend, saved) or api_key or ""
         API_BASE = spec["api_base"]
         if backend == "tinker" and os.environ.get("TINKER_BASE_URL"):
             base = (
@@ -230,7 +242,7 @@ def apply_backend(
         API_BASE = f"{base}/v1/chat/completions"
     elif backend == "openai-compatible":
         # vLLM and llama-server accept any key unless started with one.
-        API_KEY = _env_api_key(backend) or api_key or "EMPTY"
+        API_KEY = _env_api_key(backend, saved) or api_key or "EMPTY"
         API_BASE = f"{_openai_compatible_base()}/chat/completions"
     elif backend == "local":
         LOCAL_PORT = os.environ.get("LOCAL_PORT", "8082")
@@ -1958,17 +1970,74 @@ def load_config() -> dict[str, str]:
         return {}
 
 
-def save_config(cfg: dict[str, str]) -> None:
-    """Persist backend config to CONFIG_FILE with owner-only (0600) permissions."""
+@contextlib.contextmanager
+def _config_lock() -> Generator[None, None, None]:
+    """Hold the settings lock across processes; OSError if it cannot be had."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with (CONFIG_DIR / "config.lock").open("a+") as handle:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)  # gives up after ~10 s
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def update_config(
+    change: Callable[[dict[str, str]], dict[str, str] | None],
+) -> dict[str, str] | None:
+    """Change the settings file in one step that other sessions cannot split.
+
+    Under a lock shared by every wrencode process: read the file, hand it to
+    `change`, and write what that returns. `change` decides on the file as it
+    is at that moment and may return None to leave it alone; it must not ask
+    the user anything. The new content goes to a private file of its own and
+    replaces the old one whole, so a reader or a failed write never sees half
+    a file. Returns what was written, or None if nothing was. Raises OSError,
+    with the old file untouched, when the lock or the write fails.
+    """
+    with _config_lock():
+        new = change(load_config())
+        if new is None:
+            return None
+        # mkstemp makes a new private (0600) file under a name nothing else
+        # has, so what is removed on failure below is only ever this file.
+        handle, name = tempfile.mkstemp(dir=CONFIG_DIR, prefix="config.", suffix=".tmp")
+        try:
+            try:
+                f = os.fdopen(handle, "w")
+            except BaseException:
+                os.close(handle)
+                raise
+            with f:
+                json.dump(new, f, indent=2)
+            os.replace(name, CONFIG_FILE)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(name)
+            raise
+        return new
+
+
+def save_config(cfg: dict[str, str]) -> bool:
+    """Replace the settings with cfg (owner-only file); False, with a note, if it fails."""
     try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = CONFIG_FILE.with_suffix(".json.tmp")
-        with open(tmp, "w") as f:
-            json.dump(cfg, f, indent=2)
-        os.chmod(tmp, 0o600)
-        tmp.replace(CONFIG_FILE)
+        update_config(lambda _: cfg)
     except OSError as err:
         print(f"{YELLOW}Could not save config to {CONFIG_FILE}: {err}{RESET}")
+        return False
+    return True
 
 
 def _catalog_model_ids(data: Any, collection: str, field: str) -> list[str]:

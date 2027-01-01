@@ -3124,21 +3124,6 @@ def _mcp_command(cmd: str) -> None:
     )
 
 
-def _setup_theme() -> None:
-    """Ask once for a theme when detection fails and save the answer.
-
-    When nothing says whether the terminal is dark or light, ask once on the first run
-    and keep the answer in the config file (/theme changes it).
-    """
-    if ui.THEME_SOURCE or not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return
-    answer = ui.ask_line("Is this terminal dark or light? d/l [d] ").strip().lower()
-    theme = "light" if answer.startswith("l") else "dark"
-    ui.apply_theme(theme)
-    backends.save_config({**backends.load_config(), "theme": theme})
-    ui.print_system(f"Using the {theme} colors; /theme changes that.")
-
-
 def _theme_command(cmd: str) -> None:
     """/theme shows the colors in use; /theme light|dark|auto switches and saves."""
     words = cmd.split()
@@ -3150,15 +3135,22 @@ def _theme_command(cmd: str) -> None:
         return
     if choice:
         ui.apply_theme("" if choice == "auto" else choice)
-        cfg = backends.load_config()
-        if choice == "auto":
-            cfg.pop("theme", None)
-        else:
-            cfg["theme"] = choice
-        backends.save_config(cfg)
+
+        def change(cfg: dict[str, str]) -> dict[str, str]:
+            """Set or clear the theme in the settings as they are right now."""
+            cfg = {k: v for k, v in cfg.items() if k != "theme"}
+            return cfg if choice == "auto" else {**cfg, "theme": choice}
+
+        try:
+            backends.update_config(change)
+        except OSError as err:
+            ui.print_system(f"Could not save the theme: {err}")
+            if ui.THEME_SOURCE == "saved":
+                ui.THEME_SOURCE = "session"  # and a later /theme says so too
     how = {
         "env": "from WRENCODE_THEME",
         "saved": "saved by /theme",
+        "session": "this session only; not saved",
         "terminal": "read from the terminal",
         "": "the default; the terminal did not say",
     }[ui.THEME_SOURCE]
@@ -3584,7 +3576,6 @@ def main() -> None:
         )
 
     _warn_dotenv_ignored()
-    _setup_theme()
     try:
         configure.resolve_configuration()
     except ValueError as err:

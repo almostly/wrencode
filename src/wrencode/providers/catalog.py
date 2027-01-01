@@ -37,7 +37,7 @@ BACKEND_SPECS: dict[str, dict[str, str]] = {
     },
     "openrouter": {
         "kind": "api",
-        "model": "anthropic/claude-3-haiku",
+        "model": "anthropic/claude-haiku-4.5",
         "key_env": "OPENROUTER_API_KEY",
         "api_base": "https://openrouter.ai/api/v1/chat/completions",
         "label": "OpenRouter — any model (API key)",
@@ -111,11 +111,10 @@ BACKEND_MODELS: dict[str, list[str]] = {
         "gpt-4o-mini",
     ],
     "openrouter": [
-        "anthropic/claude-3-haiku",
-        "anthropic/claude-3.5-sonnet",
-        "openai/gpt-4o-mini",
-        "google/gemini-flash-1.5",
-        "meta-llama/llama-3.1-8b-instruct",
+        "anthropic/claude-haiku-4.5",
+        "anthropic/claude-sonnet-4.5",
+        "openai/gpt-5-mini",
+        "meta-llama/llama-3.3-70b-instruct",
     ],
     "tinker": [
         "thinkingmachines/Inkling-2-Mini",

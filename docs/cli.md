@@ -87,8 +87,68 @@ Set `OLLAMA_HOST` to the server root for Ollama on another machine. Use
 HTTPS or a [loopback SSH forward](../evals/README.md#live-runs).
 `BACKEND=ollama wrencode doctor` checks the catalog at that address.
 
-On first run WrenCode asks you to pick a backend and saves the choice to
-`~/.wrencode/config.json`. Run `wrencode --configure` any time to change it.
+### First run
+
+With nothing configured, `wrencode` in a terminal opens a short menu:
+
+| Choice | What it does |
+|---|---|
+| Use a local model (Ollama) | Lists the chat models your Ollama server really has, with their sizes, and saves the one you pick. The largest that fits in about half this computer's memory is preselected. With none, it shows `ollama pull llama3.2`; with no server, `ollama serve`. "Use another address" saves a different server as `ollama_host`; when `OLLAMA_HOST` is set it decides the server, so that choice is not offered. |
+| Connect ChatGPT | Signs in with your browser if you have not yet, then uses your ChatGPT plan. Needs the `chatgpt` extra. |
+| Open Claude Code | Runs the `claude` command, and returns to the menu when it exits. |
+| Use an API key | Anthropic, OpenAI or OpenRouter. |
+| More providers | Every backend in the table below. |
+
+Each line says what is ready on this computer: installed Ollama models, a
+stored ChatGPT sign-in, the `claude` command, a key already in the
+environment. Finding that out asks only your Ollama server for its model
+list; no key is read or sent. A choice that needs an optional package shows
+the install command and returns to the menu.
+
+A key is checked with its provider before anything is written. A rejected key
+is asked for again and never saved, and a configuration you already had stays
+as it was. A key that could not be checked, because the provider cannot be
+reached or offers no check, is saved only if you answer yes; with no terminal
+to ask on, it is not saved. The same check applies to `/configure` and
+`/backend`.
+
+The key that is checked is the key that is used, now and at the next start.
+Choosing the key from the environment uses it from there: it is never written
+to the file, and a key saved earlier in its place is removed. The prompt says
+so first when that key is a different one.
+
+`/model` changes the model and nothing else: never the provider, key, server
+or workspace of the open session. It saves the new model as the default only
+when a start from the saved file would give exactly this session. With
+`BACKEND` set, or after another session has saved something else, it changes
+the model for this session only and says so.
+
+Settings are written one process at a time and replaced whole, so two open
+sessions cannot leave a damaged file. If the file cannot be written, wrencode
+says so and the old file stays as it was.
+
+Changing provider drops what was saved for the old one: its key, workspace,
+server address and model. One provider's key is never sent to another. A
+prompt given with `-p` never opens this menu; with nothing configured it
+stops with a message.
+
+The model list comes from the provider. A long one, such as OpenRouter's,
+starts as a few suggestions, the newest plain model of each well-known family,
+with "Show all" one step further; there you can type part of a name to narrow
+it. Safety classifiers such as guard and moderation models, and models the
+provider says cannot call tools, are not suggested; they are still in the full
+list. Only models the provider lists are offered or preselected. If a built-in
+default is no longer in the provider's list, wrencode leaves it out and says
+so, so that it can be reported.
+
+Escape goes back one step, at the hidden key prompt too. At the top it leaves
+without saving and prints how to start later. Colours follow the terminal, or dark when it does not say;
+`/theme light` changes that.
+
+The choice is saved to `~/.wrencode/config.json`. Use `/configure` inside
+wrencode to change it. The menu never appears when a configuration is saved,
+when `BACKEND` is set, with `-c NAME`, or without a terminal: a script with
+nothing configured gets an error that names `BACKEND`.
 Set `BACKEND` (and the matching API key) in the environment to override the
 saved choice, e.g. for CI.
 
@@ -666,8 +726,8 @@ What a session looks like, and the keys that drive it.
   strings, calls and attributes orange, constants magenta, comments muted), the
   accent blue on the assistant's dot, the prompt and the banner. The background
   is read from `COLORFGBG` or asked of the terminal itself (most answer); when
-  neither says, the first run asks you once and `/theme light|dark|auto`
-  changes the saved answer. Colors are 24-bit where the terminal takes them (`COLORTERM`, or iTerm2,
+  neither says, wrencode uses dark without asking, and `/theme light|dark|auto`
+  changes and saves it. Colors are 24-bit where the terminal takes them (`COLORTERM`, or iTerm2,
   WezTerm, Ghostty and VS Code's terminal) and the nearest of 256 elsewhere;
   `WRENCODE_TRUECOLOR=1|0` overrides. `WRENCODE_THEME=light` or `dark` forces one, `ansi` draws with the terminal's
   own colors instead, and a [Zed](https://zed.dev) theme file

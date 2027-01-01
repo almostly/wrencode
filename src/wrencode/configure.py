@@ -7,7 +7,6 @@ API-key prompts and verification, model lists, and the saved config in ~/.wrenco
 from __future__ import annotations
 
 import contextlib
-import getpass
 import json
 import os
 import pathlib
@@ -19,7 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from . import backends, ui
@@ -39,6 +38,7 @@ class ModelDiscovery:
     models: list[str]
     reachable: bool
     error: str = ""
+    sizes: dict[str, int] = field(default_factory=dict)  # bytes on disk, if told
 
 
 def catalog_endpoint(address: str) -> str:
@@ -139,6 +139,123 @@ def available_backends() -> list[str]:
     ]
 
 
+# Optional packages a choice needs before it can work: the modules to look for
+# and the extra that brings them.
+_NEEDS: dict[str, tuple[tuple[str, ...], str]] = {
+    "chatgpt": (("jwt", "keyring", "filelock"), "chatgpt"),
+    "mlx": (("mlx_lm",), "mlx"),
+    "transformers": (("transformers", "torch"), "transformers"),
+    backends.AGENT_SDK_BACKEND: (("claude_agent_sdk",), "agent-sdk"),
+}
+
+
+def missing_packages(backend: str) -> str:
+    """Return how to install what a backend needs, or "" when it is all there.
+
+    Looks for the modules without importing them, so it is quick and loads
+    nothing heavy.
+    """
+    import importlib.util
+
+    modules, extra = _NEEDS.get(backend, ((), ""))
+    try:
+        missing = [m for m in modules if importlib.util.find_spec(m) is None]
+    except (ImportError, ValueError):
+        missing = list(modules)
+    if not missing:
+        return ""
+    command = f"pip install 'wrencode[{extra}]'"
+    if is_frozen():
+        return (
+            "This needs Python packages the standalone program does not carry. "
+            f"Install Wrencode with Python to use it: {command}"
+        )
+    return f"This needs an optional package. Install it with: {command}"
+
+
+# Backends whose model list, this run, came from the provider and not from the
+# built-in fallback. Only then is it known which names the provider still has.
+_LIVE: set[str] = set()
+
+# What to offer first from a long live list, by backend: one pattern per family,
+# most useful first. The newest plain model of each family is suggested. A
+# pattern names a family and never a version, so nothing here goes stale when
+# a model is retired; it can only stop matching, and then it is left out.
+_FAMILIES: dict[str, tuple[str, ...]] = {
+    "openrouter": (
+        r"anthropic/claude-haiku-",
+        r"anthropic/claude-sonnet-",
+        r"openai/gpt-\d[\d.]*-mini$",
+        r"openai/gpt-\d[\d.]*$",
+        r"google/gemini-[\d.]+-flash$",
+        r"google/gemini-[\d.]+-pro$",
+        r"deepseek/deepseek-",
+        r"qwen/qwen",
+        r"meta-llama/llama-",
+    ),
+    "openai": (r"gpt-\d[\d.]*-mini$", r"gpt-\d[\d.]*$", r"gpt-\d[\d.]*-nano$"),
+    "anthropic": (r"claude-sonnet-", r"claude-opus-", r"claude-haiku-"),
+}
+_FAMILIES[backends.AGENT_SDK_BACKEND] = _FAMILIES["anthropic"]
+_VARIANT = re.compile(r":|preview|beta|exp\b|latest|free", re.IGNORECASE)
+# Models that are not for holding a conversation with tools, whatever family
+# they belong to: safety classifiers, embedders and the like. Never suggested.
+_NOT_AN_AGENT = re.compile(
+    r"guard|moderation|safety|classif|embed|rerank", re.IGNORECASE
+)
+# Models each provider's own list says cannot call tools. Never suggested.
+_NO_TOOLS: dict[str, set[str]] = {}
+LONG_LIST = 12  # more models than this are offered as a short list first
+
+
+def _without_tools(entries: list[Any]) -> list[str] | None:
+    """Name the models a catalog says cannot call tools; None if it does not say.
+
+    OpenRouter, and catalogs in its format, give each model a
+    `supported_parameters` list; one without "tools" cannot run an agent.
+    """
+    told = [
+        m
+        for m in entries
+        if isinstance(m, dict) and isinstance(m.get("supported_parameters"), list)
+    ]
+    if not told:
+        return None
+    return sorted(
+        str(m["id"])
+        for m in told
+        if m.get("id") and "tools" not in m["supported_parameters"]
+    )
+
+
+def suggested_models(backend: str, models: list[str]) -> list[str]:
+    """Pick the few models worth offering first, all taken from `models`.
+
+    For each family the backend lists, the newest plain one: highest version
+    numbers, then the shortest name, with previews and priced variants used
+    only when a family has nothing else. Safety classifiers and other models
+    that are not agents, and models the provider says cannot call tools, are
+    never suggested; they stay in the full list.
+    """
+    unfit = _NO_TOOLS.get(backend, set())
+    models = [m for m in models if m not in unfit and not _NOT_AN_AGENT.search(m)]
+
+    def newest(ids: list[str]) -> str:
+        """Return the id with the highest version, shortest name on a tie."""
+        return max(
+            ids,
+            key=lambda m: ([int(n) for n in re.findall(r"\d+", m)], -len(m)),
+        )
+
+    picked: list[str] = []
+    for pattern in _FAMILIES.get(backend, ()):
+        family = [m for m in models if re.match(pattern, m)]
+        plain = [m for m in family if not _VARIANT.search(m)]
+        if family and (choice := newest(plain or family)) not in picked:
+            picked.append(choice)
+    return picked
+
+
 def _read_models_cache(cache: pathlib.Path) -> list[str] | None:
     """Return cached model ids if the cache file is fresh (<24h), else None."""
     if not cache.exists():
@@ -147,9 +264,18 @@ def _read_models_cache(cache: pathlib.Path) -> list[str] | None:
         age = time.time() - cache.stat().st_mtime
         if age < 86400:
             cached = json.loads(cache.read_text())
-            if isinstance(cached, list) and cached:
-                return [str(m) for m in cached]
+            if (
+                isinstance(cached, list)
+                and cached
+                and all(isinstance(m, str) for m in cached)
+            ):
+                return cached
     return None
+
+
+def _tools_cache(cache: pathlib.Path) -> pathlib.Path:
+    """Name the file, beside a model cache, listing models that cannot call tools."""
+    return cache.with_name(cache.stem + "-no-tools.json")
 
 
 def _write_models_cache(cache: pathlib.Path, ids: list[str]) -> None:
@@ -211,12 +337,11 @@ def _save_catalog_prices(backend: str, entries: list[Any]) -> int:
 
 def _api_key_for_backend(backend: str) -> str:
     """Resolve an API key for model fetches without requiring BACKEND == backend."""
-    if manager.ACTIVE and backend == backends.BACKEND and backends.API_KEY:
+    # The session's key first: it is the one that was chosen and checked.
+    if backend == backends.BACKEND and backends.API_KEY:
         return backends.API_KEY
     if env_key := backends._env_api_key(backend):
         return env_key
-    if backend == backends.BACKEND and backends.API_KEY:
-        return backends.API_KEY
     cfg = backends.load_config()
     if cfg.get("backend") == backend:
         return cfg.get("api_key", "")
@@ -239,6 +364,11 @@ def _fetch_hosted_models(
     fallback = list(backends.BACKEND_MODELS.get(backend, []))
     cached = _read_models_cache(cache)
     if cached is not None:
+        _LIVE.add(backend)
+        # Kept beside the ids: what the same answer said about tool support.
+        # Missing, damaged or older than a day, it says nothing.
+        unfit = _read_models_cache(_tools_cache(cache))
+        _NO_TOOLS[backend] = set(unfit or ())
         return cached
 
     key = _api_key_for_backend(backend)
@@ -252,8 +382,12 @@ def _fetch_hosted_models(
         entries = data.get("data", [])
         ids = sorted(m.get("id", "") for m in entries if m.get("id"))
         if ids:
+            _LIVE.add(backend)
             _write_models_cache(cache, ids)
             _save_catalog_prices(backend, entries)
+            if (unfit := _without_tools(entries)) is not None:
+                _NO_TOOLS[backend] = set(unfit)
+                _write_models_cache(_tools_cache(cache), unfit)
         return ids or fallback
     except Exception as err:  # any failure falls back to the built-in list
         print(f"{YELLOW}Could not fetch {label} models: {err}{RESET}")
@@ -265,6 +399,7 @@ def fetch_anthropic_models() -> list[str]:
     fallback = list(backends.BACKEND_MODELS.get("anthropic", []))
     cached = _read_models_cache(backends.ANTHROPIC_MODELS_CACHE)
     if cached is not None:
+        _LIVE.update(backends.ANTHROPIC_KEY_BACKENDS)
         return cached
 
     key = _api_key_for_backend(
@@ -296,6 +431,7 @@ def fetch_anthropic_models() -> list[str]:
                 break
             after = data["last_id"]
         if ids:
+            _LIVE.update(backends.ANTHROPIC_KEY_BACKENDS)
             _write_models_cache(backends.ANTHROPIC_MODELS_CACHE, ids)
         return ids or fallback
     except Exception as err:  # any failure falls back to the built-in list
@@ -308,6 +444,7 @@ def fetch_openai_models() -> list[str]:
     fallback = list(backends.BACKEND_MODELS.get("openai", []))
     cached = _read_models_cache(backends.OPENAI_MODELS_CACHE)
     if cached is not None:
+        _LIVE.add("openai")
         return cached
 
     key = _api_key_for_backend("openai")
@@ -344,6 +481,7 @@ def fetch_openai_models() -> list[str]:
             if m.get("id") and not any(s in m["id"].lower() for s in skip_substrings)
         )
         if ids:
+            _LIVE.add("openai")
             _write_models_cache(backends.OPENAI_MODELS_CACHE, ids)
         return ids or fallback
     except Exception as err:  # any failure falls back to the built-in list
@@ -371,14 +509,19 @@ def fetch_nanogpt_models() -> list[str]:
     )
 
 
-def discover_ollama_models() -> ModelDiscovery:
+def discover_ollama_models(host: str = "", timeout: float = 5) -> ModelDiscovery:
     """Probe Ollama's catalog without substituting defaults or printing warnings."""
-    base = backends.ollama_host()
+    base = host.rstrip("/") or backends.ollama_host()
     try:
-        with open_url(f"{base}/api/tags", timeout=5) as resp:
+        with open_url(f"{base}/api/tags", timeout=timeout) as resp:
             data = json.load(resp)
         names = backends._catalog_model_ids(data, "models", "name")
-        return ModelDiscovery(names, True)
+        sizes = {
+            entry["name"]: entry["size"]
+            for entry in data["models"]
+            if isinstance(entry.get("size"), int)
+        }
+        return ModelDiscovery(names, True, sizes=sizes)
     except urllib.error.HTTPError as err:
         err.close()
         return ModelDiscovery([], False, f"HTTP {err.code}")
@@ -419,6 +562,7 @@ def fetch_openai_compatible_models() -> list[str]:
 def list_models_for_backend(backend: str) -> list[str]:
     """Return selectable models for a backend (includes a custom-id option)."""
     spec = backends.BACKEND_SPECS[backend]
+    _LIVE.discard(backend)  # set again below if the provider answers
     if backend == "chatgpt":
         return responses.models()
     if backend in backends.ANTHROPIC_KEY_BACKENDS:
@@ -440,7 +584,11 @@ def list_models_for_backend(backend: str) -> list[str]:
         models = [spec["model"]] if spec["model"] else []
     models = list(dict.fromkeys(models))
     current = backends.MODEL if backend == backends.BACKEND else spec["model"]
-    if current and current not in models:
+    # A model the user chose is always offered. The built-in default is not
+    # added to a list the provider just sent without it: it has been retired
+    # there, and choosing it would only fail at the first message.
+    retired = backend in _LIVE and current == spec["model"]
+    if current and current not in models and not retired:
         models.insert(0, current)
     if CUSTOM_MODEL_OPTION not in models:
         models.append(CUSTOM_MODEL_OPTION)
@@ -468,39 +616,68 @@ def _prompt_api_key_if_needed(
     if spec["kind"] not in backends.KEYED_KINDS:
         return
     key_env = spec["key_env"]
-    if env_key := os.environ.get(key_env):
-        key = getpass.getpass(
-            f"{BLUE}❯{RESET} {key_env} found in environment (…{env_key[-4:]}). "
+    if os.environ.get(key_env):
+        _warn_saved_key_goes(backend, existing)
+        key = _ask_key(
+            f"{BLUE}❯{RESET} {key_env} found in environment. "
             "Enter to use it, or paste a new key (input hidden): "
-        ).strip()
-        if key:
-            _use_entered_key(key_env, key, cfg)
-        else:
-            cfg["api_key_overrides_env"] = ""
-            ui.print_system(f"✓ Using {key_env} from environment")
+        )
+        _use_entered_key(key_env, key, cfg)
         return
     saved_key = (
         existing.get("api_key", "") if existing.get("backend") == backend else ""
     )
     keep_hint = " (leave blank to keep saved key)" if saved_key else ""
-    key = getpass.getpass(
-        f"{BLUE}❯{RESET} {key_env}{keep_hint} (input hidden): "
-    ).strip()
+    key = _ask_key(f"{BLUE}❯{RESET} {key_env}{keep_hint} (input hidden): ")
     if key:
         _use_entered_key(key_env, key, cfg)
     elif saved_key:
         cfg["api_key"] = saved_key
         ui.print_system(f"✓ Keeping saved {key_env}")
-    else:
-        print(f"{YELLOW}No key entered — set {key_env} or re-run with /backend.{RESET}")
+
+
+def _warn_saved_key_goes(backend: str, existing: dict[str, str]) -> None:
+    """Say, before a key is asked for, what choosing the environment's key removes."""
+    key_env = backends.BACKEND_SPECS[backend].get("key_env", "")
+    env_key = os.environ.get(key_env, "") if key_env else ""
+    saved = existing.get("api_key", "")
+    if (
+        env_key
+        and saved
+        and saved != env_key
+        and _same_provider(existing.get("backend", ""), backend)
+    ):
+        print(
+            f"{YELLOW}A different key is saved in {backends.CONFIG_FILE}. "
+            f"Using the one from {key_env} removes it from that file.{RESET}"
+        )
+
+
+def _ask_key(prompt: str) -> str:
+    """Read a key unseen. Escape leaves the whole step, as Ctrl+C does."""
+    key = ui.ask_secret(prompt)
+    if key is None:
+        raise EOFError
+    return key
 
 
 def _use_entered_key(key_env: str, key: str, cfg: dict[str, str]) -> None:
-    """Save a key typed in /configure so it beats a stale one in the env or .env."""
+    """Record the key given at any key prompt, the first or a retry.
+
+    Nothing, or the environment's own key pasted, means the environment's key:
+    it is used from there and never written to the file, and a key saved
+    earlier to stand in for it is dropped. Any other key is saved, and beats a
+    different one in the environment or .env.
+    """
+    env_key = os.environ.get(key_env, "")
+    if env_key and key in ("", env_key):
+        cfg["api_key"] = cfg["api_key_overrides_env"] = ""
+        ui.print_system(f"✓ Using {key_env} from environment")
+        return
     cfg["api_key"] = key
-    if os.environ.get(key_env) and os.environ[key_env] != key:
+    cfg["api_key_overrides_env"] = ""
+    if env_key:
         cfg["api_key_overrides_env"] = "1"
-        os.environ[key_env] = key  # this process, before the config is saved
         ui.print_system(
             f"✓ Saved key will be used instead of {key_env} from the environment"
         )
@@ -534,25 +711,130 @@ def _prompt_anthropic_workspace_if_needed(
         cfg.pop("anthropic_workspace_id", None)
 
 
-def persist_backend_choice(cfg: dict[str, str]) -> None:
-    """Merge cfg into saved config and apply module-level backend globals."""
-    merged = {**backends.load_config(), **cfg}
-    # Drop empty workspace id so a blank configure answer clears a prior value.
-    if "anthropic_workspace_id" in cfg and not cfg["anthropic_workspace_id"]:
-        merged.pop("anthropic_workspace_id", None)
-    # Apply first: a choice the profile rejects is neither kept nor saved.
-    before = {k: v for k, v in vars(backends).items() if k.isupper()}
+# Saved settings that belong to one provider: its key, whether that key comes
+# before the environment's, its workspace, its server, its model.
+_PROVIDER_SETTINGS = (
+    "api_key",
+    "api_key_overrides_env",
+    "anthropic_workspace_id",
+    "ollama_host",
+    "model",
+)
 
-    def apply() -> None:
-        """Set the backend globals from the merged choice, validating it."""
-        backends.apply_backend(
-            merged["backend"],
-            merged.get("model", ""),
-            merged.get("api_key", ""),
-            anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
-        )
 
+def _same_provider(one: str, other: str) -> bool:
+    """Whether two backends use the same account and key."""
+    shared = backends.ANTHROPIC_KEY_BACKENDS
+    return one == other or (one in shared and other in shared)
+
+
+def _merged(cfg: dict[str, str], saved: dict[str, str]) -> dict[str, str]:
+    """Return the config file as it will be once `cfg` is saved over `saved`.
+
+    This is the one place a choice is resolved. The key check, the model list,
+    the running session and the file all come from its result, so the key that
+    was checked is the key a later start uses.
+    """
+    if not _same_provider(saved.get("backend", ""), cfg.get("backend", "")):
+        saved = {k: v for k, v in saved.items() if k not in _PROVIDER_SETTINGS}
+    merged = {**saved, **cfg}
+    # An empty answer clears what was saved: a blank workspace id, and a key or
+    # its override when the environment's key was chosen instead.
+    for name in ("anthropic_workspace_id", "api_key", "api_key_overrides_env"):
+        if name in cfg and not cfg[name]:
+            merged.pop(name, None)
+    # Every write of the file passes here, so this holds whatever prompt or
+    # caller a key came from: the environment's key stays in the environment.
+    # Only a key that is part of this choice is judged. A change that is not
+    # about the key, such as /model, leaves a saved key and its override alone.
+    spec = backends.BACKEND_SPECS.get(merged.get("backend", ""), {})
+    env_key = os.environ.get(spec.get("key_env", "") or "", "")
+    if env_key and cfg.get("api_key") == env_key:
+        del merged["api_key"]
+        merged.pop("api_key_overrides_env", None)
+    return merged
+
+
+NOT_THIS_SESSIONS = (
+    "The saved default is not for this session's provider, key, server or "
+    "workspace, so it was left as it is."
+)
+
+
+def _file_describes_session(saved: dict[str, str]) -> bool:
+    """Whether a start from the saved file would give exactly this session.
+
+    The same provider, key, server and workspace. It would not when the
+    session was started another way (BACKEND, a connection, something only in
+    this shell) or when another session has saved something else since. Then
+    a change made here is not a change to that saved default.
+    """
+    if saved.get("backend") != backends.BACKEND:
+        return False
+    mine = {k: v for k, v in vars(backends).items() if k.isupper()}
     try:
+        backends.apply_backend(
+            saved["backend"],
+            saved.get("model", ""),
+            saved.get("api_key", ""),
+            anthropic_workspace_id=saved.get("anthropic_workspace_id", ""),
+            saved_host=saved.get("ollama_host", ""),
+            saved=saved,
+        )
+        theirs = {k: v for k, v in vars(backends).items() if k.isupper()}
+    except ValueError:
+        return False
+    finally:
+        vars(backends).update(mine)
+    same = ("API_KEY", "API_BASE", "ANTHROPIC_WORKSPACE_ID", "AWS_REGION")
+    return all(theirs.get(k) == mine.get(k) for k in same)
+
+
+def persist_backend_choice(
+    cfg: dict[str, str], existing: dict[str, str] | None = None
+) -> bool:
+    """Merge cfg into saved config and apply module-level backend globals.
+
+    Settings saved for another provider are dropped first, so one provider's
+    key is never applied, sent or saved for another. What stays is what this
+    choice brings, and anything not tied to a provider.
+
+    `existing` is the saved config the choice was made and checked against.
+    Its provider settings are the ones merged, so another session saving in
+    the meantime cannot put a key here that was not the one checked; settings
+    that are not about a provider are taken from the file as it is now.
+
+    Returns whether the file was written. When it could not be, the choice is
+    in use for this session and the user is told it was not saved.
+    """
+    before = {k: v for k, v in vars(backends).items() if k.isupper()}
+    applied = False
+
+    def change(saved: dict[str, str]) -> dict[str, str]:
+        """Merge into the file as it is now, and apply.
+
+        A choice the profile rejects is neither kept nor saved.
+        """
+        nonlocal applied
+        if existing is not None:
+            ours = ("backend", *_PROVIDER_SETTINGS)
+            saved = {
+                **{k: v for k, v in saved.items() if k not in ours},
+                **{k: v for k, v in existing.items() if k in ours},
+            }
+        merged = _merged(cfg, saved)
+
+        def apply() -> None:
+            """Set the backend globals from the merged choice, validating it."""
+            backends.apply_backend(
+                merged["backend"],
+                merged.get("model", ""),
+                merged.get("api_key", ""),
+                anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
+                saved_host=merged.get("ollama_host", ""),
+                saved=merged,  # judged by what is about to be saved
+            )
+
         if override := os.environ.pop("MODEL", ""):
             # MODEL would stand in for the choice and hide it from the profile
             # check, so what is about to be saved is checked on its own first.
@@ -561,10 +843,27 @@ def persist_backend_choice(cfg: dict[str, str]) -> None:
             finally:
                 os.environ["MODEL"] = override
         apply()
+        applied = True
+        return merged
+
+    try:
+        backends.update_config(change)
+    except OSError as err:
+        if not applied:  # the lock could not be had: still use the choice
+            try:
+                change(backends.load_config())
+            except BaseException:
+                vars(backends).update(before)
+                raise
+        print(
+            f"{YELLOW}Could not save to {backends.CONFIG_FILE}: {err}. "
+            f"The choice is in use for this session only.{RESET}"
+        )
+        return False
     except BaseException:
         vars(backends).update(before)
         raise
-    backends.save_config(merged)
+    return True
 
 
 def verify_api_key() -> tuple[str, str]:
@@ -650,24 +949,77 @@ def verify_api_key() -> tuple[str, str]:
 
 
 def pick_model_interactive(backend: str) -> str | None:
-    """Arrow-key model picker for a backend; returns model id or None."""
+    """Arrow-key model picker for a backend; returns model id or None.
+
+    A long list is offered as a few suggestions first, with the whole list one
+    step further. What is preselected always comes from the list shown: the
+    model in use if it is there, else the first suggestion.
+    """
     models = list_models_for_backend(backend)
-    labels = _model_labels(backend, models)
-    initial = models.index(backends.MODEL) if backends.MODEL in models else 0
-    idx = ui.pick_from_list(
-        f"Choose model ({backend})",
-        models,
-        labels=labels,
-        initial_index=initial,
+    spec = backends.BACKEND_SPECS[backend]
+    real = [m for m in models if m != CUSTOM_MODEL_OPTION]
+    if backend in _LIVE and spec["model"] and spec["model"] not in real:
+        ui.print_system(
+            f"{backend} no longer lists {spec['model']}, the built-in default, "
+            "so it is not offered. Please report this to the wrencode project."
+        )
+    short = suggested_models(backend, real)
+    # The model in use leads the list when the user chose it. The built-in
+    # default that setup starts from is only a suggestion like any other.
+    saved = backends.load_config()
+    chosen = spec["model"] != backends.MODEL or (
+        saved.get("backend") == backend and saved.get("model") == backends.MODEL
     )
-    if idx is None:
-        return None
-    choice = models[idx]
+    current = backends.MODEL if backends.MODEL in real and chosen else ""
+    while True:
+        if len(real) > LONG_LIST and short:
+            more = f"Show all {len(real)} models"
+            shown = list(dict.fromkeys(([current] if current else []) + short))
+            options = [*shown, more, CUSTOM_MODEL_OPTION]
+            initial = 0
+        else:
+            more = ""
+            options = models
+            initial = models.index(current or (short or real or models)[0])
+        idx = ui.pick_from_list(
+            f"Choose model ({backend})",
+            options,
+            labels=_model_labels(backend, options),
+            initial_index=initial,
+        )
+        if idx is None:
+            return None
+        choice = options[idx]
+        if more and choice == more:
+            picked = _pick_from_all(backend, real)
+            if picked is None:
+                continue  # Escape there comes back to the short list
+            return picked
+        break
     if choice == CUSTOM_MODEL_OPTION:
-        default = backends.BACKEND_SPECS[backend]["model"]
+        default = spec["model"] if spec["model"] in real or not real else real[0]
         custom = input(f"{BLUE}❯{RESET} model id [{default}]: ").strip()
         return custom or default
     return choice
+
+
+def _pick_from_all(backend: str, models: list[str]) -> str | None:
+    """Offer every model, narrowed first by part of a name when there are many."""
+    while True:
+        part = ui.ask_line(
+            f"Part of a name to narrow {len(models)} models, or Enter for all: "
+        ).strip()
+        matches = [m for m in models if part.lower() in m.lower()]
+        if matches:
+            break
+        ui.print_system(f"No model name contains {ui.visible(part)}.")
+    idx = ui.pick_from_list(
+        f"Choose model ({backend})",
+        matches,
+        labels=_model_labels(backend, matches),
+        escape="goes back",
+    )
+    return None if idx is None else matches[idx]
 
 
 def _model_labels(backend: str, models: list[str]) -> list[str]:
@@ -714,43 +1066,165 @@ def switch_model_runtime(model_id: str = "") -> Any:
             return _MLX_UNCHANGED
         model = picked
 
+    # /model changes the model and nothing else. In the session: never the
+    # provider, key, server or workspace. In the file: the "model" field, and
+    # only when a start from the file would give exactly this session.
+    if backends.PROFILE.name and model != backends.PROFILE.name:
+        raise ValueError("This profile is pinned to a different model")
+    if os.environ.get("WRENCODE_PROFILE"):
+        backends.PROFILE.validate(
+            backends.BACKEND, model, backends.BACKEND in backends.NATIVE_TOOL_BACKENDS
+        )
     if manager.ACTIVE or backends.BACKEND == "chatgpt":
-        if backends.PROFILE.name and model != backends.PROFILE.name:
-            raise ValueError("This profile is pinned to a different model")
+        # A connection or a plan: MODEL in the shell does not apply to it and
+        # nothing in the file is about it, so there is nothing to lock or write.
         backends.MODEL = model
-        ui.print_system(f"✓ Model → {model} (this session)")
+        ui.print_system(f"✓ Model → {backends.MODEL} (this session)")
         return try_reload_model()
     if os.environ.get("MODEL"):
         print(f"{YELLOW}MODEL env var overrides saved choice.{RESET}")
+    else:
+        backends.MODEL = model
+    why = ""
+    if os.environ.get("BACKEND"):
+        why = "BACKEND is set, so the saved default was left as it is."
 
-    persist_backend_choice({"backend": backends.BACKEND, "model": model})
-    ui.print_system(f"✓ Model → {backends.MODEL}")
+    def change(saved: dict[str, str]) -> dict[str, str] | None:
+        """Set the saved model, if the file is this session's own right now."""
+        if why or not _file_describes_session(saved):
+            return None
+        return {**saved, "model": model}
+
+    try:
+        written = backends.update_config(change)
+    except OSError as err:
+        written, why = None, f"Could not save to {backends.CONFIG_FILE}: {err}."
+    if written is not None:
+        ui.print_system(f"✓ Model → {backends.MODEL}")
+        return try_reload_model()
+    ui.print_system(f"✓ Model → {backends.MODEL} (this session)")
+    ui.print_system(why or NOT_THIS_SESSIONS)
     return try_reload_model()
 
 
 def _apply_credentials_for_model_fetch(
     backend: str, cfg: dict[str, str], existing: dict[str, str]
 ) -> None:
-    """Apply key/workspace so live /models fetches can authenticate."""
-    # When the user kept the environment key, cfg["api_key"] is "" — fall back
-    # to the env key (not the stale saved key) so the fetch uses what they chose.
-    key_env = backends.BACKEND_SPECS[backend].get("key_env", "")
-    env_key = os.environ.get(key_env, "") if key_env else ""
-    saved_key = (
-        existing.get("api_key", "") if existing.get("backend") == backend else ""
-    )
-    key = (cfg["api_key"] or env_key) if "api_key" in cfg else (saved_key or env_key)
+    """Apply the choice so far, exactly as saving it and restarting would.
+
+    The key this leaves in the session is the one that is then checked and
+    used for the model list, and the one the saved file will give later.
+    """
+    merged = _merged({**cfg, "backend": backend}, existing)
     backends.apply_backend(
         backend,
-        existing.get("model", "") if existing.get("backend") == backend else "",
-        key,
-        anthropic_workspace_id=cfg.get(
-            "anthropic_workspace_id",
-            existing.get("anthropic_workspace_id", "")
-            if existing.get("backend") in backends.ANTHROPIC_KEY_BACKENDS
-            else "",
-        ),
+        merged.get("model", ""),
+        merged.get("api_key", ""),
+        anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
+        saved_host=merged.get("ollama_host", ""),
+        saved=merged,
     )
+
+
+def _credential_accepted(
+    backend: str, cfg: dict[str, str], existing: dict[str, str]
+) -> bool:
+    """Check the credential just entered, before anything is saved.
+
+    A key the service rejects is asked for again, up to three times, and is
+    never accepted. When the service cannot be reached the user decides. Where
+    there is nothing to check, a local server or a provider with no such
+    endpoint, the answer is yes.
+    """
+    spec = backends.BACKEND_SPECS[backend]
+    checked = spec["kind"] in backends.KEYED_KINDS or spec["kind"] == "aws"
+    name = spec.get("key_env", "AWS credentials")
+    for attempt in range(3):
+        state, detail = verify_api_key()
+        if state == "ok":
+            if checked:
+                ui.print_system(f"✓ {name} accepted")
+            return True
+        if state == "unknown":
+            why = f" ({ui.visible(detail)})" if detail else ""
+            print(f"{YELLOW}⚠ {name} could not be checked for {backend}{why}.{RESET}")
+            if not sys.stdin.isatty():
+                ui.print_system("Nothing was saved: there is no one to ask.")
+                return False
+            # Only a plain yes saves a credential nobody has checked.
+            answer = ui.ask_line("Save it without checking? y/n [n] ").strip().lower()
+            if answer not in ("y", "yes"):
+                ui.print_system("Nothing was saved.")
+                return False
+            return True
+        if detail == "no key":
+            ui.print_system("No key entered. Nothing was saved.")
+            return False
+        print(
+            f"{RED}✗ {name} was rejected ({ui.visible(detail)}). "
+            f"Nothing was saved.{RESET}"
+        )
+        if spec["kind"] == "aws":
+            print(
+                f"{DIM}Set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_REGION, "
+                f"then choose Bedrock again.{RESET}"
+            )
+            return False
+        if not sys.stdin.isatty() or attempt == 2:
+            return False
+        if backend in backends.ANTHROPIC_KEY_BACKENDS and "workspace" in detail.lower():
+            ws = input(
+                f"{BLUE}❯{RESET} Anthropic workspace id (from Settings → Workspaces): "
+            ).strip()
+            if not ws:
+                return False
+            cfg["anthropic_workspace_id"] = ws
+        else:
+            _warn_saved_key_goes(backend, existing)
+            key = ui.ask_secret(
+                f"{BLUE}❯{RESET} {name} again, or Esc to go back (input hidden): "
+            )
+            if not key:
+                return False
+            _use_entered_key(spec["key_env"], key, cfg)
+        _apply_credentials_for_model_fetch(backend, cfg, existing)
+    return False
+
+
+def gather_backend_choice(
+    backend: str, existing: dict[str, str]
+) -> dict[str, str] | None:
+    """Ask for what a backend needs and return the choice to save, or None.
+
+    Key, then a check of the key, then the model. Nothing is written here, and
+    a choice that is cancelled or rejected leaves the session, environment key
+    included, as it was.
+    """
+    previous = {k: v for k, v in vars(backends).items() if k.isupper()}
+    key_env = backends.BACKEND_SPECS[backend].get("key_env", "")
+    prev_env = os.environ.get(key_env) if key_env else None
+    cfg: dict[str, str] = {"backend": backend}
+    model = None
+    try:
+        _prompt_api_key_if_needed(backend, existing, cfg)
+        if backend in backends.ANTHROPIC_KEY_BACKENDS:
+            _prompt_anthropic_workspace_if_needed(existing, cfg)
+        # Credentials first so the model picker can fetch live /models lists.
+        _apply_credentials_for_model_fetch(backend, cfg, existing)
+        if _credential_accepted(backend, cfg, existing):
+            model = pick_model_interactive(backend)
+    except (KeyboardInterrupt, EOFError):
+        print()
+    if model is None:
+        if key_env:
+            if prev_env is None:
+                os.environ.pop(key_env, None)
+            else:
+                os.environ[key_env] = prev_env
+        vars(backends).update(previous)
+        return None
+    cfg["model"] = model
+    return cfg
 
 
 def switch_backend_runtime() -> Any:
@@ -773,124 +1247,73 @@ def switch_backend_runtime() -> Any:
         ui.print_system("Cancelled.")
         return _MLX_UNCHANGED
 
-    backend = names[idx]
-    # _apply_credentials_for_model_fetch switches the globals so the model
-    # picker can fetch live /models; snapshot the old backend and the env key
-    # (which _prompt_api_key_if_needed may overwrite) to undo on cancel.
-    previous = (
-        backends.BACKEND,
-        backends.MODEL,
-        backends.API_KEY,
-        backends.ANTHROPIC_WORKSPACE_ID,
-    )
-    key_env = backends.BACKEND_SPECS[backend].get("key_env", "")
-    prev_env = os.environ.get(key_env) if key_env else None
-    cfg: dict[str, str] = {"backend": backend}
-    try:
-        _prompt_api_key_if_needed(backend, existing, cfg)
-        if backend in backends.ANTHROPIC_KEY_BACKENDS:
-            _prompt_anthropic_workspace_if_needed(existing, cfg)
-        # Credentials first so the model picker can fetch live /models lists.
-        _apply_credentials_for_model_fetch(backend, cfg, existing)
-        model = pick_model_interactive(backend)
-    except (KeyboardInterrupt, EOFError):
-        model = None
-    if model is None:
-        # Leave the session exactly on the old backend, key included.
-        if key_env:
-            if prev_env is None:
-                os.environ.pop(key_env, None)
-            else:
-                os.environ[key_env] = prev_env
-        backends.apply_backend(*previous)
+    if need := missing_packages(names[idx]):
+        ui.print_system(need)
+        return _MLX_UNCHANGED
+    # Leaves the session exactly on the old backend, key included, if cancelled.
+    cfg = gather_backend_choice(names[idx], existing)
+    if cfg is None:
         ui.print_system("Cancelled.")
         return _MLX_UNCHANGED
-
-    cfg["model"] = model
-    persist_backend_choice(cfg)
+    persist_backend_choice(cfg, existing)  # says so itself if it cannot save
     ui.print_system(f"✓ Backend → {backends.BACKEND}:{backends.MODEL}")
     return try_reload_model()
 
 
-def choose_backend_interactive() -> None:
-    """Prompt the user to pick a backend, persist the choice, and apply it."""
-    existing = backends.load_config()
-    names = available_backends()
-    labels = [
-        f"{backends.BACKEND_SPECS[n]['label']}  [{backends.BACKEND_SPECS[n]['model'] or 'server default'}]"
+def backend_labels(names: list[str]) -> list[str]:
+    """Describe each backend for a picker, with its default model."""
+    return [
+        f"{backends.BACKEND_SPECS[n]['label']}  "
+        f"[{backends.BACKEND_SPECS[n]['model'] or 'server default'}]"
         for n in names
     ]
-    if not is_frozen():
-        ui.print_system("Local model backends need mlx-lm or transformers installed.")
-        print()
 
-    idx = ui.pick_from_list("Choose backend", names, labels=labels, initial_index=0)
+
+def setup_backend(backend: str) -> bool:
+    """Set one backend up and save it; False, with nothing saved, if that stops."""
+    if need := missing_packages(backend):
+        ui.print_system(need)
+        return False
+    existing = backends.load_config()
+    cfg = gather_backend_choice(backend, existing)
+    if cfg is None:
+        return False
+    try:
+        written = persist_backend_choice(cfg, existing)
+    except ValueError as err:
+        print(f"{RED}{ui.visible(str(err))}{RESET}")
+        return False
+    if written:
+        ui.print_system(
+            f"✓ Saved to {backends.CONFIG_FILE}: {backend}:{backends.MODEL}"
+        )
+    return True
+
+
+def choose_backend_interactive() -> None:
+    """Pick from every backend, check its credential, then save and apply it.
+
+    For a saved backend that has lost its key. A new user gets the shorter
+    menu in wrencode.firstrun instead.
+    """
+    names = available_backends()
+    idx = ui.pick_from_list(
+        "Choose backend", names, labels=backend_labels(names), initial_index=0
+    )
     if idx is None:
         print(f"{RED}Backend selection required.{RESET}")
         raise SystemExit(1)
-
-    choice = names[idx]
-    cfg: dict[str, str] = {"backend": choice}
-    spec = backends.BACKEND_SPECS[choice]
-    _prompt_api_key_if_needed(choice, existing, cfg)
-    if choice in backends.ANTHROPIC_KEY_BACKENDS:
-        _prompt_anthropic_workspace_if_needed(existing, cfg)
-    # Credentials first so the model picker can fetch live /models lists.
-    _apply_credentials_for_model_fetch(choice, cfg, existing)
-    model = pick_model_interactive(choice)
-    if model is None:
-        print(f"{RED}Model selection required.{RESET}")
+    if not setup_backend(names[idx]):
+        print(f"{RED}Nothing was saved. Run wrencode again to choose.{RESET}")
         raise SystemExit(1)
-
-    cfg["model"] = model
-    persist_backend_choice(cfg)
-    ui.print_system(f"✓ Saved backend choice to {backends.CONFIG_FILE}")
-
-    # Verify the credential actually works before declaring the backend ready,
-    # so a typo/revoked key (or missing AWS creds) surfaces here instead of
-    # mid-chat. Re-prompt API keys on a hard rejection; Bedrock creds come from
-    # the environment, so there's nothing to re-prompt. Don't block on a
-    # transient network failure.
-    cred_name = spec.get("key_env", "AWS credentials")
-    for attempt in range(3):
-        state, detail = verify_api_key()
-        if state == "ok":
-            ui.print_system(f"✓ {choice}:{backends.MODEL} ready")
-            return
-        if state == "unknown":
-            print(f"{YELLOW}⚠ Couldn't verify {cred_name} ({detail}).{RESET}")
-            return
-        print(f"{RED}✗ {cred_name} was rejected ({detail}).{RESET}")
-        if (
-            spec["kind"] not in backends.KEYED_KINDS
-            or not sys.stdin.isatty()
-            or attempt == 2
-        ):
-            if spec["kind"] == "aws":
-                print(
-                    f"{DIM}Set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY (and AWS_REGION) and re-run.{RESET}"
-                )
-            return
-        if choice in backends.ANTHROPIC_KEY_BACKENDS and "workspace" in detail.lower():
-            ws = input(
-                f"{BLUE}❯{RESET} Anthropic workspace id (from Settings → Workspaces): "
-            ).strip()
-            if not ws:
-                return
-            cfg["anthropic_workspace_id"] = ws
-            persist_backend_choice(cfg)
-            continue
-        newkey = getpass.getpass(
-            f"{BLUE}❯{RESET} re-enter {cred_name} (input hidden): "
-        ).strip()
-        if not newkey:
-            return
-        _use_entered_key(spec["key_env"], newkey, cfg)
-        persist_backend_choice(cfg)
 
 
 def resolve_configuration(*, interactive: bool = True) -> None:
-    """Decide which backend to use: env override > saved config > interactive > error."""
+    """Decide which backend to use: env override > saved config > interactive > error.
+
+    A headless run (`-p`) never asks anything, whatever stdin is attached to.
+    """
+    interactive = interactive and not ui.HEADLESS
     if manager.PENDING:
         manager.select(manager.PENDING)
         return
@@ -901,7 +1324,8 @@ def resolve_configuration(*, interactive: bool = True) -> None:
             valid = ", ".join(backends.BACKEND_SPECS)
             print(f"{RED}Unknown BACKEND '{env_backend}'.{RESET} Valid: {valid}")
             raise SystemExit(1)
-        backends.apply_backend(env_backend)
+        # BACKEND bypasses the saved file altogether, its key override included.
+        backends.apply_backend(env_backend, saved={})
         return
 
     # 2. A choice saved from a previous run.
@@ -931,12 +1355,15 @@ def resolve_configuration(*, interactive: bool = True) -> None:
             cfg.get("model", ""),
             cfg.get("api_key", ""),
             anthropic_workspace_id=cfg.get("anthropic_workspace_id", ""),
+            saved_host=cfg.get("ollama_host", ""),
         )
         return
 
     # 3. First run with a real terminal — ask the user.
     if interactive and sys.stdin.isatty():
-        choose_backend_interactive()
+        from . import firstrun
+
+        firstrun.run()
         return
 
     # 4. Non-interactive with nothing configured — fail with guidance.
