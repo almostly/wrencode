@@ -494,6 +494,19 @@ class TestCliRuntime(unittest.TestCase):
                 self.proxy([partial, whole], max_cost=1), (1, "max_cost", 1)
             )
 
+    def test_cost_limit_stops_on_usage_that_cannot_be_read(self):
+        whole = {"input_tokens": 10, "output_tokens": 5}
+        for garbled in (
+            {**whole, "cache_creation_input_tokens": -5},  # would lower the total
+            {**whole, "cache_read_input_tokens": "7"},
+            {**whole, "server_tool_use": []},
+            {"input_tokens": 10.5, "output_tokens": 5},
+        ):
+            with self.subTest(garbled=garbled):
+                self.assertEqual(
+                    self.proxy([garbled, whole], max_cost=1), (1, "max_cost", 1)
+                )
+
     def test_cost_limit_allows_retry_after_size_rejection(self):
         attempts = []
 
