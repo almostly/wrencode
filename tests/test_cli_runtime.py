@@ -255,7 +255,7 @@ class TestCliRuntime(unittest.TestCase):
             return code, result, len(sent)
 
         # Four plain, two read, four written: 4 x 0.01 + 4 x 0.20, twice.
-        code, result, sent = run(cached_tokens=2, cache_write_tokens=4.0)
+        code, result, sent = run(cached_tokens=2, cache_write_tokens=4)
         self.assertEqual((code, sent), (0, 2))
         self.assertAlmostEqual(result["cost_usd"], 2 * 0.84)
         self.assertEqual(result["usage"]["input_tokens"], 20)
@@ -269,6 +269,7 @@ class TestCliRuntime(unittest.TestCase):
             {"cache_write_tokens": -5},
             {"cache_write_tokens": "10"},
             {"cached_tokens": 2.5},
+            {"cache_write_tokens": 4.0},  # a decimal, even a whole one
             {"cached_tokens": 3, "cache_write_tokens": 8},
             {"details": ["cached_tokens", 2]},
         ):
@@ -493,6 +494,19 @@ class TestCliRuntime(unittest.TestCase):
             self.assertEqual(
                 self.proxy([partial, whole], max_cost=1), (1, "max_cost", 1)
             )
+
+    def test_cost_limit_stops_on_usage_that_cannot_be_read(self):
+        whole = {"input_tokens": 10, "output_tokens": 5}
+        for garbled in (
+            {**whole, "cache_creation_input_tokens": -5},  # would lower the total
+            {**whole, "cache_read_input_tokens": "7"},
+            {**whole, "server_tool_use": []},
+            {"input_tokens": 10.5, "output_tokens": 5},
+        ):
+            with self.subTest(garbled=garbled):
+                self.assertEqual(
+                    self.proxy([garbled, whole], max_cost=1), (1, "max_cost", 1)
+                )
 
     def test_cost_limit_allows_retry_after_size_rejection(self):
         attempts = []

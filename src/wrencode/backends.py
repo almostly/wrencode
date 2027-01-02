@@ -802,9 +802,88 @@ def _whole(count: Any) -> int | None:
     """Return a token count as a whole non-negative number (absent is 0), else None."""
     if count is None:
         return 0
-    if isinstance(count, bool) or not isinstance(count, (int, float)):
-        return None
-    return int(count) if count >= 0 and count == int(count) else None
+    # Only a number that arrived as an integer: a decimal has already been
+    # rounded by the time it is seen here, so 0.99999999999999999 reads as 1.
+    return count if type(count) is int and count >= 0 else None
+
+
+# Where each reply format keeps its counts: input, output, cache read, cache
+# write; then whether the input count includes the cached tokens, and the
+# object inside the usage block that holds the cache counts, if any.
+_USAGE_FIELDS: dict[str, tuple[tuple[str, str, str, str], bool, str]] = {
+    "bedrock": (
+        (
+            "inputTokens",
+            "outputTokens",
+            "cacheReadInputTokens",
+            "cacheWriteInputTokens",
+        ),
+        False,
+        "",
+    ),
+    "anthropic": (
+        (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ),
+        False,
+        "",
+    ),
+    "openai": (
+        ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens"),
+        True,
+        "prompt_tokens_details",
+    ),
+}
+
+
+def usage_counts(u: dict[str, Any], form: str) -> tuple[int, int, int, int, int, bool]:
+    """Turn a provider's usage report into token counts, and say if it can be trusted.
+
+    Returns (uncached input, cache read, cache write, output, web searches,
+    readable). The report is readable when the input and output counts are
+    there, every count is a whole non-negative number written as an integer, a breakdown is an
+    object or absent, and the cached parts are not above the input they are
+    part of. Anything else is not guessed at: the counts that can be read are
+    still returned, for the token display, but the call must not be priced.
+    A total the provider adds up itself is not compared: providers differ on
+    whether reasoning and cached tokens are in it.
+    """
+    (inp_key, out_key, read_key, write_key), inclusive, inner = _USAGE_FIELDS[form]
+    readable = True
+
+    def take(block: dict[str, Any], key: str, required: bool = False) -> int:
+        """Read one count; an unreadable or missing required one spoils the report."""
+        nonlocal readable
+        count = _whole(block.get(key))
+        if count is None or (required and block.get(key) is None):
+            readable = False
+        return count or 0
+
+    def part(key: str) -> dict[str, Any]:
+        """Read an object inside the usage block; absent is empty, anything else spoils."""
+        nonlocal readable
+        block = u.get(key)
+        if block is None or isinstance(block, dict):
+            return block or {}
+        readable = False
+        return {}
+
+    cache = part(inner) if inner else u
+    inp, out = take(u, inp_key, True), take(u, out_key, True)
+    read, write = take(cache, read_key), take(cache, write_key)
+    searches = (
+        take(part("server_tool_use"), "web_search_requests")
+        if form == "anthropic"
+        else 0
+    )
+    if inclusive:
+        if read + write > inp:
+            readable, read, write = False, 0, 0
+        inp -= read + write
+    return inp, read, write, out, searches, readable
 
 
 def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
@@ -823,49 +902,20 @@ def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
     if not isinstance(u, dict) or not u:
         TIMELINE.model(started, **call)
         return
-    readable = True
     if BACKEND == "bedrock":
-        counted = ("inputTokens", "outputTokens")
-        uncached = int(u.get("inputTokens") or 0)
-        cache_read = int(u.get("cacheReadInputTokens") or 0)
-        cache_write = int(u.get("cacheWriteInputTokens") or 0)
-        out = int(u.get("outputTokens") or 0)
+        form = "bedrock"
     elif BACKEND in ANTHROPIC_FORMAT_BACKENDS or BACKEND == "local":
-        counted = ("input_tokens", "output_tokens")
-        uncached = int(u.get("input_tokens") or 0)  # excludes the cached tokens
-        cache_read = int(u.get("cache_read_input_tokens") or 0)
-        cache_write = int(u.get("cache_creation_input_tokens") or 0)
-        out = int(u.get("output_tokens") or 0)
-        server = u.get("server_tool_use") or {}
-        searches = (
-            int(server.get("web_search_requests") or 0)
-            if isinstance(server, dict)
-            else 0
-        )
-    else:  # OpenAI chat format: prompt_tokens includes the cached ones
-        counted = ("prompt_tokens", "completion_tokens")
-        details = u.get("prompt_tokens_details") or {}
-        # Tokens read from and written to the cache are part of prompt_tokens;
-        # each token is charged once, at its own rate.
-        parts = [
-            _whole(details.get(key)) if isinstance(details, dict) else None
-            for key in ("cached_tokens", "cache_write_tokens")
-        ]
-        prompt = int(u.get("prompt_tokens") or 0)
-        readable = None not in parts and sum(p or 0 for p in parts) <= prompt
-        cache_read, cache_write = (p or 0 for p in parts) if readable else (0, 0)
-        uncached = prompt - cache_read - cache_write
-        out = int(u.get("completion_tokens") or 0)
-    searches = locals().get("searches", 0)
+        form = "anthropic"
+    else:  # the chat format: the prompt count includes the cached tokens
+        form = "openai"
+    uncached, cache_read, cache_write, out, searches, readable = usage_counts(u, form)
     cost = call_cost(price_for(request_model), uncached, cache_read, cache_write, out)
     if cost is not None and searches:
         cost += searches * WEB_SEARCH_USD
-    if not readable or any(
-        type(u.get(key)) is not int or u[key] < 0 for key in counted
-    ):
-        # A usage block without both token counts, or with a breakdown that
-        # cannot be read or does not add up, cannot be priced: reading the
-        # gap as zero would let a cost limit pass spending it never saw.
+    if not readable:
+        # A usage block without both token counts, or with one that cannot
+        # be read or does not add up, cannot be priced: reading the gap as
+        # zero would let a cost limit pass spending it never saw.
         cost = None
     seconds = time.monotonic() - started if started else 0.0
     TIMELINE.model(

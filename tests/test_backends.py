@@ -619,6 +619,124 @@ class TestUsage(unittest.TestCase):
                 backends._record_usage({"usage": partial})
                 self.assertEqual(backends.USAGE.unpriced_calls, before + 1)
 
+    BEDROCK = (
+        "inputTokens",
+        "outputTokens",
+        "cacheReadInputTokens",
+        "cacheWriteInputTokens",
+    )
+    ANTHROPIC = (
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    )
+    FORMS = (
+        ("bedrock", "bedrock", BEDROCK),
+        ("anthropic", "anthropic", ANTHROPIC),
+        ("openai", "openrouter", ("prompt_tokens", "completion_tokens")),
+    )
+
+    def recorded(self, backend, usage):
+        """Record one reply's usage; return (cost, unpriced calls, tokens in, out)."""
+        with (
+            mock.patch.object(backends, "BACKEND", backend),
+            mock.patch.object(backends, "USAGE", backends.Usage()),
+            mock.patch.dict(os.environ, {"WRENCODE_PRICE": "1,2,0.5,4"}),
+        ):
+            backends._record_usage({"usage": usage})
+            u = backends.USAGE
+            tokens = u.turn_uncached + u.turn_cache_read + u.turn_cache_write
+            return u.turn_cost, u.unpriced_calls, tokens, u.turn_out
+
+    def test_well_formed_usage_costs_what_it_did(self):
+        # 100 plain, 20 read, 30 written, 50 out at $1, $0.50, $4 and $2 a million.
+        cost = (100 * 1 + 20 * 0.5 + 30 * 4 + 50 * 2) / 1e6
+        bedrock = dict(zip(self.BEDROCK, (100, 50, 20, 30)))
+        bedrock["totalTokens"] = 200
+        anthropic = dict(zip(self.ANTHROPIC, (100, 50, 20, 30)))
+        anthropic["server_tool_use"] = None
+        chat = {
+            "prompt_tokens": 150,
+            "completion_tokens": 50,
+            # A total counted the provider's own way is not held against it.
+            "total_tokens": 5000,
+            "prompt_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 30},
+            "completion_tokens_details": {"reasoning_tokens": 40},
+        }
+        for backend, usage in (
+            ("bedrock", bedrock),
+            ("anthropic", anthropic),
+            ("openrouter", chat),
+            (
+                "openrouter",
+                {**chat, "prompt_tokens_details": None},
+            ),
+        ):
+            with self.subTest(backend=backend, usage=usage):
+                got, unpriced, tokens, out = self.recorded(backend, usage)
+                plain = (
+                    usage.get("prompt_tokens_details") is None
+                    and "prompt_tokens" in usage
+                )
+                self.assertAlmostEqual(got, (150 + 100) / 1e6 if plain else cost)
+                self.assertEqual((unpriced, tokens, out), (0, 150, 50))
+        searched = {**anthropic, "server_tool_use": {"web_search_requests": 2}}
+        got, unpriced, _, _ = self.recorded("anthropic", searched)
+        self.assertAlmostEqual(got, cost + 2 * backends.WEB_SEARCH_USD)
+
+    def test_usage_that_cannot_be_read_is_unpriced_in_every_format(self):
+        # No decimal counts: 10.0, and what -1e-400 and 0.99999999999999999 become.
+        decimals = (2.5, 10.0, -0.0, 1.0, float("nan"), float("inf"))
+        bad = (-5, True, "10", [10], {}, *decimals)
+        for form, backend, keys in self.FORMS:
+            whole = dict(zip(keys, (100, 50, 20, 30)))
+            self.assertEqual(self.recorded(backend, whole)[1], 0)
+            for key in keys:
+                for value in bad:
+                    with self.subTest(form=form, key=key, value=value):
+                        got, unpriced, tokens, out = self.recorded(
+                            backend, {**whole, key: value}
+                        )
+                        self.assertEqual((got, unpriced), (0.0, 1))
+                        self.assertGreaterEqual(min(tokens, out), 0)
+            for key in keys[:2]:  # the two counts that must be there
+                for gone in (
+                    {k: v for k, v in whole.items() if k != key},
+                    {**whole, key: None},
+                ):
+                    with self.subTest(form=form, missing=key):
+                        self.assertEqual(self.recorded(backend, gone)[1], 1)
+        chat = {"prompt_tokens": 10, "completion_tokens": 5}
+        for details in (
+            [],
+            False,
+            0,
+            "",
+            "cached",
+            [{"cached_tokens": 1}],
+            {"cached_tokens": -1},
+            {"cache_write_tokens": "3"},
+            {"cached_tokens": 6, "cache_write_tokens": 5},  # more than the prompt
+        ):
+            with self.subTest(details=details):
+                got, unpriced, tokens, _ = self.recorded(
+                    "openrouter", {**chat, "prompt_tokens_details": details}
+                )
+                self.assertEqual((got, unpriced, tokens), (0.0, 1, 10))
+        whole = {"input_tokens": 10, "output_tokens": 5}
+        for tools in (
+            [],
+            False,
+            0,
+            "",
+            {"web_search_requests": -1},
+            {"web_search_requests": "2"},
+        ):
+            with self.subTest(tools=tools):
+                usage = {**whole, "server_tool_use": tools}
+                self.assertEqual(self.recorded("anthropic", usage)[:2], (0.0, 1))
+
     def test_usage_line_reads_well(self):
         with (
             mock.patch.object(backends, "BACKEND", "anthropic"),

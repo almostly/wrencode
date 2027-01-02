@@ -1280,19 +1280,23 @@ class FirstRun(unittest.TestCase):
     # --- no part of a key is ever shown ------------------------------------------------
 
     def test_no_prompt_or_notice_shows_any_part_of_a_key(self):
-        backends.save_config({"backend": "openai", "model": "gpt-x", "api_key": "Zq1x"})
-        os.environ["OPENAI_API_KEY"] = "Wj7k"
+        # Every key has a "#" in its last three characters: the notice names the
+        # settings file, and a random folder name could otherwise repeat them.
+        backends.save_config(
+            {"backend": "openai", "model": "gpt-x", "api_key": "Zq1#x"}
+        )
+        os.environ["OPENAI_API_KEY"] = "Wj7#k"
         self.restart()
         prompts = []
 
         def ask(prompt=""):
             """Note each key prompt; reject one key, then paste the environment's."""
             prompts.append(prompt)
-            return ["Xv3b", "Yp9d", "Wj7k"][len(prompts) - 1]
+            return ["Xv3#b", "Yp9#d", "Wj7#k"][len(prompts) - 1]
 
         def check():
             """Accept only the environment's key."""
-            good = backends.API_KEY == "Wj7k"
+            good = backends.API_KEY == "Wj7#k"
             return ("ok", "") if good else ("invalid", "HTTP 401")
 
         with (
@@ -1305,7 +1309,8 @@ class FirstRun(unittest.TestCase):
         shown = strip_ansi(out.getvalue() + "".join(prompts))
         self.assertEqual(len(prompts), 3)
         self.assertIn("A different key is saved in", shown)
-        for key in ("Zq1x", "Wj7k", "Xv3b", "Yp9d"):
+        shown = shown.replace(str(backends.CONFIG_FILE), "")  # the path is not a key
+        for key in ("Zq1#x", "Wj7#k", "Xv3#b", "Yp9#d"):
             self.assertNotIn(key, shown)
             self.assertNotIn(key[-3:], shown)
 
