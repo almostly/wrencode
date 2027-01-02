@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import pathlib
 import platform
@@ -1175,6 +1176,93 @@ def verify_api_key() -> tuple[str, str]:
         return ("unknown", f"HTTP {err.code}")
     except Exception as err:  # verification is advisory
         return ("unknown", str(err))
+
+
+def _amount(value: Any) -> float | None:
+    """Return a provider's figure as a number, or None unless it plainly is one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _dollars(amount: float) -> str:
+    """Write an amount of money, without calling a small one nothing."""
+    return "<$0.01" if 0 < amount < 0.005 else f"${amount:.2f}"
+
+
+def account_balance() -> str:
+    """Say what the provider reports as the account's balance, as one line.
+
+    Information, not a verdict: it is what the account page says, not what a
+    given model may spend, which limits, budgets and subscriptions also decide.
+    Only the providers' own balance pages are read, where reading them is
+    free; no model is called. A figure that is missing or is not plainly a
+    number is never guessed at, and nothing a provider sent is repeated.
+    """
+    unreadable = (
+        "Account balance  not checked (the provider's answer could not be read)"
+    )
+    try:
+        if backends.BACKEND == "openrouter":
+            req = urllib.request.Request(
+                "https://openrouter.ai/api/v1/credits",
+                headers=backends._openai_headers(),
+            )
+            with open_url(req, timeout=10) as resp:
+                data = json.load(resp).get("data")
+            data = data if isinstance(data, dict) else {}
+            bought = _amount(data.get("total_credits"))
+            used = _amount(data.get("total_usage"))
+            if bought is None or used is None:
+                return unreadable
+            line = _balance_line("Account balance", bought - used)
+            granted = _amount(data.get("grant_credits"))
+            grants_used = _amount(data.get("grant_usage"))
+            if granted is not None and grants_used is not None:
+                line += (
+                    f"; grants {_dollars(max(granted - grants_used, 0.0))} "
+                    "(may be limited to some models)"
+                )
+            return line
+        if backends.BACKEND == "nanogpt":
+            req = urllib.request.Request(
+                "https://api.nano-gpt.com/api/check-balance",
+                headers={"x-api-key": backends.API_KEY},
+                method="POST",
+            )
+            with open_url(req, timeout=10) as resp:
+                data = json.load(resp)
+            data = data if isinstance(data, dict) else {}
+            usd = _amount(data.get("usd_balance"))
+            if usd is None:
+                return unreadable
+            line = _balance_line("USD balance", usd)
+            # The account's other currency, which can also pay for requests.
+            nano = _amount(data.get("nano_balance"))
+            return line if nano is None else f"{line}; Nano balance {nano:g}"
+    except urllib.error.HTTPError as err:
+        why = (
+            "this key may not read it"
+            if err.code in (401, 403)
+            else f"the provider answered HTTP {err.code}"
+        )
+        return f"Account balance  not checked ({why})"
+    except Exception:  # advisory, like the key check
+        return "Account balance  not checked (the provider could not be asked)"
+    return "Account balance  not checked (the provider offers no free way to check it)"
+
+
+def _balance_line(label: str, balance: float) -> str:
+    """Word a balance: what is left, none, or a debt."""
+    if balance > 0:
+        return f"{label}  {_dollars(balance)}"
+    if balance == 0:
+        return f"{label}  none left"
+    return f"{label}  in debt by {_dollars(-balance)}; requests may fail"
 
 
 def pick_model_interactive(backend: str) -> str | None:

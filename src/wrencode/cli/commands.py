@@ -285,6 +285,10 @@ def inspect_command(args: list[str]) -> int:
     if backends.BACKEND_SPECS[backend]["kind"] in (*backends.KEYED_KINDS, "aws"):
         state, _ = configure.verify_api_key()
         print(f"Credential probe  {state}")
+        if state == "ok":
+            # An accepted key says nothing about money. This is information
+            # only: the exit status does not depend on it.
+            print(configure.account_balance())
         return int(not accessible or state != "ok")
     print("Provider connectivity untested")
     return int(not accessible)
