@@ -337,6 +337,152 @@ def _save_catalog_prices(backend: str, entries: list[Any]) -> int:
     return len(found)
 
 
+# Providers whose public model list gives a price for each model, in
+# OpenRouter's format. The list is read without a key.
+_PRICED_CATALOGS = {
+    "openrouter": "https://openrouter.ai/api/v1/models",
+    "nanogpt": "https://nano-gpt.com/api/v1/models",
+}
+_TOKEN_RATES = ("prompt", "completion", "input_cache_read", "input_cache_write")
+# Charged only for something wrencode never asks these providers for: a web
+# search by the provider, images, audio, or a cache kept for an hour.
+_NOT_ASKED_FOR = frozenset(
+    {
+        "web_search",
+        "image",
+        "image_token",
+        "image_output",
+        "audio",
+        "audio_output",
+        "input_audio_cache",
+        "input_cache_write_1h",
+    }
+)
+_OVERRIDE_CONDITIONS = frozenset(
+    {"min_prompt_tokens", "utc_days", "utc_start", "utc_end"}
+)
+
+
+def _rate(value: Any) -> float | None:
+    """Return a listed price as a plain non-negative number, or None if it is not one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    if (
+        number == 0
+        and isinstance(value, str)
+        and re.search(r"[1-9]", value.lower().split("e")[0])
+    ):
+        return None  # a positive price too small to hold must not become free
+    return number if 0 <= number < float("inf") else None
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build a JSON object, refusing one that gives the same field twice."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("a field is given twice")
+    return fields
+
+
+def _trusted_rates(pricing: Any) -> list[float] | str:
+    """Read one model's listed prices, or say why they cannot be trusted.
+
+    Returns [input, output, cache_read, cache_write] in USD per million
+    tokens, each the highest the list allows, so a limit stops early and
+    never late. Anything that could be charged and is not understood here
+    refuses: a limit resting on a guess is worse than none.
+    """
+    if not isinstance(pricing, dict):
+        return "no prices are listed for it"
+    cards = [pricing]
+    overrides = pricing.get("overrides", [])
+    if not isinstance(overrides, list):
+        return "its other rates are not in a form that can be read"
+    for card in overrides:
+        # Another rate card, by time of day or above a prompt size.
+        if not isinstance(card, dict) or not set(card) <= (
+            _OVERRIDE_CONDITIONS | set(_TOKEN_RATES)
+        ):
+            return "it has rates under conditions that are not understood here"
+        cards.append(card)
+    highest: dict[str, float] = {}
+    for card in cards:
+        for name in _TOKEN_RATES:
+            if name in card:
+                if (rate := _rate(card[name])) is None:
+                    return f"its {name} price is not a plain number"
+                highest[name] = max(highest.get(name, 0.0), rate)
+    if "prompt" not in pricing or "completion" not in pricing:
+        return "its input or output price is missing"
+    for name, value in pricing.items():
+        if name in _TOKEN_RATES or name == "overrides":
+            continue
+        rate = _rate(value)
+        if rate is None:
+            return f"its {name} price is not a plain number"
+        if name == "internal_reasoning":
+            # Reasoning is costed here as output, so it may not cost more.
+            if rate > highest["completion"]:
+                return "reasoning is charged above the output price"
+        elif rate and name not in _NOT_ASKED_FOR:
+            return f"it also charges for {name}, which is not counted here"
+    inp = highest["prompt"]
+    # A cache rate the model's own card leaves out is the input rate.
+    cached = [
+        highest[name] if name in pricing else max(highest.get(name, 0.0), inp)
+        for name in ("input_cache_read", "input_cache_write")
+    ]
+    # Per token to per million, never rounded down to nothing.
+    rates = [rate * 1e6 for rate in (inp, highest["completion"], *cached)]
+    return rates if max(rates) < float("inf") else "a price is too large to count"
+
+
+def capped_run_price() -> tuple[backends.Price | None, str]:
+    """Return the price a run with a spending limit can rest on, or why there is none.
+
+    One rule: the run starts only with a price that can be trusted.
+    WRENCODE_PRICE, when set, is that price. Otherwise, for a provider with a
+    public price list, the model's price is read from the list now, without a
+    key: not from an earlier save, and not from the built-in table by a
+    partial name. Other providers keep their saved or built-in price.
+    """
+    backend, model = backends.BACKEND, backends.MODEL
+    name = ui.visible(f"{backend}/{model}")
+    fix = 'Set WRENCODE_PRICE="input,output" (USD per million tokens) to give one.'
+    if os.environ.get("WRENCODE_PRICE", "").strip():
+        price = backends.price_for()
+        return price, "" if price else f"WRENCODE_PRICE is not a valid price. {fix}"
+    url = _PRICED_CATALOGS.get(backend)
+    if url is None:
+        price = backends.price_for()
+        return price, "" if price else f"no price is known for {name}. {fix}"
+    if backends.BACKEND_SPECS[backend]["api_base"] != backends.API_BASE:
+        return None, (
+            f"{name} is reached at another address, so the provider's public "
+            f"price list does not apply. {fix}"
+        )
+    try:
+        with open_url(urllib.request.Request(url), timeout=15) as resp:
+            # Numbers stay as written, so one too small to hold is seen as such.
+            entries = json.load(resp, object_pairs_hook=_no_repeats, parse_float=str)[
+                "data"
+            ]
+        found = [e for e in entries if isinstance(e, dict) and e.get("id") == model]
+    except Exception:  # whatever went wrong, there is no price to trust
+        return None, f"the provider's price list could not be read for {name}. {fix}"
+    if len(found) != 1:
+        why = "lists it more than once" if found else "does not list it"
+        return None, f"the provider's price list {why}: {name}. {fix}"
+    rates = _trusted_rates(found[0].get("pricing"))
+    if isinstance(rates, str):
+        return None, f"the listed price of {name} cannot be used: {rates}. {fix}"
+    return backends._price_from_rates(rates, f"{backend} price list"), ""
+
+
 def _api_key_for_backend(backend: str) -> str:
     """Resolve an API key for model fetches without requiring BACKEND == backend."""
     # The session's key first: it is the one that was chosen and checked.

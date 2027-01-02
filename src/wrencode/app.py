@@ -2690,6 +2690,7 @@ def run_headless(
         completion_gate = GateState(CompletionGate(required_tools=required_tools))
     context = RunContext(max_cost)
     old_run, old_usage = backends.RUN, backends.USAGE
+    old_prices = dict(backends.RUN_PRICES)
     old_retries = backends.HTTP_RETRIES
     backends.RUN, backends.USAGE = context, backends.Usage()
     old_headless, old_schema = ui.HEADLESS, _OUTPUT_SCHEMA
@@ -2747,14 +2748,14 @@ def run_headless(
                         "ChatGPT plan usage cannot be capped with --max-cost. Use --max-turns instead."
                     )
                 backends.HTTP_RETRIES = 0
-                if (
-                    not math.isfinite(max_cost)
-                    or max_cost <= 0
-                    or backends.price_for() is None
-                ):
-                    raise ValueError(
-                        "--max-cost requires a positive limit and known pricing (set WRENCODE_PRICE)"
-                    )
+                if not math.isfinite(max_cost) or max_cost <= 0:
+                    raise ValueError("--max-cost requires a positive limit")
+                price, problem = configure.capped_run_price()
+                if price is None:
+                    # Never run without the limit that was asked for.
+                    raise ValueError(f"--max-cost requires known pricing: {problem}")
+                # Fixed for the whole run, whatever the saved prices do meanwhile.
+                backends.RUN_PRICES[backends.BACKEND, backends.MODEL] = price
                 if (
                     backends.PROFILE.fallback_model
                     or backends.BACKEND in backends.LOCAL_ML_BACKENDS
@@ -2854,6 +2855,8 @@ def run_headless(
             TIMELINE.publish = previous_publish
             usage = backends.USAGE
             backends.RUN, backends.USAGE = old_run, old_usage
+            backends.RUN_PRICES.clear()
+            backends.RUN_PRICES.update(old_prices)
             backends.HTTP_RETRIES = old_retries
             ui.HEADLESS, _OUTPUT_SCHEMA = old_headless, old_schema
             _SAMPLING, _ALLOWED_TOOLS, _TRACE, _INSTRUCTIONS, _COMPLETION_GATE = (

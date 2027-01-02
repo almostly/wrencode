@@ -551,6 +551,9 @@ PRICE_TABLE: tuple[tuple[str, Price], ...] = (
 # Prices /configure saved from a provider catalog that lists them (OpenRouter,
 # NanoGPT): {"<backend>/<model id>": [input, output, cache_read, cache_write]}.
 PRICES_FILE = CONFIG_DIR / "prices.json"
+# Prices fixed for the length of a run with a spending limit, by (backend,
+# model): what was trusted when the run began is what every call is costed at.
+RUN_PRICES: dict[tuple[str, str], Price] = {}
 _PRICES_FILE_CACHE: tuple[float, dict[str, Any]] = (-1.0, {})
 
 
@@ -599,6 +602,8 @@ def price_for(model: str = "", backend: str = "") -> Price | None:
         return None
     if env := os.environ.get("WRENCODE_PRICE", "").strip():
         return _price_from_rates(env.split(","), "WRENCODE_PRICE")
+    if (backend, model) in RUN_PRICES:
+        return RUN_PRICES[backend, model]
     saved = _catalog_prices().get(f"{backend}/{model}")
     if saved and (price := _price_from_rates(saved, f"{backend} catalog")):
         return price
@@ -793,6 +798,15 @@ def is_refusal(data: dict[str, Any] | None) -> bool:
     )
 
 
+def _whole(count: Any) -> int | None:
+    """Return a token count as a whole non-negative number (absent is 0), else None."""
+    if count is None:
+        return 0
+    if isinstance(count, bool) or not isinstance(count, (int, float)):
+        return None
+    return int(count) if count >= 0 and count == int(count) else None
+
+
 def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
     """Add a native response's usage block to USAGE, whatever the backend's format."""
     u = data.get("usage") or {}
@@ -809,6 +823,7 @@ def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
     if not isinstance(u, dict) or not u:
         TIMELINE.model(started, **call)
         return
+    readable = True
     if BACKEND == "bedrock":
         counted = ("inputTokens", "outputTokens")
         uncached = int(u.get("inputTokens") or 0)
@@ -830,18 +845,26 @@ def _record_usage(data: dict[str, Any], request_model: str = "") -> None:
     else:  # OpenAI chat format: prompt_tokens includes the cached ones
         counted = ("prompt_tokens", "completion_tokens")
         details = u.get("prompt_tokens_details") or {}
-        cache_read = (
-            int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
-        )
-        uncached = max(int(u.get("prompt_tokens") or 0) - cache_read, 0)
-        cache_write = 0
+        # Tokens read from and written to the cache are part of prompt_tokens;
+        # each token is charged once, at its own rate.
+        parts = [
+            _whole(details.get(key)) if isinstance(details, dict) else None
+            for key in ("cached_tokens", "cache_write_tokens")
+        ]
+        prompt = int(u.get("prompt_tokens") or 0)
+        readable = None not in parts and sum(p or 0 for p in parts) <= prompt
+        cache_read, cache_write = (p or 0 for p in parts) if readable else (0, 0)
+        uncached = prompt - cache_read - cache_write
         out = int(u.get("completion_tokens") or 0)
     searches = locals().get("searches", 0)
     cost = call_cost(price_for(request_model), uncached, cache_read, cache_write, out)
     if cost is not None and searches:
         cost += searches * WEB_SEARCH_USD
-    if any(type(u.get(key)) is not int or u[key] < 0 for key in counted):
-        # A usage block without both token counts cannot be priced: reading the
+    if not readable or any(
+        type(u.get(key)) is not int or u[key] < 0 for key in counted
+    ):
+        # A usage block without both token counts, or with a breakdown that
+        # cannot be read or does not add up, cannot be priced: reading the
         # gap as zero would let a cost limit pass spending it never saw.
         cost = None
     seconds = time.monotonic() - started if started else 0.0
