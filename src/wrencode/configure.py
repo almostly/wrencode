@@ -467,7 +467,10 @@ def capped_run_price() -> tuple[backends.Price | None, str]:
         )
     try:
         with open_url(urllib.request.Request(url), timeout=15) as resp:
-            entries = json.load(resp, object_pairs_hook=_no_repeats)["data"]
+            # Numbers stay as written, so one too small to hold is seen as such.
+            entries = json.load(resp, object_pairs_hook=_no_repeats, parse_float=str)[
+                "data"
+            ]
         found = [e for e in entries if isinstance(e, dict) and e.get("id") == model]
     except Exception:  # whatever went wrong, there is no price to trust
         return None, f"the provider's price list could not be read for {name}. {fix}"

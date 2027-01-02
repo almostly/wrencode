@@ -109,6 +109,10 @@ class TestCliRuntime(unittest.TestCase):
         b'{"data": [{"id": "acme/new-model", "pricing": {"prompt": "0.001",'
         b' "completion": "0.002", "prompt": "0", "completion": "0"}}]}'
     )
+    BARE_TINY = (
+        b'{"data": [{"id": "acme/new-model", "pricing":'
+        b' {"prompt": 1e-400, "completion": 0.000002}}]}'
+    )
     TWICE_AT_THE_TOP = (
         b'{"data": [], "data": [{"id": "acme/new-model", "pricing":'
         b' {"prompt": "0", "completion": "0"}}]}'
@@ -217,42 +221,62 @@ class TestCliRuntime(unittest.TestCase):
         self.assertEqual(url, "https://openrouter.ai/api/v1/models")
         self.assertNotIn("sk-fake", repr(headers))
         self.assertNotIn("Authorization", headers)
+        # Prices written as bare numbers count the same as quoted ones.
+        bare = self.BARE_TINY.replace(b"1e-400", b"1e-3").replace(b"0.000002", b"2e-3")
+        code, result, sent = self.spending(bare, call, done)
+        self.assertEqual((code, sent, result["stop_reason"]), (1, 1, "max_cost"))
+        self.assertAlmostEqual(result["cost_usd"], 3.0)
         # Under the limit, the same run goes on to its second request.
         code, result, sent = self.spending(self.listed(), call, done)
         self.assertEqual((code, sent, result["stop_reason"]), (0, 2, "done"))
 
-    def test_tokens_written_to_the_cache_are_charged(self):
-        # Input and output are nearly free; writing to the cache is not.
-        dear = self.listed(input_cache_write="0.2")
+    def test_cached_tokens_are_each_charged_once(self):
+        # $0.01 a token of input, $0.20 written to the cache, nothing read from it.
+        dear = self.listed(prompt="0.01", input_cache_write="0.2", input_cache_read=0)
 
-        def writes(count):
-            """Answer with a tool call whose usage reports cache writes."""
+        def run(**details):
+            """Send requests whose usage reports ten prompt tokens, split as given."""
             sent = []
 
             def post(url, payload, headers):
-                """Report ten prompt tokens, some of them written to the cache."""
+                """Answer with a tool call first, then the final text."""
                 sent.append(url)
                 call = {"id": "c", "type": "function"}
                 call["function"] = {"name": "read", "arguments": '{"path": "file"}'}
                 message = {"role": "assistant", "content": "", "tool_calls": [call]}
                 if len(sent) > 1:
                     message = {"role": "assistant", "content": "done"}
-                usage = {"prompt_tokens": 10, "completion_tokens": 1}
-                usage["prompt_tokens_details"] = {"cache_write_tokens": count}
+                usage = {"prompt_tokens": 10, "completion_tokens": 0}
+                usage["prompt_tokens_details"] = details.get("details", details)
                 return {"choices": [{"message": message}], "usage": usage}
 
             with mock.patch.object(backends, "_http_post", post):
                 code, result = self.catalog(dear, real_provider=True)
             return code, result, len(sent)
 
-        code, result, sent = writes(10)  # ten tokens at $0.20 each: $2 against $1
+        # Four plain, two read, four written: 4 x 0.01 + 4 x 0.20, twice.
+        code, result, sent = run(cached_tokens=2, cache_write_tokens=4.0)
+        self.assertEqual((code, sent), (0, 2))
+        self.assertAlmostEqual(result["cost_usd"], 2 * 0.84)
+        self.assertEqual(result["usage"]["input_tokens"], 20)
+        code, result, sent = run(cache_write_tokens=10)  # $2 against the $1 limit
         self.assertEqual((code, sent, result["stop_reason"]), (1, 1, "max_cost"))
-        self.assertGreaterEqual(result["cost_usd"], 2.0)
-        self.assertEqual(result["usage"]["input_tokens"], 10)  # counted once
-        for none in (0, True, -5, "10", None):
-            with self.subTest(none=none):
-                code, result, sent = writes(none)
-                self.assertEqual((code, sent), (0, 2))
+        self.assertAlmostEqual(result["cost_usd"], 2.0)
+        # A breakdown that cannot be read or does not add up is not priced,
+        # and a capped run stops there, as it does when usage is missing.
+        for details in (
+            {"cache_write_tokens": True},
+            {"cache_write_tokens": -5},
+            {"cache_write_tokens": "10"},
+            {"cached_tokens": 2.5},
+            {"cached_tokens": 3, "cache_write_tokens": 8},
+            {"details": ["cached_tokens", 2]},
+        ):
+            with self.subTest(details=details):
+                code, result, sent = run(**details)
+                self.assertEqual((code, sent), (1, 1))
+                self.assertNotEqual(result["stop_reason"], "done")
+                self.assertIsNone(result.get("cost_usd"))
 
     def test_a_cap_is_refused_where_it_cannot_be_kept(self):
         refusal = "--max-cost requires one metered model backend without fallback"
@@ -376,6 +400,8 @@ class TestCliRuntime(unittest.TestCase):
             ),
             (self.listed(overrides={"prompt": "0"}), "other rates are not in a form"),
             (self.listed(prompt="1e-400"), "prompt price is not a plain number"),
+            # The same written as a bare number, which would otherwise read as 0.0.
+            (self.BARE_TINY, "prompt price is not a plain number"),
             (self.listed(completion="0.0000001e-330"), "completion price is not"),
             (
                 self.listed(prompt="1e305", completion="1e305"),
