@@ -262,7 +262,8 @@ BACKEND=openai-compatible OPENAI_COMPATIBLE_BASE_URL=https://router.huggingface.
 
 The CLI offers these built-in tools:
 
-- **read** - read a file with line numbers, or list a directory
+- **read** - read a file with line numbers, or list a directory. `offset` is
+  the number of the first line to read, counted from 1 like the numbers shown
 - **write** - write content to a file
 - **edit** - replace a unique string in a file. If the text only matches with
   its indentation shifted by a consistent amount (a common slip when quoting a

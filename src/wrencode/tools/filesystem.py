@@ -34,7 +34,12 @@ def _optional_int(
 # Tools
 # -----------------------------------------------------------------------------------------------
 def read(args: dict[str, Any]) -> str:
-    """Read a file with line numbers or list a directory."""
+    """Read a file with line numbers or list a directory.
+
+    `offset` is the number of the first line to return, counted from 1 as the
+    numbers shown are, so a line seen in one read can be asked for in the
+    next. Leaving it out, or 0, starts at the first line.
+    """
     from .. import app
 
     path = app.resolve_tool_path(_require_str(args, "path"))
@@ -49,23 +54,39 @@ def read(args: dict[str, Any]) -> str:
     size = path.stat().st_size
     if size > app.MAX_READ_BYTES:
         return f"error: file too large ({size} bytes, max {app.MAX_READ_BYTES})"
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-    offset = _optional_int(args, "offset", 0) or 0
-    if not (0 <= offset <= len(lines)):
-        return f"error: offset {offset} out of range (file has {len(lines)} lines)"
-    limit_val = _optional_int(args, "limit")
-    cap = min(
-        limit_val
-        if (args.get("limit") and limit_val is not None)
-        else len(lines) - offset,
-        app.MAX_READ_LINES,
+    # The text is read as the edit tool reads it, so what is shown can be
+    # quoted back to it: CRLF and a lone carriage return become a newline.
+    # Lines then end at a newline and nowhere else: a form feed does not
+    # start one, which keeps the numbers the same as grep's and the edit hints'.
+    pieces = path.read_text(encoding="utf-8", errors="replace").split("\n")
+    lines = [piece + "\n" for piece in pieces[:-1]] + (
+        [pieces[-1]] if pieces[-1] else []
     )
+    first = _optional_int(args, "offset", 0) or 1
+    if not (1 <= first <= len(lines) + 1):
+        return (
+            f"error: offset {first} out of range (file has {len(lines)} lines; "
+            "offset is the first line to read, counted from 1)"
+        )
+    offset = first - 1  # lines before the first one asked for
+    asked = args.get("limit")
+    if isinstance(asked, float) and not asked.is_integer():
+        return f"error: limit {asked} is not a whole number of lines"
+    limit = _optional_int(args, "limit", 0) or 0  # none, or 0, is no limit
+    if limit < 0:
+        return f"error: limit {limit} must be 1 or more (leave it out to read on)"
+    if app.MAX_READ_LINES < 1:
+        return f"error: MAX_READ_LINES is {app.MAX_READ_LINES}; it must be 1 or more"
+    cap = min(limit or len(lines) - offset, app.MAX_READ_LINES)
     out = "".join(
         f"{offset + i + 1:4}| {line}"
         for i, line in enumerate(lines[offset : offset + cap])
     )
     if offset + cap < len(lines):
-        out += f"\n... ({len(lines) - offset - cap} more lines; use offset/limit or raise MAX_READ_LINES)"
+        out += (
+            f"\n... ({len(lines) - offset - cap} more lines; continue with "
+            f"offset={offset + cap + 1}, or raise MAX_READ_LINES)"
+        )
     return out
 
 

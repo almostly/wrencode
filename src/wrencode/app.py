@@ -558,7 +558,11 @@ TOOLS: dict[str, ToolEntry] = {
         verify_artifact,
     ),
     "read": (
-        "Read file with line numbers, or list directory",
+        (
+            "Read file with line numbers, or list directory. offset is the number "
+            "of the first line to read, counted from 1 like the numbers shown; "
+            "limit is how many lines"
+        ),
         {"path": "string", "offset": "number?", "limit": "number?"},
         read,
     ),
@@ -1830,7 +1834,7 @@ def build_system_prompt() -> str:
 <tool_call>{"tool": "name", "args": {"key": "value"}}</tool_call>
 
 Examples:
-<tool_call>{"tool": "read", "args": {"path": "file.py", "offset": 0, "limit": 20}}</tool_call>
+<tool_call>{"tool": "read", "args": {"path": "file.py", "offset": 1, "limit": 20}}</tool_call>
 <tool_call>{"tool": "glob", "args": {"pat": "*.py"}}</tool_call>"""
     python_line = ""
     if "python" in TOOLS:
@@ -1885,7 +1889,7 @@ Process cwd: {os.getcwd()}
 IMPORTANT: You MUST use the tools below for file operations.
 
 Available tools:
-- read(path, offset, limit): Read a file or list a directory
+- read(path, offset, limit): Read a file or list a directory; offset is the first line to read, counted from 1
 - write(path, content): Write to a file
 - edit(path, old, new): Replace text in a file (old must be unique unless all=true)
 - glob(pat): Find files matching pattern

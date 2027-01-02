@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import os
@@ -19,6 +20,107 @@ from wrencode import (
     backends,
     sandbox,
 )
+
+
+class TestReadLineNumbers(unittest.TestCase):
+    """Line numbers mean one thing everywhere: the first line is 1."""
+
+    def setUp(self):
+        """Write a seven-line file in a workspace of its own."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.file = pathlib.Path(folder.name).resolve() / "f.txt"
+        self.file.write_text("".join(f"line{n}\n" for n in range(1, 8)))
+        patch = mock.patch.dict(
+            os.environ, {"WRENCODE_WORKSPACE": str(self.file.parent)}
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def read(self, **args):
+        """Call the read tool on the file."""
+        return app.TOOLS["read"][2]({"path": str(self.file), **args})
+
+    def test_offset_is_the_number_of_the_first_line_shown(self):
+        self.assertEqual(
+            self.read(offset=4, limit=2).split("\n")[:2], ["   4| line4", "   5| line5"]
+        )
+        for start in ({}, {"offset": 0}, {"offset": 1}, {"offset": None}):
+            with self.subTest(start=start):
+                self.assertTrue(self.read(limit=1, **start).startswith("   1| line1"))
+        self.assertEqual(self.read(offset=7), "   7| line7\n")
+        self.assertEqual(self.read(offset=8), "")  # just past the end: nothing more
+        self.assertIn("offset 9 out of range (file has 7 lines", self.read(offset=9))
+        self.assertIn("out of range", self.read(offset=-1))
+
+    def test_the_hint_for_more_gives_an_offset_that_continues_without_a_gap(self):
+        shown = self.read(offset=2, limit=3)
+        self.assertIn("(3 more lines; continue with offset=5,", shown)
+        self.assertTrue(self.read(offset=5).startswith("   5| line5"))
+
+    def test_an_invalid_limit_is_an_error_and_every_hint_moves_on(self):
+        for limit, said in (
+            (-1, "limit -1 must be 1 or more"),
+            ("-3", "limit -3 must be 1 or more"),
+            (0.5, "limit 0.5 is not a whole number"),
+        ):
+            with self.subTest(limit=limit):
+                shown = self.read(limit=limit)
+                self.assertTrue(shown.startswith("error: "), shown)
+                self.assertIn(said, shown)
+                self.assertNotIn("offset=", shown)
+        for limit in (0, "0", None, 2.0, "2", 7, 100):  # none and 0 read on
+            with self.subTest(limit=limit):
+                shown = self.read(offset=3, limit=limit)
+                self.assertTrue(shown.startswith("   3| line3"), shown)
+                if "continue with offset=" in shown:
+                    following = int(shown.split("offset=")[1].split(",")[0])
+                    self.assertGreater(following, 3)
+                    self.assertTrue(
+                        self.read(offset=following).startswith(f"{following:4}|")
+                    )
+        for cap in (0, -5):
+            with mock.patch.object(app, "MAX_READ_LINES", cap):
+                shown = self.read()
+            self.assertIn(f"MAX_READ_LINES is {cap}; it must be 1 or more", shown)
+        with mock.patch.object(app, "MAX_READ_LINES", 2):  # a cap still pages forward
+            self.assertIn("continue with offset=3,", self.read())
+            self.assertIn("continue with offset=5,", self.read(offset=3, limit=50))
+
+    def test_lines_are_counted_as_grep_and_edit_count_them(self):
+        odd = "one\ftwo\nthree\x1cfour\u2028five\x85six\nseven\r\neight"
+        self.file.write_bytes(odd.encode())
+        shown = self.read()
+        self.assertEqual(
+            [line[:6] for line in shown.split("\n")],
+            ["   1| ", "   2| ", "   3| ", "   4| "],
+        )
+        self.assertTrue(shown.endswith("   4| eight"))  # no final newline: still a line
+        self.assertIn("   3| seven\n", shown)  # CRLF ends a line, once
+        for word, number in (("two", 1), ("six", 2), ("seven", 3), ("eight", 4)):
+            found = app.TOOLS["grep"][2]({"pat": word, "path": str(self.file)})
+            # With or without the file's name in front, by the tool that is installed.
+            self.assertRegex(found, rf"^(f\.txt:)?{number}:", word)
+            self.assertIn(word, self.read(offset=number, limit=1))
+        # What read shows is what the edit tool reads, lone carriage returns too.
+        self.file.write_bytes(b"prefix\rsuffix\ntarget text")
+        self.assertEqual(self.read(), "   1| prefix\n   2| suffix\n   3| target text")
+        self.assertEqual(
+            self.read().count("\n") + 1, len(self.file.read_text().split("\n"))
+        )
+        self.file.write_bytes(b"")
+        self.assertEqual(self.read(), "")
+        self.file.write_bytes(b"\n\n")
+        self.assertEqual(self.read(), "   1| \n   2| \n")
+
+    def test_search_results_edit_hints_and_prompts_count_the_same_way(self):
+        found = app.TOOLS["grep"][2]({"pat": "line4", "path": str(self.file)})
+        self.assertIn("4:line4", found)  # the number grep gives is the one read takes
+        self.assertIn("counted from 1", app.TOOLS["read"][0])
+        prompt = inspect.getsource(app.build_system_prompt)  # as written
+        self.assertIn('"offset": 1, "limit": 20', prompt)
+        self.assertNotIn('"offset": 0', prompt)
+        self.assertIn("offset is the first line to read, counted from 1", prompt)
 
 
 class TestToolArgs(unittest.TestCase):
