@@ -906,16 +906,14 @@ def _session_snapshot(backend: str) -> Callable[[], None]:
     def restore() -> None:
         """Put the session back exactly as it was noted.
 
-        All of it or none: an interrupt that arrives meanwhile waits until the
-        session is whole again, then is raised.
+        The caller keeps interrupts away meanwhile, with _interrupt_guard().
         """
-        with _interrupt_guard():
-            if key_env:
-                if env_key is None:
-                    os.environ.pop(key_env, None)
-                else:
-                    os.environ[key_env] = env_key
-            vars(backends).update(state)
+        if key_env:
+            if env_key is None:
+                os.environ.pop(key_env, None)
+            else:
+                os.environ[key_env] = env_key
+        vars(backends).update(state)
 
     return restore
 
@@ -924,7 +922,9 @@ def _interrupt_guard() -> Any:
     """Return the guard that keeps Ctrl-C from splitting a change of several things.
 
     The one used for changing the open conversation. It starts out holding an
-    interrupt back and delivers it when its block ends.
+    interrupt back and delivers it when its block ends. While it is in place
+    it lets one interrupt through at most, which is what a restore relies on:
+    once one has been caught, or interrupts are held, nothing can stop it.
     """
     from .app import _Transition  # app imports this module
 
@@ -1038,6 +1038,9 @@ def _persist_guarded(
     """Do persist_backend_choice's work; `guard` holds interrupts once it starts."""
     restore = _session_snapshot(cfg.get("backend", ""))
     applied = False
+    # The profile file is read here, where Ctrl-C still works, and not again
+    # below: nothing that can wait on a file happens while interrupts are held.
+    profile = backends.load_profile(os.environ.get("WRENCODE_PROFILE", ""))
 
     def change(saved: dict[str, str]) -> dict[str, str]:
         """Merge into the file as it is now, and apply.
@@ -1063,6 +1066,7 @@ def _persist_guarded(
                 anthropic_workspace_id=merged.get("anthropic_workspace_id", ""),
                 saved_host=merged.get("ollama_host", ""),
                 saved=merged,  # judged by what is about to be saved
+                profile=profile,
             )
 
         if override := os.environ.pop("MODEL", ""):
@@ -1538,23 +1542,33 @@ def gather_backend_choice(
     restore = _session_snapshot(backend)
     cfg: dict[str, str] = {"backend": backend}
     model = None
+    # The guard is in place before the provider tried here goes live, and it
+    # delivers one interrupt at most. So the restore below cannot be skipped:
+    # by the time it runs, either that one interrupt has been caught or
+    # interrupts are held. One held during the restore is raised after it.
+    guard = _interrupt_guard()
     try:
-        _prompt_api_key_if_needed(backend, existing, cfg)
-        if backend in backends.ANTHROPIC_KEY_BACKENDS:
-            _prompt_anthropic_workspace_if_needed(existing, cfg)
-        # Credentials first so the model picker can fetch live /models lists.
-        _apply_credentials_for_model_fetch(backend, cfg, existing)
-        if _credential_accepted(backend, cfg, existing):
-            model = pick_model_interactive(backend)
-    except (KeyboardInterrupt, EOFError):
-        print()
-    finally:
-        try:
+        with guard:
+            try:
+                guard.release()  # the prompts and checks can be interrupted
+                try:
+                    _prompt_api_key_if_needed(backend, existing, cfg)
+                    if backend in backends.ANTHROPIC_KEY_BACKENDS:
+                        _prompt_anthropic_workspace_if_needed(existing, cfg)
+                    # Credentials first, so the picker can fetch live lists.
+                    _apply_credentials_for_model_fetch(backend, cfg, existing)
+                    if _credential_accepted(backend, cfg, existing):
+                        model = pick_model_interactive(backend)
+                except (KeyboardInterrupt, EOFError):
+                    model = None
+                guard.hold()
+            except KeyboardInterrupt:  # between the prompts and the hold
+                model = None
             restore()
-        except KeyboardInterrupt:  # it waited for the restore: a cancel
-            model = None
-            print()
+    except KeyboardInterrupt:  # it waited for the restore
+        model = None
     if model is None:
+        print()
         return None
     cfg["model"] = model
     return cfg

@@ -1578,7 +1578,7 @@ class FirstRun(unittest.TestCase):
             self.assertTrue(configure.persist_backend_choice(cfg, self.raw()))
         self.assertEqual((backends.BACKEND, backends.API_KEY), ("openrouter", "sk-or"))
 
-    def test_ctrl_c_during_the_restore_after_the_model_picker_still_restores(self):
+    def test_ctrl_c_around_the_restore_after_the_model_picker_still_restores(self):
         from wrencode import app
 
         backends.save_config(
@@ -1586,38 +1586,94 @@ class FirstRun(unittest.TestCase):
         )
         self.restart()
         session = {k: v for k, v in vars(backends).items() if k.isupper()}
-        enter = app._Transition.__enter__
+        hold = app._Transition.hold
         sent = []
 
-        def interrupted(guard):
-            """Start the guard as usual, then have Ctrl-C arrive inside it."""
-            enter(guard)
-            if not sent:
-                sent.append(backends.BACKEND)
-                os.kill(os.getpid(), signal.SIGINT)
+        def just_before(guard):
+            """Have Ctrl-C arrive after the prompts, before interrupts are held."""
+            sent.append(backends.BACKEND)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0)  # the interrupt is raised here
+            hold(guard)
 
-        for picked in ("a/b", None):  # a model chosen, and the picker cancelled
-            with self.subTest(picked=picked):
-                sent.clear()
-                with (
-                    mock.patch("getpass.getpass", return_value="sk-or"),
-                    mock.patch.object(ui, "ask_secret", return_value="sk-or"),
-                    mock.patch.object(
-                        configure, "verify_api_key", return_value=("ok", "")
-                    ),
-                    mock.patch.object(
-                        configure, "pick_model_interactive", return_value=picked
-                    ),
-                    mock.patch.object(app._Transition, "__enter__", interrupted),
-                    redirect_stdout(io.StringIO()),
-                ):
-                    cfg = configure.gather_backend_choice("openrouter", self.raw())
-                self.assertEqual(sent, ["openrouter"])  # it arrived mid-restore
-                self.assertIsNone(cfg)  # and counts as a cancel
-                self.assertEqual(
-                    {k: v for k, v in vars(backends).items() if k.isupper()}, session
-                )
-                self.assertNotIn("OPENROUTER_API_KEY", os.environ)
+        def just_after(guard):
+            """Have Ctrl-C arrive once interrupts are held, during the restore."""
+            hold(guard)
+            sent.append(backends.BACKEND)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        for when in (just_before, just_after):
+            for picked in ("a/b", None):  # a model chosen, and the picker cancelled
+                with self.subTest(when=when.__name__, picked=picked):
+                    sent.clear()
+                    with (
+                        mock.patch("getpass.getpass", return_value="sk-or"),
+                        mock.patch.object(ui, "ask_secret", return_value="sk-or"),
+                        mock.patch.object(
+                            configure, "verify_api_key", return_value=("ok", "")
+                        ),
+                        mock.patch.object(
+                            configure, "pick_model_interactive", return_value=picked
+                        ),
+                        mock.patch.object(app._Transition, "hold", when),
+                        redirect_stdout(io.StringIO()),
+                    ):
+                        cfg = configure.gather_backend_choice("openrouter", self.raw())
+                    self.assertEqual(sent, ["openrouter"])  # the tried one was live
+                    self.assertIsNone(cfg)  # and Ctrl-C counts as a cancel
+                    self.assertEqual(
+                        {k: v for k, v in vars(backends).items() if k.isupper()},
+                        session,
+                    )
+                    self.assertNotIn("OPENROUTER_API_KEY", os.environ)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_the_profile_is_read_before_interrupts_are_held(self):
+        from wrencode import app
+
+        backends.save_config(
+            {"backend": "openai", "model": "gpt-x", "api_key": "sk-openai"}
+        )
+        self.restart()
+        session = {k: v for k, v in vars(backends).items() if k.isupper()}
+        before = backends.CONFIG_FILE.read_bytes()
+        profile = self.config / "profile.json"
+        profile.write_text("{}")
+        os.environ["WRENCODE_PROFILE"] = str(profile)
+        load, guards, held, interrupt = backends.load_profile, [], [], [False]
+
+        def guard():
+            """Hand out the real guard, keeping hold of it to look at."""
+            guards.append(app._Transition())
+            return guards[-1]
+
+        def read(path):
+            """Read the profile, noting whether Ctrl-C could get through."""
+            held.append(guards[-1].holding)
+            if interrupt[0]:
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(5)  # a file that blocks: Ctrl-C has to end the wait
+                raise AssertionError("the read could not be interrupted")
+            return load(path)
+
+        choice = {"backend": "openrouter", "model": "a/b", "api_key": "sk-or"}
+        with (
+            mock.patch.object(configure, "_interrupt_guard", guard),
+            mock.patch.object(backends, "load_profile", read),
+            redirect_stdout(io.StringIO()),
+        ):
+            interrupt[0] = True
+            with self.assertRaises(KeyboardInterrupt):
+                configure.persist_backend_choice(choice, self.raw())
+            self.assertEqual(backends.CONFIG_FILE.read_bytes(), before)
+            self.assertEqual(
+                {k: v for k, v in vars(backends).items() if k.isupper()}, session
+            )
+            interrupt[0] = False
+            held.clear()
+            self.assertTrue(configure.persist_backend_choice(choice, self.raw()))
+        self.assertEqual(held, [False])  # read once, and not while held
+        self.assertEqual((backends.BACKEND, backends.MODEL), ("openrouter", "a/b"))
 
     def test_ctrl_c_right_after_the_file_is_replaced_leaves_session_and_file_agreeing(
         self,
