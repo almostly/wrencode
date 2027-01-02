@@ -1,3 +1,92 @@
+## 0.5.0 (2027-01-02)
+
+### Added
+
+- **First run**: with nothing configured, `wrencode` in a terminal opens a menu
+  of five choices: a local Ollama model, ChatGPT, the installed Claude Code
+  client, an API key, or more providers. Each line says what is ready on this
+  computer. Existing setups start as before.
+- **Keys**: setup checks a key with its provider before saving it and never
+  saves a rejected one. A key that could not be checked is saved only after a
+  yes. A key that comes from the environment is never written to the settings
+  file.
+- **Connections**: named connections (`connect`, `connections`, `disconnect`,
+  `-c NAME`, `/connection`), ChatGPT sign-in (`login chatgpt`), API keys in
+  the system keyring (`login openai|anthropic|openrouter`), `auth status`,
+  `logout`, and the Claude Code handoff (`login claude`, `-c claude`). ChatGPT
+  sign-in and the keyring need the new `chatgpt` extra. `wrencode auth reset
+  chatgpt` recovers a ChatGPT sign-in that can no longer be read.
+- **Model profiles**: `--profile PATH` loads a JSON or TOML profile.
+- **History**: conversations are kept per project, one file each under
+  `~/.wrencode/sessions/`. `/sessions`, `/resume` and `/search` work without
+  Postgres, and `/new` starts a conversation.
+- **CLI**: `wrencode doctor`, `config show`, `models` and `tools` inspect the
+  configuration, and work before setup. `doctor` suggests one next step; for
+  Ollama and OpenAI-compatible servers it and `models` report only models the
+  server really has, and `models` exits 1 when there are none. After an
+  accepted key, `doctor` shows the account balance for OpenRouter and NanoGPT,
+  or says it was not checked. The balance never changes the exit status.
+- **Headless**: `--max-cost USD` stops new requests once the estimated spend
+  reaches the limit. `--require-tool NAME`, `--output-format jsonl`, and
+  `--auto-approve` as another name for `--yes`.
+- **Agent API**: `Agent.stream` yields live events from a worker. `Agent.run`
+  takes `max_cost`, `Agent` takes `profile`, and `AgentResult` has `summary`.
+
+### Changed
+
+- **History**: starting wrencode continues the current folder's latest
+  conversation, never another folder's. The single conversation earlier
+  versions kept in `~/.wrencode/history.json` is left where it is and is no
+  longer loaded at startup; `/resume legacy` copies it into the current
+  project. `WRENCODE_HISTORY_FILE` keeps the earlier behaviour for a run.
+- **`/clear`** (also `/new` and `/c`) starts a new conversation and keeps the
+  previous one, except when `WRENCODE_HISTORY_FILE` is set.
+- **Uninstall** lists what it will delete, conversations included, and asks
+  you to type `delete`. Without a terminal it deletes nothing and exits 1, so
+  scripts can no longer run it. It refuses a settings folder that is a link.
+- **Arguments**: an unknown option or word exits 2 with a hint; they used to
+  be ignored. A repeated command, or a headless option mixed with an
+  inspection or synthesis command, is an error too.
+- **OpenRouter**: the default model is `anthropic/claude-haiku-4.5`, in place
+  of `anthropic/claude-3-haiku`. A setup that names no model gets the new one.
+- **`read`**: `offset` is the number of the first line to read, counted from 1
+  like the numbers shown; it used to skip that many lines. Lines end at a
+  newline only, as for `edit` and `grep`. A `limit` that is negative or not a
+  whole number is an error.
+- **Keys**: choosing the environment's key in setup removes a different key
+  saved in the settings file, after saying so.
+
+### Fixed
+
+- **Keys**: a saved key is marked with its provider and is never sent to
+  another one. Keys saved by earlier versions keep working.
+- **Settings**: a settings file that cannot be read is no longer overwritten.
+- **Costs**: `--max-cost` on OpenRouter works without the setup menu. The
+  price is read from the provider's public list at the start of each capped
+  run, without sending a key, and stays fixed for the run; where several
+  rates are listed the highest is used. A saved price is no longer used for a
+  capped run on OpenRouter or NanoGPT, and a model whose listed price cannot
+  be trusted is refused. NanoGPT lists no prices, so a capped run there needs
+  `WRENCODE_PRICE`, as does a custom endpoint.
+- **Costs**: tokens read from and written to the cache are each charged once
+  in the chat reply format; cache writes were not counted there.
+- **Usage reports**: a request whose token counts cannot be read (a count
+  that is not a non-negative integer, a breakdown that does not add up) is
+  not priced, on every provider, and a run with `--max-cost` stops after it.
+  Without a limit, such a request shows no cost.
+- **Agent loop**: a tool call that a model writes as plain JSON text is sent
+  back to be made properly, not taken as the final answer. Roles keep
+  alternating after an empty reply.
+
+### Known limits
+
+- The newest changes were not tried by hand on Windows.
+- `--max-cost` relies on the provider's usage report. A report that
+  contradicts itself, or a streamed Claude reply whose final report leaves
+  out the output count, can let a run go past the limit.
+- Ctrl-C at one exact moment while switching provider can leave the new
+  provider active.
+
 ## 0.4.1 (2026-12-06)
 
 ### Fixed
