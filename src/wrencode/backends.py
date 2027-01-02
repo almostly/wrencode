@@ -802,11 +802,9 @@ def _whole(count: Any) -> int | None:
     """Return a token count as a whole non-negative number (absent is 0), else None."""
     if count is None:
         return 0
-    if isinstance(count, bool) or not isinstance(count, (int, float)):
-        return None
-    if not 0 <= count < float("inf") or count != int(count):
-        return None
-    return int(count)
+    # Only a number that arrived as an integer: a decimal has already been
+    # rounded by the time it is seen here, so 0.99999999999999999 reads as 1.
+    return count if type(count) is int and count >= 0 else None
 
 
 # Where each reply format keeps its counts: input, output, cache read, cache
@@ -846,7 +844,7 @@ def usage_counts(u: dict[str, Any], form: str) -> tuple[int, int, int, int, int,
 
     Returns (uncached input, cache read, cache write, output, web searches,
     readable). The report is readable when the input and output counts are
-    there, every count is a whole non-negative number, a breakdown is an
+    there, every count is a whole non-negative number written as an integer, a breakdown is an
     object or absent, and the cached parts are not above the input they are
     part of. Anything else is not guessed at: the counts that can be read are
     still returned, for the token display, but the call must not be priced.

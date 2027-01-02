@@ -127,6 +127,32 @@ class TestStreaming(unittest.TestCase):
             (text, calls[0].name, calls[0].input), ("Hello", "read", {"path": "a.py"})
         )
 
+    def test_anthropic_stream_final_usage_that_cannot_be_read_is_not_priced(self):
+        first = {"input_tokens": 2, "output_tokens": 1}
+
+        def usage_after(*final):
+            """Assemble a stream whose last event carries the given usage, if any."""
+            last = {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}
+            if final:
+                last["usage"] = final[0]
+            start = {"type": "message_start", "message": {"usage": dict(first)}}
+            msg = backends._stream_anthropic(self._events(start, last), lambda t: None)
+            return msg["usage"]
+
+        self.assertEqual(usage_after({"output_tokens": 100})["output_tokens"], 100)
+        self.assertEqual(usage_after(), first)  # absent: as before
+        self.assertEqual(usage_after(None), first)
+        self.assertEqual(usage_after({}), first)
+        for garbled in ([], False, 0, "", "100", [{"output_tokens": 100}]):
+            with self.subTest(garbled=garbled):
+                self.assertEqual(usage_after(garbled), {})  # no usage: not priced
+                with (
+                    mock.patch.object(backends, "BACKEND", "anthropic"),
+                    mock.patch.object(backends, "USAGE", backends.Usage()),
+                ):
+                    backends._record_usage({"usage": usage_after(garbled)})
+                    self.assertEqual(backends.USAGE.turn_calls, 0)  # as if missing
+
     def test_anthropic_stream_error_event_raises(self):
         with self.assertRaises(RuntimeError):
             backends._stream_anthropic(

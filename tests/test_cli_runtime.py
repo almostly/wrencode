@@ -255,7 +255,7 @@ class TestCliRuntime(unittest.TestCase):
             return code, result, len(sent)
 
         # Four plain, two read, four written: 4 x 0.01 + 4 x 0.20, twice.
-        code, result, sent = run(cached_tokens=2, cache_write_tokens=4.0)
+        code, result, sent = run(cached_tokens=2, cache_write_tokens=4)
         self.assertEqual((code, sent), (0, 2))
         self.assertAlmostEqual(result["cost_usd"], 2 * 0.84)
         self.assertEqual(result["usage"]["input_tokens"], 20)
@@ -269,6 +269,7 @@ class TestCliRuntime(unittest.TestCase):
             {"cache_write_tokens": -5},
             {"cache_write_tokens": "10"},
             {"cached_tokens": 2.5},
+            {"cache_write_tokens": 4.0},  # a decimal, even a whole one
             {"cached_tokens": 3, "cache_write_tokens": 8},
             {"details": ["cached_tokens", 2]},
         ):

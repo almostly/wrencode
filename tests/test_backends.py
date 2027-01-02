@@ -661,7 +661,7 @@ class TestUsage(unittest.TestCase):
             "completion_tokens": 50,
             # A total counted the provider's own way is not held against it.
             "total_tokens": 5000,
-            "prompt_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 30.0},
+            "prompt_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 30},
             "completion_tokens_details": {"reasoning_tokens": 40},
         }
         for backend, usage in (
@@ -670,7 +670,7 @@ class TestUsage(unittest.TestCase):
             ("openrouter", chat),
             (
                 "openrouter",
-                {**chat, "prompt_tokens_details": None, "prompt_tokens": 150.0},
+                {**chat, "prompt_tokens_details": None},
             ),
         ):
             with self.subTest(backend=backend, usage=usage):
@@ -686,7 +686,9 @@ class TestUsage(unittest.TestCase):
         self.assertAlmostEqual(got, cost + 2 * backends.WEB_SEARCH_USD)
 
     def test_usage_that_cannot_be_read_is_unpriced_in_every_format(self):
-        bad = (-5, True, "10", 2.5, [10], {}, float("nan"), float("inf"))
+        # No decimal counts: 10.0, and what -1e-400 and 0.99999999999999999 become.
+        decimals = (2.5, 10.0, -0.0, 1.0, float("nan"), float("inf"))
+        bad = (-5, True, "10", [10], {}, *decimals)
         for form, backend, keys in self.FORMS:
             whole = dict(zip(keys, (100, 50, 20, 30)))
             self.assertEqual(self.recorded(backend, whole)[1], 0)

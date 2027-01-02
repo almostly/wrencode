@@ -1282,7 +1282,6 @@ class FirstRun(unittest.TestCase):
     def test_no_prompt_or_notice_shows_any_part_of_a_key(self):
         # Every key has a "#" in its last three characters: the notice names the
         # settings file, and a random folder name could otherwise repeat them.
-        self.assertNotIn("#", str(backends.CONFIG_FILE))
         backends.save_config(
             {"backend": "openai", "model": "gpt-x", "api_key": "Zq1#x"}
         )
@@ -1310,6 +1309,7 @@ class FirstRun(unittest.TestCase):
         shown = strip_ansi(out.getvalue() + "".join(prompts))
         self.assertEqual(len(prompts), 3)
         self.assertIn("A different key is saved in", shown)
+        shown = shown.replace(str(backends.CONFIG_FILE), "")  # the path is not a key
         for key in ("Zq1#x", "Wj7#k", "Xv3#b", "Yp9#d"):
             self.assertNotIn(key, shown)
             self.assertNotIn(key[-3:], shown)

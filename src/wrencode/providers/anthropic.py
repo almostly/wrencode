@@ -75,8 +75,13 @@ def stream(
                 on_block(blocks[index])
         elif kind == "message_delta":
             message.update({k: v for k, v in (event.get("delta") or {}).items()})
-            usage = event.get("usage") or {}
-            message["usage"] = {**message.get("usage", {}), **usage}
+            usage = event.get("usage")
+            if usage is None or isinstance(usage, dict):
+                message["usage"] = {**message.get("usage", {}), **(usage or {})}
+            else:
+                # Final counts that cannot be read: the first ones are not the
+                # bill, so the reply is left without usage and is not priced.
+                message["usage"] = {}
         elif kind == "error":
             err = event.get("error") or {}
             raise RuntimeError(
